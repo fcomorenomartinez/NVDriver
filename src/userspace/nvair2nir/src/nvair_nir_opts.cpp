@@ -906,11 +906,13 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     if (out_smem_scratch_per_thread) {
         *out_smem_scratch_per_thread = 0u;
     }
-    // Target >= 8 resident warps/SM across Turing..Blackwell and stay within NAK's u16 shared_size limit.
+    // Target >= 8 resident warps/SM on Turing (64 KiB SMEM) and >= 6 warps/SM on SM80+ (100+ KiB SMEM),
+    // allowing 512B per-thread compute scratch frames (e.g. descriptor extraction) to stay in fast SMEM.
     const uint32_t sm_max_smem = (dev.sm_smem_size_count > 0u)
                                      ? static_cast<uint32_t>(dev.sm_smem_sizes_kB[dev.sm_smem_size_count - 1u]) * 1024u
                                      : 65536u;
-    const uint32_t max_frame_bytes = std::min<uint32_t>(1024u, ((sm_max_smem / 8u) / 32u) & ~3u);
+    const uint32_t warp_divisor = (sm_max_smem >= 98304u) ? 6u : 8u;
+    const uint32_t max_frame_bytes = std::min<uint32_t>(1024u, ((sm_max_smem / warp_divisor) / 32u) & ~3u);
     if (!nir ||
         nir->info.stage != MESA_SHADER_COMPUTE ||
         nir->scratch_size == 0u ||

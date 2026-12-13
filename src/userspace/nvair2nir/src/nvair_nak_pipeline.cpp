@@ -592,14 +592,67 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     NVAirStatus preflight_err_st = NVAIR_OK;
     std::string preflight_err_msg;
 
+    auto scan_root_cbuf_used_bufs = [](nir_shader *s) -> uint32_t {
+        uint32_t used = 0u;
+        nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) {
+                        continue;
+                    }
+                    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                    if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                        intrin->intrinsic != nir_intrinsic_ldcx_nv &&
+                        intrin->intrinsic != nir_intrinsic_load_ubo) {
+                        continue;
+                    }
+                    if (!nir_src_is_const(intrin->src[0])) {
+                        return 0xffffffffu;
+                    }
+                    if (nir_src_as_uint(intrin->src[0]) != NV_ROOT_CBUF_INDEX) {
+                        continue;
+                    }
+                    if (!nir_src_is_const(intrin->src[1])) {
+                        return 0xffffffffu;
+                    }
+                    const uint64_t off64 = nir_src_as_uint(intrin->src[1]);
+                    if (off64 >= NV_ROOT_CBUF_TEXTURES_OFFSET) {
+                        continue;
+                    }
+                    const uint32_t off = static_cast<uint32_t>(off64);
+                    const uint32_t bytes = (intrin->num_components * intrin->def.bit_size + 7u) / 8u;
+                    const uint32_t end = std::min<uint32_t>(off + (bytes ? bytes : 4u), NV_ROOT_CBUF_TEXTURES_OFFSET);
+                    for (uint32_t b = off; b < end; ++b) {
+                        if (b < NV_ROOT_CBUF_BUFFER_SIZES_OFFSET) {
+                            const uint32_t slot = b / 8u;
+                            if (slot < NV_ROOT_CBUF_MAX_BUFFERS) {
+                                used |= (1u << slot);
+                            }
+                        } else {
+                            const uint32_t slot = (b - NV_ROOT_CBUF_BUFFER_SIZES_OFFSET) / 4u;
+                            if (slot < NV_ROOT_CBUF_MAX_BUFFERS) {
+                                used |= (1u << slot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return used;
+    };
+
     auto compile_candidate = [&](nir_shader *cand,
                                  const CompilePolicy &pol,
                                  nvair::FixedCbufReads &reads,
                                  bool capture_nir,
                                  std::string *out_nir_dump,
                                  uint16_t *out_smem_scratch,
+                                 uint32_t *out_root_buf_used = nullptr,
                                  uint32_t *stack_accesses = nullptr,
                                  bool split_stack = false) -> struct nak_shader_bin * {
+        if (out_root_buf_used) {
+            *out_root_buf_used = 0xffffffffu;
+        }
         if (stack_accesses) {
             *stack_accesses = 0u;
         }
@@ -752,6 +805,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_opt_dce(cand);
         }
 
+        if (out_root_buf_used) {
+            *out_root_buf_used = scan_root_cbuf_used_bufs(cand);
+        }
+
         nak_lower_nir_before_linking(cand, compiler->nak);
         cand->info.io_lowered = true;
         lower_nvair_mesh_task_payload(cand, has_task);
@@ -790,11 +847,18 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
+    uint32_t root_buf_used_mask = 0xffffffffu;
     uint32_t stack_accesses = 0u;
     nvair::FixedCbufReads reads {};
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
-    struct nak_shader_bin *bin = compile_candidate(
-        nir, primary_pol, reads, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
+    struct nak_shader_bin *bin = compile_candidate(nir,
+                                                   primary_pol,
+                                                   reads,
+                                                   (opts && opts->dump_nir),
+                                                   &nir_dump,
+                                                   &smem_scratch_per_thread,
+                                                   &root_buf_used_mask,
+                                                   &stack_accesses);
     ralloc_free(nir);
 
     // Multi-generation occupancy and L1I cost model: when register usage exceeds 64 GPRs
@@ -818,9 +882,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 break;
             }
             uint16_t alt_smem_scratch = 0u;
+            uint32_t alt_root_buf_used = 0xffffffffu;
             nvair::FixedCbufReads alt_reads {};
             struct nak_shader_bin *alt_bin =
-                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch);
+                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch, &alt_root_buf_used);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
@@ -847,6 +912,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 bin = alt_bin;
                 reads = alt_reads;
                 smem_scratch_per_thread = alt_smem_scratch;
+                root_buf_used_mask = alt_root_buf_used;
             } else {
                 nak_shader_bin_destroy(alt_bin);
             }
@@ -878,23 +944,38 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (original_warps < bin->info.max_warps_per_sm) {
             uint32_t split_accesses = 0u;
             uint16_t split_frame = 0u;
+            uint32_t split_root_buf_used = 0xffffffffu;
             nvair::FixedCbufReads split_reads {};
-            nak_shader_bin *alt = compile_candidate(
-                backup_nir, primary_pol, split_reads, false, nullptr, &split_frame, &split_accesses, true);
+            nak_shader_bin *alt = compile_candidate(backup_nir,
+                                                    primary_pol,
+                                                    split_reads,
+                                                    false,
+                                                    nullptr,
+                                                    &split_frame,
+                                                    &split_root_buf_used,
+                                                    &split_accesses,
+                                                    true);
             if (alt &&
                 split_frame &&
                 alt->info.slm_size == 0u &&
                 alt->info.crs_size <= bin->info.crs_size &&
-                alt->code_size <= 32768u &&
-                resident_warps(alt, split_frame) > original_warps) {
-                std::swap(bin, alt);
-                reads = split_reads;
-                smem_scratch_per_thread = split_frame;
+                alt->code_size <= 32768u) {
+                const uint32_t alt_warps = resident_warps(alt, split_frame);
+                const uint64_t old_cycles = std::max<uint64_t>(1ull, bin->info.num_static_cycles);
+                const uint64_t alt_cycles = std::max<uint64_t>(1ull, alt->info.num_static_cycles);
+                if (alt_warps > original_warps &&
+                    alt->info.num_instrs <= bin->info.num_instrs * 125u / 100u &&
+                    alt_cycles * original_warps < old_cycles * alt_warps) {
+                    std::swap(bin, alt);
+                    reads = split_reads;
+                    smem_scratch_per_thread = split_frame;
+                    root_buf_used_mask = split_root_buf_used;
 #ifdef DEBUG
-                if (opts && opts->dump_nir) {
-                    nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
-                }
+                    if (opts && opts->dump_nir) {
+                        nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
+                    }
 #endif
+                }
             }
             if (alt) {
                 nak_shader_bin_destroy(alt);
@@ -999,6 +1080,15 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     std::memcpy(h->pub.cache_key, cache_key, 32);
     h->pub.cache_hit = false;
     reads.apply(refl);
+    uint8_t only_bits = 0u;
+    const uint32_t n_cb = refl.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : refl.num_hw_cbufs;
+    for (uint32_t k = 0u; k < n_cb; ++k) {
+        const uint32_t slot = refl.hw_cbuf_slots[k];
+        if (slot < NV_ROOT_CBUF_MAX_BUFFERS && (root_buf_used_mask & (1u << slot)) == 0u) {
+            only_bits |= static_cast<uint8_t>(1u << k);
+        }
+    }
+    refl.hw_cbuf_only_bits = only_bits;
     h->pub.reflection = refl;
 
     if (opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache) {
@@ -1359,7 +1449,13 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
         return qst;
     }
 
-    nak_fill_qmd(&compiler->dev, &info, &qi, qmd_out, qmd_size);
+    if (qmd_size <= NVAIR_MAX_QMD_SIZE) {
+        alignas(64) uint8_t local_qmd[NVAIR_MAX_QMD_SIZE];
+        nak_fill_qmd(&compiler->dev, &info, &qi, local_qmd, qmd_size);
+        std::memcpy(qmd_out, local_qmd, qmd_size);
+    } else {
+        nak_fill_qmd(&compiler->dev, &info, &qi, qmd_out, qmd_size);
+    }
     return NVAIR_OK;
 }
 
@@ -1446,5 +1542,533 @@ void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl) {
     delete[] refl->layouts;
     delete[] refl->slots;
     delete refl;
+}
+
+static void strip_type_qualifiers(std::string &s) {
+    auto trim = [&]() {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.erase(s.begin());
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '&' || s.back() == '*')) {
+            s.pop_back();
+        }
+    };
+    trim();
+    static const char *const kPrefixes[] {"const ", "struct.", "class.", "struct ", "class ", "thread ", "device ", "constant ", "threadgroup "};
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const char *p : kPrefixes) {
+            const size_t n = std::strlen(p);
+            if (s.size() > n && s.compare(0, n, p) == 0) {
+                s.erase(0, n);
+                trim();
+                changed = true;
+            }
+        }
+    }
+}
+
+static bool apply_type_name_to_stitch_param(const std::string &raw_name, NVAirStitchableParam &out) {
+    if (raw_name.empty()) {
+        return false;
+    }
+    std::string t = raw_name;
+    strip_type_qualifiers(t);
+    if (t.empty()) {
+        return false;
+    }
+    struct TypeMapEntry {
+        const char *name;
+        uint32_t dt;
+    };
+    static const TypeMapEntry kMap[] {
+        {"void", 0u},
+        {"float", 3u},   {"float2", 4u},   {"float3", 5u},   {"float4", 6u},
+        {"float2x2", 7u}, {"float2x3", 8u}, {"float2x4", 9u},
+        {"float3x2", 10u}, {"float3x3", 11u}, {"float3x4", 12u},
+        {"float4x2", 13u}, {"float4x3", 14u}, {"float4x4", 15u},
+        {"half", 16u},   {"half2", 17u},   {"half3", 18u},   {"half4", 19u},
+        {"half2x2", 20u}, {"half2x3", 21u}, {"half2x4", 22u},
+        {"half3x2", 23u}, {"half3x3", 24u}, {"half3x4", 25u},
+        {"half4x2", 26u}, {"half4x3", 27u}, {"half4x4", 28u},
+        {"int", 29u},    {"int2", 30u},    {"int3", 31u},    {"int4", 32u},
+        {"uint", 33u},   {"uint2", 34u},   {"uint3", 35u},   {"uint4", 36u},
+        {"short", 37u},  {"short2", 38u},  {"short3", 39u},  {"short4", 40u},
+        {"ushort", 41u}, {"ushort2", 42u}, {"ushort3", 43u}, {"ushort4", 44u},
+        {"char", 45u},   {"char2", 46u},   {"char3", 47u},   {"char4", 48u},
+        {"uchar", 49u},  {"uchar2", 50u},  {"uchar3", 51u},  {"uchar4", 52u},
+        {"bool", 53u},   {"bool2", 54u},   {"bool3", 55u},   {"bool4", 56u},
+        {"sampler", 59u},
+        {"long", 103u},  {"long2", 104u},  {"long3", 105u},  {"long4", 106u},
+        {"ulong", 107u}, {"ulong2", 108u}, {"ulong3", 109u}, {"ulong4", 110u},
+        {"bfloat", 121u}, {"bfloat2", 122u}, {"bfloat3", 123u}, {"bfloat4", 124u},
+    };
+    for (const auto &e : kMap) {
+        if (t == e.name) {
+            out.data_type = e.dt;
+            out.struct_name[0] = '\0';
+            return true;
+        }
+    }
+    if (t.rfind("texture", 0) == 0 || t.rfind("depth", 0) == 0) {
+        out.data_type = 58u;
+        out.is_depth_texture = (t.rfind("depth", 0) == 0);
+        out.tex_data_type = (t.find("half") != std::string::npos) ? 16u
+                            : (t.find("uint") != std::string::npos) ? 33u
+                            : (t.find("int") != std::string::npos) ? 29u
+                            : 3u;
+        if (t.find("cube_array") != std::string::npos) {
+            out.tex_type = 6u;
+        } else if (t.find("cube") != std::string::npos) {
+            out.tex_type = 5u;
+        } else if (t.find("3d") != std::string::npos) {
+            out.tex_type = 7u;
+        } else if (t.find("2d_ms_array") != std::string::npos) {
+            out.tex_type = 8u;
+        } else if (t.find("2d_ms") != std::string::npos) {
+            out.tex_type = 4u;
+        } else if (t.find("2d_array") != std::string::npos) {
+            out.tex_type = 3u;
+        } else if (t.find("1d_array") != std::string::npos) {
+            out.tex_type = 1u;
+        } else if (t.find("1d") != std::string::npos) {
+            out.tex_type = 0u;
+        } else if (t.find("buffer") != std::string::npos) {
+            out.tex_type = 9u;
+        } else {
+            out.tex_type = 2u;
+        }
+        return true;
+    }
+    out.data_type = 1u; // MTLDataTypeStruct
+    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", t.c_str());
+    return true;
+}
+
+static void fill_stitch_param_from_air_type(const nvair::AirModule &mod, uint32_t ty_id, NVAirStitchableParam &out) {
+    if (ty_id >= mod.types.size()) {
+        return;
+    }
+    const nvair::AirType &t = mod.types[ty_id];
+    auto map_scalar = [](nvair::TypeKind k, uint32_t bits, uint32_t vec_n) -> uint32_t {
+        const uint32_t off = (vec_n >= 2u && vec_n <= 4u) ? (vec_n - 1u) : 0u;
+        if (k == nvair::TypeKind::Float) {
+            return 3u + off;
+        }
+        if (k == nvair::TypeKind::Half) {
+            return 16u + off;
+        }
+        if (k == nvair::TypeKind::BFloat) {
+            return 121u + off;
+        }
+        if (k == nvair::TypeKind::Integer) {
+            if (bits == 1u) return 53u + off;
+            if (bits == 8u) return 45u + off;
+            if (bits == 16u) return 37u + off;
+            if (bits == 64u) return 103u + off;
+            return 29u + off;
+        }
+        return 0u;
+    };
+    switch (t.kind) {
+    case nvair::TypeKind::Void:
+        out.data_type = 0u;
+        break;
+    case nvair::TypeKind::Float:
+    case nvair::TypeKind::Half:
+    case nvair::TypeKind::BFloat:
+    case nvair::TypeKind::Integer:
+        out.data_type = map_scalar(t.kind, t.bit_width, 1u);
+        break;
+    case nvair::TypeKind::Vector:
+        if (t.elem_type < mod.types.size()) {
+            const nvair::AirType &et = mod.types[t.elem_type];
+            out.data_type = map_scalar(et.kind, et.bit_width, static_cast<uint32_t>(t.num_elems));
+        }
+        break;
+    case nvair::TypeKind::Struct: {
+        out.data_type = 1u;
+        if (!t.name.empty()) {
+            std::string sn = t.name;
+            strip_type_qualifiers(sn);
+            std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+        }
+        break;
+    }
+    case nvair::TypeKind::Pointer:
+    case nvair::TypeKind::OpaquePointer: {
+        out.addr_space = t.addrspace;
+        if (t.kind == nvair::TypeKind::Pointer && t.elem_type < mod.types.size()) {
+            const nvair::AirType &et = mod.types[t.elem_type];
+            if (et.kind == nvair::TypeKind::Struct && !et.name.empty()) {
+                std::string sn = et.name;
+                strip_type_qualifiers(sn);
+                if (sn.find("texture") != std::string::npos || sn.find("depth") != std::string::npos) {
+                    apply_type_name_to_stitch_param(sn, out);
+                    return;
+                }
+                if (sn.find("sampler") != std::string::npos && sn.find("coreimage") == std::string::npos) {
+                    out.data_type = 59u;
+                    return;
+                }
+                if (t.addrspace == 0u) {
+                    out.data_type = 1u;
+                    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                    return;
+                }
+            }
+        }
+        out.data_type = 60u; // MTLDataTypePointer
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static const nvair::AirMetadata *stitch_md_1based(const nvair::AirModule &mod, uint32_t ref) {
+    if (ref == 0u || ref > mod.metadata.size()) {
+        return nullptr;
+    }
+    return &mod.metadata[ref - 1u];
+}
+
+static const nvair::AirMetadata *stitch_md_0based(const nvair::AirModule &mod, uint32_t ref) {
+    if (ref >= mod.metadata.size()) {
+        return nullptr;
+    }
+    return &mod.metadata[ref];
+}
+
+static bool stitch_md_str(const nvair::AirModule &mod, uint32_t ref_1based, std::string &out) {
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::String) {
+        return false;
+    }
+    out = m->str;
+    return true;
+}
+
+static bool stitch_md_u64(const nvair::AirModule &mod, uint32_t ref_1based, uint64_t &out) {
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::Value) {
+        return false;
+    }
+    const nvair::AirValue *v = nvair::get_value(mod, nullptr, m->value_id);
+    if (!v) {
+        return false;
+    }
+    if (v->kind == nvair::ValueKind::ConstInt) {
+        out = v->int_val;
+        return true;
+    }
+    if (v->kind == nvair::ValueKind::ConstNull) {
+        out = 0ull;
+        return true;
+    }
+    return false;
+}
+
+static void overlay_stitch_tuple_md(const nvair::AirModule &mod,
+                                    const nvair::AirMetadata &tup,
+                                    NVAirStitchableParam &out) {
+    for (size_t i = 0; i < tup.operands.size(); ++i) {
+        std::string tag;
+        if (!stitch_md_str(mod, tup.operands[i], tag)) {
+            continue;
+        }
+        if (tag == "air.arg_name" && i + 1 < tup.operands.size()) {
+            std::string nm;
+            if (stitch_md_str(mod, tup.operands[i + 1], nm) && !nm.empty()) {
+                std::snprintf(out.name, sizeof(out.name), "%s", nm.c_str());
+                ++i;
+            }
+        } else if (tag == "air.arg_type_name" && i + 1 < tup.operands.size()) {
+            std::string tn;
+            if (stitch_md_str(mod, tup.operands[i + 1], tn) && !tn.empty()) {
+                apply_type_name_to_stitch_param(tn, out);
+                ++i;
+            }
+        } else if (tag == "air.struct_type" && i + 1 < tup.operands.size()) {
+            std::string sn;
+            if (stitch_md_str(mod, tup.operands[i + 1], sn) && !sn.empty()) {
+                out.data_type = 1u;
+                std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                ++i;
+            }
+        } else if (tag == "air.read") {
+            out.access = 0u;
+            out.tex_access = 1u;
+        } else if (tag == "air.read_write") {
+            out.access = 1u;
+            out.tex_access = 3u;
+        } else if (tag == "air.write") {
+            out.access = 2u;
+            out.tex_access = 2u;
+        } else if (tag == "air.sample") {
+            out.access = 0u;
+            out.tex_access = 0u;
+        }
+    }
+}
+
+static void extract_stitch_type_recursive(const nvair::AirModule &mod,
+                                          uint32_t ref_1based,
+                                          NVAirStitchableParam &out,
+                                          int depth) {
+    if (depth > 8) {
+        return;
+    }
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::Tuple || m->operands.empty()) {
+        return;
+    }
+    overlay_stitch_tuple_md(mod, *m, out);
+    std::string head;
+    if (stitch_md_str(mod, m->operands[0], head)) {
+        if (head == "air.struct_type") {
+            // Layout: !{!"air.struct_type", size, align, null, !"StructName", !{fields...}}
+            for (size_t i = 1; i < m->operands.size(); ++i) {
+                std::string sn;
+                if (stitch_md_str(mod, m->operands[i], sn) && !sn.empty()) {
+                    out.data_type = 1u;
+                    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                    return;
+                }
+            }
+            return;
+        }
+        if (head == "air.record_field") {
+            return;
+        }
+    }
+    for (uint32_t op : m->operands) {
+        extract_stitch_type_recursive(mod, op, out, depth + 1);
+    }
+}
+
+static void apply_stitching_info_tuple(const nvair::AirModule &mod,
+                                       const nvair::AirMetadata &ex,
+                                       NVAirStitchableReflection &refl) {
+    // Layout: !{!"air.stitching_info", !{!"air.stitching_type", ...ret}, !{!"air.stitching_argument", type, !"name"}, ...}
+    if (ex.operands.size() >= 2) {
+        const nvair::AirMetadata *ret_md = stitch_md_1based(mod, ex.operands[1]);
+        std::string rhead;
+        if (ret_md && ret_md->kind == nvair::MdKind::Tuple && !ret_md->operands.empty() &&
+            stitch_md_str(mod, ret_md->operands[0], rhead) && rhead == "air.stitching_type") {
+            extract_stitch_type_recursive(mod, ex.operands[1], refl.return_type, 0);
+        }
+    }
+    uint32_t arg_cursor = 0u;
+    std::function<void(const nvair::AirMetadata &, int)> walk = [&](const nvair::AirMetadata &node, int depth) {
+        if (depth > 6) {
+            return;
+        }
+        std::string head;
+        if (!node.operands.empty() && stitch_md_str(mod, node.operands[0], head)) {
+            if (head == "air.stitching_argument") {
+                uint32_t target_idx = arg_cursor;
+                uint64_t explicit_idx = 0;
+                if (node.operands.size() >= 2 && stitch_md_u64(mod, node.operands[1], explicit_idx) &&
+                    explicit_idx < NVAIR_MAX_STITCHABLE_ARGS) {
+                    target_idx = static_cast<uint32_t>(explicit_idx);
+                }
+                if (target_idx < refl.num_args) {
+                    for (size_t m = 1; m < node.operands.size(); ++m) {
+                        std::string aname;
+                        if (stitch_md_str(mod, node.operands[m], aname) && !aname.empty() &&
+                            aname.rfind("air.", 0) != 0) {
+                            std::snprintf(refl.args[target_idx].name, sizeof(refl.args[target_idx].name), "%s", aname.c_str());
+                        } else {
+                            extract_stitch_type_recursive(mod, node.operands[m], refl.args[target_idx], 0);
+                        }
+                    }
+                }
+                ++arg_cursor;
+                return;
+            }
+            if (head == "air.stitching_type" || head == "air.struct_type") {
+                return;
+            }
+        }
+        for (uint32_t op : node.operands) {
+            const nvair::AirMetadata *ch = stitch_md_1based(mod, op);
+            if (ch && ch->kind == nvair::MdKind::Tuple) {
+                walk(*ch, depth + 1);
+            }
+        }
+    };
+    walk(ex, 0);
+}
+
+NVAirStatus nvair_reflect_stitchable_function(const void *data,
+                                              size_t size,
+                                              bool is_metallib,
+                                              const char *entry_name,
+                                              NVAirStitchableReflection *out_reflection) {
+    if (!data || size == 0 || !out_reflection) {
+        return NVAIR_ERR_INVALID_ARG;
+    }
+    std::memset(out_reflection, 0, sizeof(*out_reflection));
+
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    const uint8_t *bc_ptr = bytes;
+    size_t bc_size = size;
+    std::string err;
+
+    if (is_metallib || (size >= 4 && std::memcmp(bytes, "MTLB", 4) == 0)) {
+        std::vector<nvair::MetallibSlice> slices;
+        NVAirStatus st = nvair::parse_metallib_container(bytes, size, slices, err);
+        if (st != NVAIR_OK) {
+            return st;
+        }
+        const nvair::MetallibSlice *chosen = nullptr;
+        for (const auto &s : slices) {
+            if (!entry_name || entry_name[0] == '\0' || std::strcmp(s.entry.name, entry_name) == 0) {
+                chosen = &s;
+                break;
+            }
+        }
+        if (!chosen) {
+            return NVAIR_ERR_ENTRY_NOT_FOUND;
+        }
+        bc_ptr = chosen->bitcode_ptr;
+        bc_size = chosen->bitcode_size;
+    }
+
+    nvair::AirModule mod;
+    NVAirStatus st = nvair::parse_llvm_bitcode(bc_ptr, bc_size, mod, err);
+    if (st != NVAIR_OK) {
+        return st;
+    }
+
+    uint32_t fn_idx = nvair::kInvalidId;
+    if (entry_name && entry_name[0] != '\0') {
+        fn_idx = mod.find_function(entry_name);
+    }
+    if (fn_idx == nvair::kInvalidId) {
+        for (uint32_t fi = 0; fi < mod.functions.size(); ++fi) {
+            const auto &f = mod.functions[fi];
+            if (f.is_declaration) {
+                continue;
+            }
+            if (f.name.rfind("_ZN5metal", 0) == 0 || f.name.rfind("air.", 0) == 0 || f.name.rfind("llvm.", 0) == 0) {
+                continue;
+            }
+            fn_idx = fi;
+            break;
+        }
+    }
+    if (fn_idx >= mod.functions.size()) {
+        return NVAIR_ERR_ENTRY_NOT_FOUND;
+    }
+
+    const nvair::AirFunction &fn = mod.functions[fn_idx];
+    if (fn.func_type_id < mod.types.size()) {
+        const nvair::AirType &ft = mod.types[fn.func_type_id];
+        fill_stitch_param_from_air_type(mod, ft.ret_type, out_reflection->return_type);
+        std::snprintf(out_reflection->return_type.name, sizeof(out_reflection->return_type.name), "return");
+    }
+
+    const uint32_t nargs = static_cast<uint32_t>(std::min<size_t>(fn.arg_vals.size(), NVAIR_MAX_STITCHABLE_ARGS));
+    out_reflection->num_args = nargs;
+    for (uint32_t ai = 0; ai < nargs; ++ai) {
+        NVAirStitchableParam &ap = out_reflection->args[ai];
+        ap.index = ai;
+        const nvair::AirValue *av = nvair::get_value(mod, &fn, fn.arg_vals[ai]);
+        if (av) {
+            if (!av->name.empty()) {
+                std::snprintf(ap.name, sizeof(ap.name), "%s", av->name.c_str());
+            } else {
+                std::snprintf(ap.name, sizeof(ap.name), "arg%u", ai);
+            }
+            fill_stitch_param_from_air_type(mod, av->type_id, ap);
+        } else {
+            std::snprintf(ap.name, sizeof(ap.name), "arg%u", ai);
+        }
+    }
+
+    static const char *const kMetaKeys[] {"air.visible", "air.stitchable", "air.kernel", "air.fragment", "air.vertex"};
+    for (const char *mk : kMetaKeys) {
+        auto mit = mod.named_metadata.find(mk);
+        if (mit == mod.named_metadata.end()) {
+            continue;
+        }
+        for (uint32_t md_id : mit->second) {
+            const nvair::AirMetadata *em = stitch_md_0based(mod, md_id);
+            if (!em || em->kind != nvair::MdKind::Tuple || em->operands.empty()) {
+                continue;
+            }
+            const nvair::AirMetadata *fm = stitch_md_1based(mod, em->operands[0]);
+            if (!fm || fm->kind != nvair::MdKind::Value) {
+                continue;
+            }
+            const nvair::AirValue *fv = nvair::get_value(mod, nullptr, fm->value_id);
+            if (!fv || fv->kind != nvair::ValueKind::Function || fv->func_index != fn_idx) {
+                continue;
+            }
+            if (em->operands.size() > 1) {
+                const nvair::AirMetadata *olist = stitch_md_1based(mod, em->operands[1]);
+                if (olist && olist->kind == nvair::MdKind::Tuple && !olist->operands.empty()) {
+                    const nvair::AirMetadata *ot = stitch_md_1based(mod, olist->operands[0]);
+                    if (ot && ot->kind == nvair::MdKind::Tuple) {
+                        overlay_stitch_tuple_md(mod, *ot, out_reflection->return_type);
+                    }
+                }
+            }
+            if (em->operands.size() > 2) {
+                const nvair::AirMetadata *ilist = stitch_md_1based(mod, em->operands[2]);
+                if (ilist && ilist->kind == nvair::MdKind::Tuple) {
+                    const uint32_t m_nargs = static_cast<uint32_t>(
+                        std::min<size_t>(ilist->operands.size(), NVAIR_MAX_STITCHABLE_ARGS));
+                    if (m_nargs > out_reflection->num_args) {
+                        out_reflection->num_args = m_nargs;
+                    }
+                    for (uint32_t ai = 0; ai < m_nargs; ++ai) {
+                        const nvair::AirMetadata *at = stitch_md_1based(mod, ilist->operands[ai]);
+                        if (!at || at->kind != nvair::MdKind::Tuple) {
+                            continue;
+                        }
+                        uint32_t target_idx = ai;
+                        uint64_t explicit_idx = 0;
+                        if (!at->operands.empty() && stitch_md_u64(mod, at->operands[0], explicit_idx) &&
+                            explicit_idx < NVAIR_MAX_STITCHABLE_ARGS) {
+                            target_idx = static_cast<uint32_t>(explicit_idx);
+                        }
+                        out_reflection->args[target_idx].index = target_idx;
+                        overlay_stitch_tuple_md(mod, *at, out_reflection->args[target_idx]);
+                    }
+                }
+            }
+            // Also check optional extra operands (e.g., air.stitching_info) for richer struct/type info.
+            bool applied_stitch_info = false;
+            for (size_t k = 3; k < em->operands.size(); ++k) {
+                const nvair::AirMetadata *ex = stitch_md_1based(mod, em->operands[k]);
+                if (!ex || ex->kind != nvair::MdKind::Tuple || ex->operands.empty()) {
+                    continue;
+                }
+                std::string tag;
+                if (stitch_md_str(mod, ex->operands[0], tag) && tag == "air.stitching_info") {
+                    apply_stitching_info_tuple(mod, *ex, *out_reflection);
+                    applied_stitch_info = true;
+                }
+            }
+            if (!applied_stitch_info) {
+                for (const auto &md_node : mod.metadata) {
+                    if (md_node.kind != nvair::MdKind::Tuple || md_node.operands.empty()) {
+                        continue;
+                    }
+                    std::string tag;
+                    if (stitch_md_str(mod, md_node.operands[0], tag) && tag == "air.stitching_info") {
+                        apply_stitching_info_tuple(mod, md_node, *out_reflection);
+                        break;
+                    }
+                }
+            }
+            return NVAIR_OK;
+        }
+    }
+    return NVAIR_OK;
 }
 }

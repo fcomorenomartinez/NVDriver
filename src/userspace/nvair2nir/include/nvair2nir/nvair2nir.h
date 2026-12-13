@@ -255,6 +255,7 @@ typedef struct NVAirCompileOptions {
     bool dump_nir;
     bool skip_cache;
     bool nonuniform_dispatch;
+    uint8_t max_buffer_align;
     const char *cache_dir;
 } NVAirCompileOptions;
 
@@ -317,6 +318,7 @@ typedef struct NVAirReflection {
     bool writes_depth;
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
+    uint8_t hw_cbuf_only_bits;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
 
@@ -490,6 +492,34 @@ NVAIR_API NVAirStatus nvair_reflect_arg_buffer(const void *data,
                                                uint32_t buffer_index,
                                                NVAirArgBufferReflection **out_reflection);
 NVAIR_API void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl);
+
+#define NVAIR_MAX_STITCHABLE_ARGS 32u
+
+typedef struct NVAirStitchableParam {
+    char name[64];
+    char struct_name[128];
+    uint32_t data_type;
+    uint32_t access;
+    uint32_t index;
+    uint32_t addr_space;
+    uint32_t tex_type;
+    uint32_t tex_data_type;
+    uint32_t tex_access;
+    uint32_t array_len;
+    bool is_depth_texture;
+} NVAirStitchableParam;
+
+typedef struct NVAirStitchableReflection {
+    NVAirStitchableParam return_type;
+    NVAirStitchableParam args[NVAIR_MAX_STITCHABLE_ARGS];
+    uint32_t num_args;
+} NVAirStitchableReflection;
+
+NVAIR_API NVAirStatus nvair_reflect_stitchable_function(const void *data,
+                                                        size_t size,
+                                                        bool is_metallib,
+                                                        const char *entry_name,
+                                                        NVAirStitchableReflection *out_reflection);
 
 NVAIR_API void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]);
 

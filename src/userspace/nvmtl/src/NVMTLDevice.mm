@@ -26,8 +26,8 @@ static constexpr size_t kTscPoolOffset = 0x001E2000u;
 static constexpr size_t kDescPoolBytes = 0x00200000u;
 static constexpr size_t kDescVramBytes = 0x00200000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
-static constexpr size_t kTransientSlabBytes = 0x00100000u;
-static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
+static constexpr size_t kTransientSlabBytes = 0x00010000u;
+static constexpr size_t kTransientBar1SlabBytes = 0x00010000u;
 static constexpr size_t kTransientBar1MaxSlabBytes = 0x00400000u;
 static constexpr size_t kTransientPoolMaxBytes = 0x04000000u;
 static constexpr size_t kDescPatchHistoryMax = 4096u;
@@ -242,6 +242,7 @@ static NSString *familyNameForSM(uint8_t sm) {
     std::string _cacheDir;
     NSString *_deviceName;
     NSString *_familyName;
+    NSString *_architectureName;
     id _architecture;
     id _targetDeviceArchitecture;
     BOOL _metalAssertionsEnabled;
@@ -323,8 +324,29 @@ static NSString *familyNameForSM(uint8_t sm) {
     std::atomic<uint32_t> _inFlightCommandBuffers;
 }
 
+static void enableAngleMetalOnNvidia(void) {
+    const char *opt = getenv("NVMTL_ANGLE_METAL");
+    if (opt && (strcmp(opt, "0") == 0 || strcmp(opt, "false") == 0 || strcmp(opt, "FALSE") == 0 ||
+                strcmp(opt, "no") == 0 || strcmp(opt, "NO") == 0)) {
+        return;
+    }
+    const char *cur = getenv("ANGLE_FEATURE_OVERRIDES_DISABLED");
+    if (cur && strstr(cur, "disableMetalOnNvidia") != nullptr) {
+        return;
+    }
+    if (cur && cur[0] != '\0') {
+        std::string next(cur);
+        next.push_back(':');
+        next.append("disableMetalOnNvidia");
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", next.c_str(), 1);
+    } else {
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", "disableMetalOnNvidia", 1);
+    }
+}
+
 + (void)load {
     attachRuntimeMetalProtocols();
+    enableAngleMetalOnNvidia();
 }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
@@ -421,12 +443,21 @@ static NSString *familyNameForSM(uint8_t sm) {
 
     Class archCls = objc_lookUpClass("MTLArchitecture");
     if (archCls) {
-        id archObj = [[archCls alloc] init];
+        id archObj = nil;
+        SEL initRevSel = sel_registerName("initWithCPUType:cpuSubtype:revision:");
+        if ([archCls instancesRespondToSelector:initRevSel]) {
+            archObj = reinterpret_cast<id (*)(id, SEL, int, int, NSString *)>(objc_msgSend)(
+                [archCls alloc], initRevSel, 0x100004E, static_cast<int>(_hwInfo.sm), @"");
+        } else {
+            archObj = [[archCls alloc] init];
+        }
         if (archObj) {
+            _architectureName = [[NSString alloc] initWithFormat:@"nvidia_sm%u", _hwInfo.sm];
             Ivar nameIv = class_getInstanceVariable(archCls, "_name");
             if (nameIv) {
-                NSString *archName = [NSString stringWithFormat:@"nvidia_sm%u", _hwInfo.sm];
-                object_setIvar(archObj, nameIv, archName);
+                // MTLArchitecture is MRC so object_setIvar does not retain; pass a +1 retained copy
+                // matching -[MTLArchitecture dealloc]'s release and keep _architectureName alive.
+                object_setIvar(archObj, nameIv, (__bridge id)CFRetain((__bridge CFTypeRef)_architectureName));
             }
             _architecture = archObj;
         }
@@ -468,21 +499,28 @@ static NSString *familyNameForSM(uint8_t sm) {
     _cachedQmdBytes = nvair_qmd_size(_airCompiler);
     _compiler = [[NVMTLCompiler alloc] initWithDevice:self];
 
-    // Skip disk shader cache creation for system daemons rooted at /var/empty (e.g. WindowServer).
+    // Skip disk shader cache creation for system daemons rooted at /var/empty (e.g. WindowServer)
+    // and avoid triggering macOS sandbox violations when ~/Library/Caches is read-only.
     NSString *homeDir = NSHomeDirectory();
     if (homeDir && ![homeDir hasPrefix:@"/var/empty"] && ![homeDir hasPrefix:@"/private/var/empty"]) {
+        NSFileManager *fm = [NSFileManager defaultManager];
         NSString *cachesDir = nil;
         NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        if (paths.count > 0) {
+        if (paths.count > 0 && [fm isWritableFileAtPath:paths[0]]) {
             cachesDir = [paths[0] stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
         } else {
-            cachesDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
+            NSString *tmpBase = NSTemporaryDirectory();
+            if (tmpBase && [fm isWritableFileAtPath:tmpBase]) {
+                cachesDir = [tmpBase stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
+            }
         }
         if (cachesDir) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            if ([fm createDirectoryAtPath:cachesDir withIntermediateDirectories:YES attributes:nil error:nil] &&
-                [fm isWritableFileAtPath:cachesDir]) {
-                _cacheDir = cachesDir.UTF8String;
+            BOOL isDir = NO;
+            if (([fm fileExistsAtPath:cachesDir isDirectory:&isDir] && isDir) ||
+                [fm createDirectoryAtPath:cachesDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                if ([fm isWritableFileAtPath:cachesDir]) {
+                    _cacheDir = cachesDir.UTF8String;
+                }
             }
         }
     }
@@ -1306,31 +1344,58 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     const size_t totalBytes = surfPitch * layout->height;
     const size_t rowBytes = layout->width * bpp;
 
-    NVMTLBuffer *stage = [[NVMTLBuffer alloc] initWithDevice:self
-                                                      length:totalBytes
-                                                     options:MTLResourceStorageModeShared
-                                                       bytes:nullptr
-                                                      noCopy:NO
-                                                 deallocator:nil];
+    BOOL pooledStage = NO;
+    NVMTLBuffer *stage = nil;
+    if (!toSysmem) {
+        stage = [self acquireTransientSlabMinBytes:totalBytes];
+        if (stage && [stage contents] && [stage gpuAddress] != 0u) {
+            pooledStage = YES;
+        } else {
+            stage = nil;
+        }
+    }
+    if (!stage) {
+        stage = [[NVMTLBuffer alloc] initWithDevice:self
+                                             length:totalBytes
+                                            options:MTLResourceStorageModeShared
+                                              bytes:nullptr
+                                             noCopy:NO
+                                        deallocator:nil];
+    }
     if (!stage || ![stage contents] || [stage gpuAddress] == 0u) {
         return NO;
     }
 
     uint8_t *staged = static_cast<uint8_t *>([stage contents]);
     if (!toSysmem && !copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, false)) {
+        if (pooledStage) {
+            [self recycleTransientSlab:stage];
+        }
         return NO;
+    }
+    if (!toSysmem) {
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
     }
 
     std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
     if (!_shaderUploadQueue) {
         _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self maxCommandBufferCount:64u];
         if (!_shaderUploadQueue) {
+            if (pooledStage) {
+                [self recycleTransientSlab:stage];
+            }
             return NO;
         }
     }
     id<MTLCommandBuffer> cb = [_shaderUploadQueue commandBuffer];
     id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
     if (!cb || !blit) {
+        if (pooledStage) {
+            [self recycleTransientSlab:stage];
+        }
         return NO;
     }
     if (toSysmem) {
@@ -1358,10 +1423,12 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     [cb commit];
     [cb waitUntilCompleted];
 
-    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
-        return NO;
+    const BOOL ok = (cb.status == MTLCommandBufferStatusCompleted && !cb.error) &&
+                    (!toSysmem || copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, true));
+    if (pooledStage) {
+        [self recycleTransientSlab:stage];
     }
-    return !toSysmem || copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, true);
+    return ok;
 }
 
 - (BOOL)uploadShaderBytesToPrivateSlab:(NVMTLBuffer *)dstSlab
@@ -2025,7 +2092,17 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)supportsDynamicAttributeStride {
-    return NO;
+    return YES;
+}
+- (BOOL)supportsCustomBorderColor {
+    return YES;
+}
+- (BOOL)supportsSamplerAddressModeClampToHalfBorder {
+    return YES;
+}
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
+    const NSUInteger pt = static_cast<NSUInteger>(primitiveType);
+    return (pt <= 4u || pt == 6u) ? YES : NO;
 }
 - (BOOL)supportsMSAAStencilResolve {
     return NO;
@@ -2181,20 +2258,21 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
-    return 256u;
+    // NVIDIA Maxwell+/Ada pitch-linear TIC requires 32B pitch & address alignment (matches nil_image_init).
+    return 32u;
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
     return 16u;
 }
 - (NSUInteger)linearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
     return 32u;
@@ -2343,6 +2421,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
         return YES;
+    case 5002: // MTLGPUFamilyMetal4
+        if (@available(macOS 26.0, *)) {
+            return YES;
+        }
+        return NO;
     default:
         return NO;
     }
@@ -3297,5 +3380,76 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
     (void)pipelineCache;
     [self newComputePipelineStateWithDescriptor:descriptor options:options completionHandler:completionHandler];
 }
+
+#if defined(__MAC_26_0)
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTLTensorSizeAndAlign(self, descriptor);
+}
+
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                            error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTLCreateTensorFromDevice(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueue API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                             error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocator API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                                 error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandBuffer>)newCommandBuffer API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandBuffer(self);
+}
+
+- (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                           error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArgumentTable(self, descriptor, error);
+}
+
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                                 error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCompiler(self, descriptor, error);
+}
+
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+                                                       error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCounterHeap(self, descriptor, error);
+}
+
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
+    return NVMTL4SizeOfCounterHeapEntry(type);
+}
+
+- (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL *)url
+                                        error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArchive(self, url, error);
+}
+
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:
+    (MTL4PipelineDataSetSerializerDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreatePipelineDataSetSerializer(self, descriptor);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4FunctionHandleForBinaryFunction(self, function);
+}
+#endif
 
 @end

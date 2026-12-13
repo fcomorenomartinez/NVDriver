@@ -79,6 +79,7 @@ typedef enum NVMTLAddressMode {
     NVMTL_ADDR_MIRROR_REPEAT = 3,
     NVMTL_ADDR_CLAMP_TO_ZERO = 4,
     NVMTL_ADDR_CLAMP_TO_BORDER = 5,
+    NVMTL_ADDR_CLAMP_TO_HALF_BORDER = 6,
 } NVMTLAddressMode;
 
 typedef enum NVMTLFilter {
@@ -150,6 +151,7 @@ typedef enum NVMTLPrimitiveType {
     NVMTL_PRIM_LINE_STRIP = 2,
     NVMTL_PRIM_TRIANGLE = 3,
     NVMTL_PRIM_TRIANGLE_STRIP = 4,
+    NVMTL_PRIM_TRIANGLE_FAN = 6,
 } NVMTLPrimitiveType;
 
 typedef enum NVMTLIndexType {
@@ -184,6 +186,7 @@ typedef enum NVMTLBorderColor {
     NVMTL_BORDER_TRANSPARENT_BLACK = 0,
     NVMTL_BORDER_OPAQUE_BLACK = 1,
     NVMTL_BORDER_OPAQUE_WHITE = 2,
+    NVMTL_BORDER_CUSTOM = 3,
 } NVMTLBorderColor;
 
 typedef struct NVMTLDeviceInfo {
@@ -295,6 +298,7 @@ typedef struct NVMTLSamplerDesc {
     bool compare_enable;
     NVMTLCompareFunc compare_func;
     NVMTLBorderColor border_color;
+    uint32_t custom_border_u32[4];
     bool force_seams_on_cubemaps;
 } NVMTLSamplerDesc;
 
@@ -501,6 +505,9 @@ typedef struct NVMTLRasterState {
     float depth_bounds_max;
     float line_width;
     float blend_color[4];
+    bool dynamic_logic_op_override;
+    bool dynamic_logic_op_enable;
+    uint8_t dynamic_logic_op;
 } NVMTLRasterState;
 
 typedef struct NVMTLHW3DState {
@@ -728,6 +735,12 @@ bool nvmtl_emit_bind_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                         NVMTLPushBuf *pb,
                                         uint64_t cbuf_gpu_va,
                                         uint32_t stage_mask);
+
+bool nvmtl_emit_bind_root_cbuf_graphics_ex(const NVMTLDeviceInfo *dev,
+                                           NVMTLPushBuf *pb,
+                                           uint64_t cbuf_gpu_va,
+                                           uint32_t stage_mask,
+                                           bool invalidate_const);
 
 uint32_t nvmtl_cbuf_binding_size(const NVMTLDeviceInfo *dev, uint64_t gpu_va, uint32_t size);
 

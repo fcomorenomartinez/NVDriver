@@ -31,8 +31,8 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
-static constexpr uint32_t kCacheFormatVersion = 42u;
-static constexpr uint32_t kDiskCacheVersion = 47u;
+static constexpr uint32_t kCacheFormatVersion = 44u;
+static constexpr uint32_t kDiskCacheVersion = 52u;
 
 struct Sha256Ctx {
     uint32_t state[8];
@@ -370,7 +370,7 @@ void compute_compile_cache_key(uint8_t sm,
                                uint32_t archive_version) {
     Sha256Ctx ctx;
     sha256_init(ctx);
-    const uint32_t revision = archive_version == 1u ? kLegacyCacheFormatVersion : (archive_version == 2u ? 40u : 41u);
+    const uint32_t revision = archive_version == 1u ? kLegacyCacheFormatVersion : (archive_version == 2u ? 40u : 43u);
     sha256_update(ctx, &revision, sizeof(revision));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
@@ -448,6 +448,11 @@ void compute_compile_cache_key(uint8_t sm,
             }
         }
         sha256_update(ctx, opts->prev_stage_prim_omap, sizeof(opts->prev_stage_prim_omap));
+        if (opts->max_buffer_align != 0u) {
+            static const uint8_t kMbaTag[4] {'M', 'B', 'A', 0u};
+            sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
+            sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
+        }
     }
     sha256_final(ctx, out_key);
 }

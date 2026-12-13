@@ -44,6 +44,21 @@ uint32_t AirToNirConverter::get_ptr_max_align(uint32_t vid, int depth) const {
             return align_for_byte_offset(get_ptr_max_align(base_vid, depth + 1), byte_off);
         }
     }
+    if (opts && opts->max_buffer_align > 0u && !hw_cbuf_ptrs.count(vid)) {
+        uint32_t as = kAddrSpaceDevice;
+        auto asit = ptr_addrspace.find(vid);
+        if (asit != ptr_addrspace.end()) {
+            as = asit->second;
+        } else if (v->type_id < mod.types.size()) {
+            const AirType &pt = mod.types[v->type_id];
+            if (pt.kind == TypeKind::Pointer || pt.kind == TypeKind::OpaquePointer) {
+                as = pt.addrspace;
+            }
+        }
+        if (as == kAddrSpaceDevice || as == kAddrSpaceConstant) {
+            return normalize_align_mul(opts->max_buffer_align, 8u);
+        }
+    }
     return 16u;
 }
 
@@ -374,6 +389,11 @@ uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
 }
 
 bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
+    if (cn.find("sincos.") != std::string::npos ||
+        cn.find("modf.") != std::string::npos ||
+        cn.find("frexp.") != std::string::npos) {
+        return false;
+    }
     return cn.find("air.read_texture_") == 0 ||
            cn.find("air.sample_") == 0 ||
            cn.find("air.gather_") == 0 ||
@@ -386,6 +406,8 @@ bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
            cn.find("air.is_null_texture") == 0 ||
            cn.find("air.get_buffer_size") == 0 ||
            cn.find("air.convert.") == 0 ||
+           cn.find("air.unpack.") == 0 ||
+           cn.find("air.pack.") == 0 ||
            cn.find("air.fast_") == 0 ||
            cn.find("air.precise_") == 0 ||
            cn.find("air.fma.") == 0 ||
@@ -410,6 +432,7 @@ bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
            cn.find("air.is_uniform") == 0 ||
            cn.find("air.is_function_constant_defined") == 0 ||
            cn.find("air.normalize_function_constant_predicate") == 0 ||
+           cn.find("air.simdgroup_matrix_8x8_init") == 0 ||
            cn.find("air.simdgroup_matrix_8x8_load") == 0 ||
            cn.find("air.simdgroup_matrix_8x8_multiply") == 0;
 }
@@ -542,6 +565,12 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
                 if (inst.operands.size() < 2 || !is_non_global(inst.operands[1])) {
+                    return true;
+                }
+                continue;
+            }
+            if (cn.find("air.simdgroup_matrix_8x8_store") == 0) {
+                if (inst.operands.size() < 3 || !is_non_global(inst.operands[2])) {
                     return true;
                 }
                 continue;
@@ -964,6 +993,9 @@ bool AirToNirConverter::fn_params_reads_precede_all_global_writes(
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
                 return inst.operands.size() < 2 || !is_non_global(inst.operands[1]);
+            }
+            if (cn.find("air.simdgroup_matrix_8x8_store") == 0) {
+                return inst.operands.size() < 3 || !is_non_global(inst.operands[2]);
             }
             if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
                 return true;
@@ -1788,7 +1820,17 @@ void AirToNirConverter::find_escaped_allocas() {
             } else if (inst.op == InstOp::Call && !inst.operands.empty()) {
                 const AirValue *cv = get_value(mod, &fn, inst.operands[0]);
                 const std::string &cn = cv ? cv->name : "";
-                if (cn.find("llvm.lifetime.") != 0 && cn.find("llvm.dbg.") != 0 && cn.find("llvm.invariant.") != 0) {
+                const bool is_sincos_out =
+                    (oi == 2u) &&
+                    (cn.find("air.sincos.") == 0 || cn.find("air.fast_sincos.") == 0 || cn.find("air.precise_sincos.") == 0) &&
+                    !is_aggregate_type(mod, path.cur_air_ty) &&
+                    !is_aggregate_type(mod, inst.type_id) &&
+                    scalar_bit_size(mod, inst.type_id) == scalar_bit_size(mod, path.cur_air_ty) &&
+                    value_num_components(mod, inst.type_id) == value_num_components(mod, path.cur_air_ty);
+                if (!is_sincos_out &&
+                    cn.find("llvm.lifetime.") != 0 &&
+                    cn.find("llvm.dbg.") != 0 &&
+                    cn.find("llvm.invariant.") != 0) {
                     escaped_allocas.insert(path.root_alloca);
                 }
             } else {
@@ -2268,7 +2310,11 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     written_worklist.push_back(inst.operands[2]);
                 }
             } else if (cv &&
-                       (cv->name.find("air.store.") == 0 || cv->name.find("air.simdgroup_matrix_8x8_store") == 0)) {
+                       (cv->name.find("air.store.") == 0 ||
+                        cv->name.find("air.simdgroup_matrix_8x8_store") == 0 ||
+                        cv->name.find("air.sincos.") == 0 ||
+                        cv->name.find("air.fast_sincos.") == 0 ||
+                        cv->name.find("air.precise_sincos.") == 0)) {
                 if (inst.operands.size() >= 3) {
                     written_worklist.push_back(inst.operands[2]);
                 }

@@ -177,10 +177,11 @@ bool nvmtl_push_validate(const NVMTLPushBuf *pb) {
     return cur == pb->cur;
 }
 
-/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws. */
+/* Turing+ MME2 macros shared across SM75..SM120 for indirect draws & priv regs. */
 #define NVMTL_MME_DRAW_INDIRECT 0u
 #define NVMTL_MME_DRAW_INDEXED_INDIRECT 1u
 #define NVMTL_MME_DRAW_MESH_INDIRECT 2u
+#define NVMTL_MME_SET_PRIV_REG 3u
 
 static const uint32_t kMmeDrawIndirect[45] = {
     0x00000003u, 0x1d080000u, 0x31c00300u, 0x00140003u, 0x1d180455u, 0x31c10300u, 0x20200003u, 0x01c00000u, 0x300c0300u,
@@ -206,6 +207,14 @@ static const uint32_t kMmeDrawMeshIndirect[45] = {
     0x10d40003u, 0x18c00427u, 0x303c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
 };
 
+/* Turing+ MME2 macro matching Mesa NVK nvk_mme_set_priv_reg (WFI + FALCON04 masked priv reg RMW). */
+static const uint32_t kMmeSetPrivReg[36] = {
+    0x00000003u, 0x1d080000u, 0x31c00300u, 0x00d40003u, 0x18c00411u, 0x31c10300u, 0x10d40003u, 0x18c00740u, 0x300c0300u,
+    0x2a200003u, 0x02c00631u, 0x301c0300u, 0x00000003u, 0x18c00000u, 0x31818300u, 0x00000003u, 0x18c02000u, 0xf18c6300u,
+    0x00000003u, 0x18c00340u, 0x3191db00u, 0x00d40003u, 0x18c00410u, 0x318c0300u, 0x00000007u, 0x18c007ffu, 0xb43c7700u,
+    0x00000003u, 0x18c00000u, 0x318c0300u, 0x00000003u, 0x18c00000u, 0x318c0301u, 0x00000003u, 0x18c00000u, 0x318c0300u,
+};
+
 bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              uint64_t tic_pool_va,
@@ -222,7 +231,7 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
 
     const struct nv_device_info *nvdev = get_nv_dev(dev);
     struct nv_push p;
-    if (!push_begin(pb, 720u, &p)) {
+    if (!push_begin(pb, 800u, &p)) {
         return false;
     }
 
@@ -330,9 +339,37 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
         P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
         P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
         P_INLINE_ARRAY(&p, kMmeDrawMeshIndirect, (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t)));
+        mme_pos += (uint32_t)(sizeof(kMmeDrawMeshIndirect) / sizeof(uint32_t));
+
+        P_MTHD(&p, NV9097, LOAD_MME_START_ADDRESS_RAM_POINTER);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM_POINTER(&p, NVMTL_MME_SET_PRIV_REG);
+        P_NV9097_LOAD_MME_START_ADDRESS_RAM(&p, mme_pos);
+        P_1INC(&p, NV9097, LOAD_MME_INSTRUCTION_RAM_POINTER);
+        P_NV9097_LOAD_MME_INSTRUCTION_RAM_POINTER(&p, mme_pos);
+        P_INLINE_ARRAY(&p, kMmeSetPrivReg, (uint32_t)(sizeof(kMmeSetPrivReg) / sizeof(uint32_t)));
     }
     if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D && dev->cls_eng3d < NVMTL_CLS_BLACKWELL_3D) {
         P_IMMD(&p, NVC597, SET_MME_DATA_FIFO_CONFIG, FIFO_SIZE_SIZE_4KB);
+    }
+    if (dev->cls_eng3d >= NVMTL_CLS_TURING_3D) {
+        /* Enable fragment helper invocation global memory loads (clear bit 3 of
+         * gr_gpcs_tpcs_sm_disp_ctrl) so uniform promotion (R2UR) on partial-mask
+         * pixel warps along triangle edges never reads 0 from a helper lane. */
+        const uint32_t sm_disp_ctrl_reg =
+            (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) ? 0x4243a4u : 0x419ba4u;
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, 1u << 3);
+        P_INLINE_DATA(&p, sm_disp_ctrl_reg);
+
+        /* Disable Out Of Range Address warp exceptions on unused cross-stage outputs
+         * (clear bit 14 of gr_gpcs_tpcs_sms_hww_warp_esr_report_mask), matching NVK. */
+        const uint32_t warp_esr_mask_reg =
+            (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) ? 0x4246a8u : 0x419ea8u;
+        P_1INC(&p, NV9097, CALL_MME_MACRO(NVMTL_MME_SET_PRIV_REG));
+        P_INLINE_DATA(&p, 0u);
+        P_INLINE_DATA(&p, 1u << 14);
+        P_INLINE_DATA(&p, warp_esr_mask_reg);
     }
     if (dev->cls_eng3d >= NVMTL_CLS_HOPPER_3D) {
         P_IMMD(&p, NVCB97, SET_TEXTURE_HEADER_VERSION, 1u);
@@ -1494,7 +1531,7 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 268u, &p)) {
+    if (!push_begin(pb, 304u, &p)) {
         return false;
     }
 
@@ -1712,6 +1749,18 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
                    .a_enable = (b->write_mask & 0x8u) != 0u,
                });
     }
+    for (uint32_t a = color_count; a < NVMTL_MAX_COLOR_TARGETS; ++a) {
+        P_IMMD(&p, NV9097, SET_BLEND(a), ENABLE_FALSE);
+        P_IMMD(&p,
+               NV9097,
+               SET_CT_WRITE(a),
+               {
+                   .r_enable = false,
+                   .g_enable = false,
+                   .b_enable = false,
+                   .a_enable = false,
+               });
+    }
 
     if (!mesh_pipe) {
         uint32_t count = pipe->num_vertex_attribs;
@@ -1878,7 +1927,7 @@ bool nvmtl_emit_raster_state(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 64u, &p)) {
+    if (!push_begin(pb, 72u, &p)) {
         return false;
     }
 
@@ -1969,6 +2018,31 @@ bool nvmtl_emit_raster_state(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const
     P_NV9097_SET_BLEND_CONST_GREEN(&p, float_bits(rs->blend_color[1]));
     P_NV9097_SET_BLEND_CONST_BLUE(&p, float_bits(rs->blend_color[2]));
     P_NV9097_SET_BLEND_CONST_ALPHA(&p, float_bits(rs->blend_color[3]));
+
+    if (rs->dynamic_logic_op_override) {
+        P_IMMD(&p, NV9097, SET_LOGIC_OP, rs->dynamic_logic_op_enable ? ENABLE_TRUE : ENABLE_FALSE);
+        if (rs->dynamic_logic_op_enable) {
+            static const uint32_t kDynLogicOpTable[16] = {
+                NV9097_SET_LOGIC_OP_FUNC_V_CLEAR,
+                NV9097_SET_LOGIC_OP_FUNC_V_SET,
+                NV9097_SET_LOGIC_OP_FUNC_V_COPY,
+                NV9097_SET_LOGIC_OP_FUNC_V_COPY_INVERTED,
+                NV9097_SET_LOGIC_OP_FUNC_V_NOOP,
+                NV9097_SET_LOGIC_OP_FUNC_V_INVERT,
+                NV9097_SET_LOGIC_OP_FUNC_V_AND,
+                NV9097_SET_LOGIC_OP_FUNC_V_NAND,
+                NV9097_SET_LOGIC_OP_FUNC_V_OR,
+                NV9097_SET_LOGIC_OP_FUNC_V_NOR,
+                NV9097_SET_LOGIC_OP_FUNC_V_XOR,
+                NV9097_SET_LOGIC_OP_FUNC_V_EQUIV,
+                NV9097_SET_LOGIC_OP_FUNC_V_AND_REVERSE,
+                NV9097_SET_LOGIC_OP_FUNC_V_AND_INVERTED,
+                NV9097_SET_LOGIC_OP_FUNC_V_OR_REVERSE,
+                NV9097_SET_LOGIC_OP_FUNC_V_OR_INVERTED,
+            };
+            P_IMMD(&p, NV9097, SET_LOGIC_OP_FUNC, kDynLogicOpTable[rs->dynamic_logic_op & 0xfu]);
+        }
+    }
 
     push_end(pb, &p);
     return true;
@@ -2242,12 +2316,20 @@ bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+bool nvmtl_emit_bind_root_cbuf_graphics_ex(const NVMTLDeviceInfo *dev,
+                                           NVMTLPushBuf *pb,
+                                           uint64_t cbuf_gpu_va,
+                                           uint32_t stage_mask,
+                                           bool invalidate_const) {
+    return nvmtl_emit_bind_cbuf_graphics(
+        dev, pb, NV_ROOT_CBUF_INDEX, cbuf_gpu_va, NV_ROOT_CBUF_TOTAL_SIZE, stage_mask, invalidate_const);
+}
+
 bool nvmtl_emit_bind_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
                                         NVMTLPushBuf *pb,
                                         uint64_t cbuf_gpu_va,
                                         uint32_t stage_mask) {
-    return nvmtl_emit_bind_cbuf_graphics(
-        dev, pb, NV_ROOT_CBUF_INDEX, cbuf_gpu_va, NV_ROOT_CBUF_TOTAL_SIZE, stage_mask, true);
+    return nvmtl_emit_bind_root_cbuf_graphics_ex(dev, pb, cbuf_gpu_va, stage_mask, true);
 }
 
 static uint32_t to_hw_topology(NVMTLPrimitiveType pt) {
@@ -2260,6 +2342,8 @@ static uint32_t to_hw_topology(NVMTLPrimitiveType pt) {
         return NV9097_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP;
     case NVMTL_PRIM_TRIANGLE_STRIP:
         return NV9097_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP;
+    case NVMTL_PRIM_TRIANGLE_FAN:
+        return NV9097_SET_PRIMITIVE_TOPOLOGY_V_LEGACY_TRIANGLEFAN;
     case NVMTL_PRIM_TRIANGLE:
     default:
         return NV9097_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST;

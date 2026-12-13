@@ -10,11 +10,12 @@
 #include <cstring>
 #include <memory>
 
-static constexpr size_t kCmdBufPushBytes = 64u * 1024u;
-static constexpr size_t kCmdBufPushBytesMid = 128u * 1024u;
+static constexpr size_t kCmdBufPushBytes = 16u * 1024u;
+static constexpr size_t kCmdBufPushBytesMid = 64u * 1024u;
 static constexpr size_t kCmdBufPushBytesLarge = 256u * 1024u;
-static constexpr size_t kTransientSlabMid = 512u * 1024u;
+static constexpr size_t kTransientSlabMid = 256u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
+static constexpr size_t kTransientSlabXLarge = 4u * 1024u * 1024u;
 
 static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuffer *cb) {
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -887,7 +888,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
         const NSUInteger slabCount = _transientSlabs.count;
         size_t reqBytes = size;
-        if (slabCount >= 2u && reqBytes < kTransientSlabLarge) {
+        if (slabCount >= 3u && reqBytes < kTransientSlabXLarge) {
+            reqBytes = kTransientSlabXLarge;
+        } else if (slabCount >= 2u && reqBytes < kTransientSlabLarge) {
             reqBytes = kTransientSlabLarge;
         } else if (slabCount == 1u && reqBytes < kTransientSlabMid) {
             reqBytes = kTransientSlabMid;
@@ -1068,6 +1071,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
         } else {
             [self addResourceToActiveSegment:root storage:storage access:reqAcc];
+            if (root.subRectShadowTex) {
+                [self addResourceToActiveSegment:root.subRectShadowTex storage:storage access:reqAcc];
+            }
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead) && !(root.isWriteCombinedSysmem && _nvDevice.hasUncachedWcSysmem)) {
                     _needSysmemRead = YES;
@@ -1371,7 +1377,9 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
     // prologue in strict hardware submission order (including enqueued / out-of-order commits).
     const BOOL reservePrologueSlot = _gpfifoPacketByteOffsets.empty();
     if (reservePrologueSlot && !_prologueSlice.valid) {
-        _prologueSlice = [self allocTransientBytes:8192u align:256u];
+        const size_t proBytes =
+            (_nvQueue.channelInitialized && _nvDevice.descWriteSeq == _nvQueue.syncedDescSeq) ? 1024u : 8192u;
+        _prologueSlice = [self allocTransientBytes:proBytes align:256u];
     }
 
     if (_usedComputeOrRender && !_nvQueue.isAsyncCopyQueue) {
@@ -1395,13 +1403,21 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         }
     }
 
-    std::vector<NVMTLGpfifoWireEntry> batch;
-    batch.reserve(_pendingGpfifo.size() + (reservePrologueSlot ? 1u : 0u));
-    if (reservePrologueSlot) {
-        NVMTLGpfifoWireEntry placeholder {};
-        batch.push_back(placeholder);
+    const size_t batchCount = _pendingGpfifo.size() + (reservePrologueSlot ? 1u : 0u);
+    NVMTLGpfifoWireEntry stackBatch[16];
+    std::vector<NVMTLGpfifoWireEntry> heapBatch;
+    NVMTLGpfifoWireEntry *batchPtr = stackBatch;
+    if (batchCount > 16u) {
+        heapBatch.resize(batchCount);
+        batchPtr = heapBatch.data();
     }
-    batch.insert(batch.end(), _pendingGpfifo.begin(), _pendingGpfifo.end());
+    size_t bIdx = 0u;
+    if (reservePrologueSlot) {
+        batchPtr[bIdx++] = NVMTLGpfifoWireEntry {};
+    }
+    if (!_pendingGpfifo.empty()) {
+        memcpy(batchPtr + bIdx, _pendingGpfifo.data(), _pendingGpfifo.size() * sizeof(NVMTLGpfifoWireEntry));
+    }
     _pendingGpfifo.clear();
 
     uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
@@ -1423,15 +1439,21 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
     }
 
-    const size_t pktCap = 16u + batch.size() * sizeof(NVMTLGpfifoWireEntry);
-    std::vector<uint8_t> packet(pktCap, 0u);
+    const size_t pktCap = 16u + batchCount * sizeof(NVMTLGpfifoWireEntry);
+    uint8_t stackPkt[512];
+    std::vector<uint8_t> heapPkt;
+    uint8_t *pktPtr = stackPkt;
+    if (pktCap > sizeof(stackPkt)) {
+        heapPkt.resize(pktCap, 0u);
+        pktPtr = heapPkt.data();
+    }
     size_t pktSize = nvmtl_encode_gpfifo_kernel_cmd_flags(
-        packet.data(), packet.size(), batch.data(), static_cast<uint32_t>(batch.size()), submitFlags);
+        pktPtr, pktCap, batchPtr, static_cast<uint32_t>(batchCount), submitFlags);
     if (pktSize == 0u) {
         return;
     }
 
-    void *writtenDst = [self writeKernelCommandPacket:packet.data() size:pktSize storage:storage];
+    void *writtenDst = [self writeKernelCommandPacket:pktPtr size:pktSize storage:storage];
 
     if (writtenDst) {
         void *cmdStart = nullptr;
@@ -1748,6 +1770,32 @@ static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
         [_nvDevice commandBufferDidCommit];
     }
     [super commit];
+}
+
+- (void)nvEncodeTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier {
+    if (reportVa == 0u) {
+        return;
+    }
+    if (res) {
+        [self trackResource:res access:kNVMTLResAccessWrite];
+    }
+    nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [self ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+}
+
+- (void)nvEncodeResolveTimestampsFromVa:(uint64_t)srcVa
+                                   toVa:(uint64_t)dstVa
+                                  count:(uint32_t)count
+                             backingRes:(nullable id)srcRes {
+    if (srcVa == 0u || dstVa == 0u || count == 0u) {
+        return;
+    }
+    [self markUsedGraphicsEngine];
+    if (srcRes) {
+        [self trackResource:srcRes access:kNVMTLResAccessRead];
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:32u];
+    nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+    nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, count);
 }
 
 @end
