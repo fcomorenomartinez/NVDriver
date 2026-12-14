@@ -357,6 +357,7 @@ struct AirArgDesc {
     uint32_t gl_binding = 0;
     bool has_gl_binding = false;
     bool has_explicit_location = false;
+    uint32_t alignment = 0;
     bool is_gl_default_uniform = false;
     bool is_gl_uniform = false;
     bool is_gl_tf_buffer = false;
@@ -390,6 +391,7 @@ struct AirEntryPoint {
     uint16_t metal_version[3] {0, 0, 0};
     uint16_t workgroup_size[3] {1, 1, 1};
     bool has_fixed_workgroup_size = false;
+    uint16_t max_threads_per_threadgroup = 0;
     uint16_t max_vertices = 0;
     uint16_t max_primitives = 0;
     uint8_t mesh_topology = 4;

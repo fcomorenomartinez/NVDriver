@@ -1914,6 +1914,11 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     hw_cbuf_ptrs[inst.result_val] = hcit->second;
                     changed = true;
                 }
+                auto rhait = root_handle_array_ptrs.find(inst.operands[0]);
+                if (rhait != root_handle_array_ptrs.end() && !root_handle_array_ptrs.count(inst.result_val)) {
+                    root_handle_array_ptrs[inst.result_val] = rhait->second;
+                    changed = true;
+                }
                 ConstGlobalPtr cgp;
                 if (resolve_const_global_ptr(inst.operands[0], cgp) && !const_global_ptrs.count(inst.result_val)) {
                     cgp.is_static = false;
@@ -1993,6 +1998,11 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     hw_cbuf_ptrs[inst.result_val] = hcit->second;
                     changed = true;
                 }
+                auto rhait = root_handle_array_ptrs.find(inst.operands[0]);
+                if (rhait != root_handle_array_ptrs.end() && !root_handle_array_ptrs.count(inst.result_val)) {
+                    root_handle_array_ptrs[inst.result_val] = rhait->second;
+                    changed = true;
+                }
                 ConstGlobalPtr cgp;
                 if (resolve_const_global_ptr(inst.operands[0], cgp) && !const_global_ptrs.count(inst.result_val)) {
                     const_global_ptrs[inst.result_val] = cgp;
@@ -2053,6 +2063,15 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     hw_cbuf_ptrs[inst.result_val] = hc1->second;
                     changed = true;
                 }
+                auto rha1 = root_handle_array_ptrs.find(inst.operands[1]);
+                auto rha2 = root_handle_array_ptrs.find(inst.operands[2]);
+                if (rha1 != root_handle_array_ptrs.end() &&
+                    rha2 != root_handle_array_ptrs.end() &&
+                    rha1->second.is_sampler == rha2->second.is_sampler &&
+                    !root_handle_array_ptrs.count(inst.result_val)) {
+                    root_handle_array_ptrs[inst.result_val] = rha1->second;
+                    changed = true;
+                }
                 const uint32_t ka1 = get_known_ptr_align(inst.operands[1]);
                 const uint32_t ka2 = get_known_ptr_align(inst.operands[2]);
                 if (ka1 > 0u && ka2 > 0u) {
@@ -2075,11 +2094,14 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 bool any_ro = false;
                 bool all_ka = true;
                 bool all_hc = true;
+                bool all_rha = true;
+                bool has_rha = false;
                 bool has_phi_sp = false;
                 uint32_t phi_sp = kAddrSpaceDevice;
                 uint32_t phi_ka = 16u;
                 uint32_t phi_ma = 16u;
                 HwCbufPtr phi_hc {};
+                RootHandleArrayPtr phi_rha {};
                 for (size_t oi = 0; oi < inst.operands.size(); ++oi) {
                     const uint32_t opv = inst.operands[oi];
                     const AirValue *ov = get_value(mod, &fn, opv);
@@ -2105,6 +2127,17 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     } else if (hcit->second.bank != phi_hc.bank) {
                         all_hc = false;
                     }
+                    if (!is_null_op) {
+                        auto rhait = root_handle_array_ptrs.find(opv);
+                        if (rhait == root_handle_array_ptrs.end()) {
+                            all_rha = false;
+                        } else if (!has_rha) {
+                            phi_rha = rhait->second;
+                            has_rha = true;
+                        } else if (rhait->second.is_sampler != phi_rha.is_sampler) {
+                            all_rha = false;
+                        }
+                    }
                     const uint32_t oka = get_known_ptr_align(opv);
                     if (oka == 0u) {
                         all_ka = false;
@@ -2125,6 +2158,10 @@ void AirToNirConverter::propagate_pointer_provenance() {
                 }
                 if (all_hc && !hw_cbuf_ptrs.count(inst.result_val)) {
                     hw_cbuf_ptrs[inst.result_val] = phi_hc;
+                    changed = true;
+                }
+                if (all_rha && has_rha && !root_handle_array_ptrs.count(inst.result_val)) {
+                    root_handle_array_ptrs[inst.result_val] = phi_rha;
                     changed = true;
                 }
                 if (all_ka) {

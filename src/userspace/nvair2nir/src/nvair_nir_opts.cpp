@@ -906,13 +906,21 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     if (out_smem_scratch_per_thread) {
         *out_smem_scratch_per_thread = 0u;
     }
-    // Target >= 8 resident warps/SM on Turing (64 KiB SMEM) and >= 6 warps/SM on SM80+ (100+ KiB SMEM),
-    // allowing 512B per-thread compute scratch frames (e.g. descriptor extraction) to stay in fast SMEM.
+    // On SM80+/Ada, SMEM and L1 data cache share the same 128 KiB SRAM per SM.
+    // Lowering >=128B per-thread scratch (e.g. BVH stacks, 512B descriptor frames) into SMEM
+    // shrinks L1 cache from 128 KiB -> 28 KiB and halves warp occupancy (-19% on Path Tracer).
+    // Cap SM80+ SMEM scratch at 64B/thread by default (override via NVMTL_MAX_SMEM_SCRATCH).
     const uint32_t sm_max_smem = (dev.sm_smem_size_count > 0u)
                                      ? static_cast<uint32_t>(dev.sm_smem_sizes_kB[dev.sm_smem_size_count - 1u]) * 1024u
                                      : 65536u;
     const uint32_t warp_divisor = (sm_max_smem >= 98304u) ? 6u : 8u;
-    const uint32_t max_frame_bytes = std::min<uint32_t>(1024u, ((sm_max_smem / warp_divisor) / 32u) & ~3u);
+    uint32_t max_frame_bytes =
+        (dev.sm >= 80u) ? 64u : std::min<uint32_t>(1024u, ((sm_max_smem / warp_divisor) / 32u) & ~3u);
+    if (const char *capEnv = std::getenv("NVMTL_MAX_SMEM_SCRATCH")) {
+        if (capEnv[0] != '\0') {
+            max_frame_bytes = static_cast<uint32_t>(std::strtoul(capEnv, nullptr, 0));
+        }
+    }
     if (!nir ||
         nir->info.stage != MESA_SHADER_COMPUTE ||
         nir->scratch_size == 0u ||
@@ -1169,9 +1177,9 @@ bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
     return true;
 }
 
-static bool is_read_loop(nir_loop *loop) {
+static unsigned strip_mine_width(nir_loop *loop, bool &arithmetic) {
     if (nir_loop_has_continue_construct(loop) || loop->control != nir_loop_control_none) {
-        return false;
+        return 0;
     }
     nir_block *head = nir_loop_first_block(loop);
     nir_block *tail = nir_loop_last_block(loop);
@@ -1181,38 +1189,50 @@ static bool is_read_loop(nir_loop *loop) {
         !exec_list_is_empty(&tail->instr_list) ||
         !nir_cf_list_is_empty_block(&test->else_list) ||
         !exec_list_is_singular(&test->then_list)) {
-        return false;
+        return 0;
     }
     auto *stop = nir_if_first_then_block(test);
     if (!exec_list_is_singular(&stop->instr_list) ||
         !nir_block_ends_in_jump(stop) ||
         nir_instr_as_jump(nir_block_last_instr(stop))->type != nir_jump_break) {
-        return false;
+        return 0;
     }
 
     unsigned cost = 0;
-    bool reads = false;
+    unsigned phis = 0;
+    unsigned reads = 0;
+    unsigned read_bits = 0;
     nir_foreach_instr(instr, head) {
-        if (instr->type == nir_instr_type_intrinsic) {
-            auto *load = nir_instr_as_intrinsic(instr);
-            if (load->intrinsic != nir_intrinsic_load_global_constant ||
-                !(nir_intrinsic_access(load) & ACCESS_CAN_REORDER) ||
-                (nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
-                return false;
-            }
-            reads = true;
-        } else if (instr->type != nir_instr_type_phi &&
-                   instr->type != nir_instr_type_alu &&
-                   instr->type != nir_instr_type_load_const) {
-            return false;
-        }
         ++cost;
+        if (instr->type == nir_instr_type_intrinsic) {
+            auto *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_load_global_constant ||
+                !(nir_intrinsic_access(intrin) & ACCESS_CAN_REORDER) ||
+                (nir_intrinsic_access(intrin) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                return 0;
+            }
+            ++reads;
+            read_bits += intrin->def.num_components * intrin->def.bit_size;
+        } else if (instr->type == nir_instr_type_phi) {
+            ++phis;
+        } else if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const) {
+            return 0;
+        }
     }
-    // Use the NIR unroller's per-iteration budget to bound code growth.
-    return reads && cost <= 26;
+    arithmetic = !reads;
+    if (arithmetic) {
+        // Amortize the backedge of a short recurrence, keeping the cloned body within the two-way read budget.
+        return phis >= 2u && cost <= 13u ? 4u : 0u;
+    }
+    // Packed inputs may expand to several scalar conversions after NIR scalarization.
+    const bool pair = reads == 2 && read_bits <= 64;
+    if (cost > (pair ? 40u : 26u)) {
+        return 0;
+    }
+    return pair ? 4 : 2;
 }
 
-static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
+static nir_def *loop_backedges(nir_builder *b, nir_loop *loop, bool arithmetic) {
     nir_block *head = nir_loop_first_block(loop);
     nir_block *tail = nir_loop_last_block(loop);
     nir_if *test = nir_block_get_following_if(head);
@@ -1246,19 +1266,21 @@ static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
             if (post && (!nir_src_is_const(seed) || nir_src_as_uint(seed) != 0)) {
                 return nullptr;
             }
-            // Leave simple forward scans alone when the induction value only feeds additions.
-            bool additive = true;
-            nir_foreach_use(use, &p->def) {
-                if (!nir_src_is_if(use) && nir_src_use_instr(use)->block == head) {
-                    nir_instr *consumer = nir_src_use_instr(use);
-                    if (consumer->type != nir_instr_type_alu || nir_instr_as_alu(consumer)->op != nir_op_iadd) {
-                        additive = false;
-                        break;
+            if (!arithmetic) {
+                // Leave simple forward scans alone when the induction value only feeds additions.
+                bool additive = true;
+                nir_foreach_use(use, &p->def) {
+                    if (!nir_src_is_if(use) && nir_src_use_instr(use)->block == head) {
+                        nir_instr *consumer = nir_src_use_instr(use);
+                        if (consumer->type != nir_instr_type_alu || nir_instr_as_alu(consumer)->op != nir_op_iadd) {
+                            additive = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if (additive) {
-                return nullptr;
+                if (additive) {
+                    return nullptr;
+                }
             }
             initial = seed.ssa;
             break;
@@ -1278,12 +1300,14 @@ static nir_def *read_loop_backedges(nir_builder *b, nir_loop *loop) {
     return distance;
 }
 
-static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
-    if (!is_read_loop(loop)) {
+static bool strip_mine_loop(nir_shader *nir, nir_loop *loop) {
+    bool arithmetic = false;
+    const unsigned width = strip_mine_width(loop, arithmetic);
+    if (!width) {
         return false;
     }
     nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
-    nir_def *distance = read_loop_backedges(&b, loop);
+    nir_def *distance = loop_backedges(&b, loop, arithmetic);
     if (!distance) {
         return false;
     }
@@ -1314,7 +1338,6 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
         c.next = &c.copy->def;
     }
     auto *map = _mesa_pointer_hash_table_create(nullptr);
-    constexpr unsigned width = 2;
     nir_break_if(&b, nir_ult_imm(&b, &remaining->def, width));
     for (unsigned i = 0; i < width; ++i) {
         // Update all phi inputs together, including cross-coupled recurrences.
@@ -1351,10 +1374,10 @@ static bool strip_mine_reads(nir_shader *nir, nir_loop *loop) {
     return true;
 }
 
-void nvair_opt_strip_mine_reads(nir_shader *nir) {
+void nvair_opt_strip_mine_loops(nir_shader *nir) {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
     bool progress = false;
-    nir_foreach_loop(loop, impl) { progress |= strip_mine_reads(nir, loop); }
+    nir_foreach_loop(loop, impl) { progress |= strip_mine_loop(nir, loop); }
     if (nir_progress(progress, impl, nir_metadata_none)) {
         nir_opt_constant_folding(nir);
         nir_opt_algebraic(nir);

@@ -792,14 +792,16 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
         return false;
     }
 
-    P_IMMD(&p,
-           NVA097,
-           INVALIDATE_SHADER_CACHES_NO_WFI,
-           {
-               .global_data = GLOBAL_DATA_TRUE,
-               .constant = CONSTANT_TRUE,
-           });
-    P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+    if (!rp->skip_cache_invalidate) {
+        P_IMMD(&p,
+               NVA097,
+               INVALIDATE_SHADER_CACHES_NO_WFI,
+               {
+                   .global_data = GLOBAL_DATA_TRUE,
+                   .constant = CONSTANT_TRUE,
+               });
+        P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+    }
 
     P_MTHD(&p, NV9097, SET_SURFACE_CLIP_HORIZONTAL);
     P_NV9097_SET_SURFACE_CLIP_HORIZONTAL(&p,
@@ -815,17 +817,52 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
 
     P_IMMD(&p, NV9097, SET_ANTI_ALIAS, to_hw_anti_alias(sample_count));
     P_MTHD(&p, NVB197, SET_ANTI_ALIAS_SAMPLE_POSITIONS(0));
-    if (rp->has_custom_sample_positions) {
+    {
+        // Maxwell B+ SET_ANTI_ALIAS_SAMPLE_POSITIONS(0..3) holds 16 locations spanning
+        // a 2x2 pixel quad: loc[n] corresponds to pixel (n / sc) and sample (n % sc).
+        // Repeat the per-pixel sample pattern across all 16 entries so every pixel in
+        // the 2x2 quad receives proper MSAA sample coverage (matching Mesa NVK).
+        static const uint8_t kStd2X[2] = {4u, 12u};
+        static const uint8_t kStd2Y[2] = {4u, 12u};
+        static const uint8_t kStd4X[4] = {6u, 14u, 2u, 10u};
+        static const uint8_t kStd4Y[4] = {2u, 6u, 10u, 14u};
+        static const uint8_t kStd8X[8] = {9u, 7u, 13u, 5u, 3u, 1u, 11u, 15u};
+        static const uint8_t kStd8Y[8] = {5u, 11u, 9u, 3u, 13u, 7u, 15u, 1u};
+
+        uint32_t eff_sc = (sample_count == 2u || sample_count == 4u || sample_count == 8u) ? sample_count : 1u;
+        uint8_t base_x[8];
+        uint8_t base_y[8];
+        if (rp->has_custom_sample_positions) {
+            for (uint32_t si = 0u; si < eff_sc; ++si) {
+                base_x[si] = rp->sample_pos_x[si] & 0xFu;
+                base_y[si] = rp->sample_pos_y[si] & 0xFu;
+            }
+        } else if (eff_sc == 2u) {
+            for (uint32_t si = 0u; si < 2u; ++si) {
+                base_x[si] = kStd2X[si];
+                base_y[si] = kStd2Y[si];
+            }
+        } else if (eff_sc == 4u) {
+            for (uint32_t si = 0u; si < 4u; ++si) {
+                base_x[si] = kStd4X[si];
+                base_y[si] = kStd4Y[si];
+            }
+        } else if (eff_sc == 8u) {
+            for (uint32_t si = 0u; si < 8u; ++si) {
+                base_x[si] = kStd8X[si];
+                base_y[si] = kStd8Y[si];
+            }
+        } else {
+            base_x[0] = 8u;
+            base_y[0] = 8u;
+        }
+
         uint8_t px[16];
         uint8_t py[16];
         for (uint32_t si = 0u; si < 16u; ++si) {
-            if (si < sample_count && si < 8u) {
-                px[si] = rp->sample_pos_x[si] & 0xFu;
-                py[si] = rp->sample_pos_y[si] & 0xFu;
-            } else {
-                px[si] = 8u;
-                py[si] = 8u;
-            }
+            uint32_t s = si % eff_sc;
+            px[si] = base_x[s];
+            py[si] = base_y[s];
         }
         for (uint32_t sp = 0u; sp < 4u; ++sp) {
             uint32_t b = sp * 4u;
@@ -841,34 +878,6 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                                                          .x3 = px[b + 3u],
                                                          .y3 = py[b + 3u],
                                                      });
-        }
-    } else if (sample_count == 2u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 4u, .y0 = 4u, .x1 = 12u, .y1 = 12u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        }
-    } else if (sample_count == 4u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 6u, .y0 = 2u, .x1 = 14u, .y1 = 6u, .x2 = 2u, .y2 = 10u, .x3 = 10u, .y3 = 14u});
-        for (uint32_t sp = 1u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        }
-    } else if (sample_count >= 8u) {
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 0, {.x0 = 9u, .y0 = 5u, .x1 = 7u, .y1 = 11u, .x2 = 13u, .y2 = 9u, .x3 = 5u, .y3 = 3u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 1, {.x0 = 3u, .y0 = 13u, .x1 = 1u, .y1 = 7u, .x2 = 11u, .y2 = 15u, .x3 = 15u, .y3 = 1u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 2, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-        P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-            &p, 3, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
-    } else {
-        for (uint32_t sp = 0u; sp < 4u; ++sp) {
-            P_NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(
-                &p, sp, {.x0 = 8u, .y0 = 8u, .x1 = 8u, .y1 = 8u, .x2 = 8u, .y2 = 8u, .x3 = 8u, .y3 = 8u});
         }
     }
     P_IMMD(&p,
@@ -886,7 +895,14 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                .target7 = 7,
            });
 
-    for (uint32_t i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+    uint32_t prev_color_count = rp->prev_color_count_plus1
+                                    ? (uint32_t)(rp->prev_color_count_plus1 - 1u)
+                                    : NVMTL_MAX_COLOR_TARGETS;
+    uint32_t target_limit = color_count > prev_color_count ? color_count : prev_color_count;
+    if (target_limit > NVMTL_MAX_COLOR_TARGETS) {
+        target_limit = NVMTL_MAX_COLOR_TARGETS;
+    }
+    for (uint32_t i = 0; i < target_limit; ++i) {
         const NVMTLColorAttachmentHW *att = &rp->color[i];
         if (i < color_count && att->enabled && att->layout && att->gpu_va != 0u) {
             const struct nil_image *img = get_nil_image(att->layout);
@@ -899,7 +915,10 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                 addr += (uint64_t)att->base_slice * img->array_stride_B;
             }
 
-            uint32_t ct_fmt = nil_format_to_color_target(img->format.p_format);
+            enum pipe_format rt_pf = (att->layout->pipe_format != PIPE_FORMAT_NONE)
+                                         ? (enum pipe_format)att->layout->pipe_format
+                                         : img->format.p_format;
+            uint32_t ct_fmt = nil_format_to_color_target(rt_pf);
             uint32_t bpp = util_format_get_blocksize(img->format.p_format);
             uint32_t slices = att->slice_count ? att->slice_count : layer_count;
 
@@ -1074,6 +1093,25 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
         P_IMMD(&p, NV9097, SET_ZT_SELECT, 0u);
     }
 
+    push_end(pb, &p);
+    if (rp->defer_clear) {
+        return true;
+    }
+    return nvmtl_emit_render_pass_clear(dev, pb, rp);
+}
+
+bool nvmtl_emit_render_pass_clear(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
+    (void)dev;
+    if (!pb || !rp) {
+        return false;
+    }
+    uint32_t color_count = rp->color_count;
+    if (color_count > NVMTL_MAX_COLOR_TARGETS) {
+        color_count = NVMTL_MAX_COLOR_TARGETS;
+    }
+    uint32_t layer_count = rp->layer_count ? rp->layer_count : 1u;
+    const NVMTLDepthStencilAttachmentHW *ds = &rp->depth_stencil;
+
     bool any_clear = false;
     bool clear_z = (ds->has_depth && ds->depth_load_action == NVMTL_LOAD_CLEAR);
     bool clear_s = (ds->has_stencil && ds->stencil_load_action == NVMTL_LOAD_CLEAR);
@@ -1085,6 +1123,10 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
     }
 
     if (any_clear || clear_z || clear_s) {
+        struct nv_push p;
+        if (!push_begin(pb, 16u, &p)) {
+            return false;
+        }
         P_IMMD(&p,
                NV9097,
                SET_CLEAR_SURFACE_CONTROL,
@@ -1121,7 +1163,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
             if (!att->enabled || att->load_action != NVMTL_LOAD_CLEAR) {
                 continue;
             }
-            if (!push_begin(pb, 6u, &p)) {
+            if (!push_begin(pb, 8u, &p)) {
                 return false;
             }
             const enum pipe_format pf = att->layout ? (enum pipe_format)att->layout->pipe_format : PIPE_FORMAT_NONE;
@@ -1139,6 +1181,16 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                     clear_u32[c] = float_bits((float)att->clear_color[c]);
                 }
             }
+            // Ensure CLEAR_SURFACE is never masked off by a prior stencil-only or partial writeMask pipeline.
+            P_IMMD(&p,
+                   NV9097,
+                   SET_CT_WRITE(i),
+                   {
+                       .r_enable = true,
+                       .g_enable = true,
+                       .b_enable = true,
+                       .a_enable = true,
+                   });
             P_MTHD(&p, NV9097, SET_COLOR_CLEAR_VALUE(0));
             P_NV9097_SET_COLOR_CLEAR_VALUE(&p, 0, clear_u32[0]);
             P_NV9097_SET_COLOR_CLEAR_VALUE(&p, 1, clear_u32[1]);
@@ -1189,10 +1241,7 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
                 push_end(pb, &p);
             }
         }
-        return true;
     }
-
-    push_end(pb, &p);
     return true;
 }
 
@@ -1846,8 +1895,16 @@ bool nvmtl_emit_viewport(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint32_t 
         ymax_d = 65535.0;
     uint32_t x0 = (uint32_t)xmin_d;
     uint32_t y0 = (uint32_t)ymin_d;
-    uint32_t w = (uint32_t)xmax_d > x0 ? ((uint32_t)xmax_d - x0) : 0u;
-    uint32_t h = (uint32_t)ymax_d > y0 ? ((uint32_t)ymax_d - y0) : 0u;
+    uint32_t xmax_i = (uint32_t)xmax_d;
+    if (xmax_d > (double)xmax_i && xmax_i < 65535u) {
+        ++xmax_i;
+    }
+    uint32_t ymax_i = (uint32_t)ymax_d;
+    if (ymax_d > (double)ymax_i && ymax_i < 65535u) {
+        ++ymax_i;
+    }
+    uint32_t w = xmax_i > x0 ? (xmax_i - x0) : 0u;
+    uint32_t h = ymax_i > y0 ? (ymax_i - y0) : 0u;
 
     /* In OpenGL mode, znear=0.5*(n+f) and zfar=f map clip [-w,+w] to [2*znear-zfar, zfar]. */
     double z0_d = vp->opengl_mode ? (2.0 * vp->znear - vp->zfar) : vp->znear;
@@ -2609,6 +2666,24 @@ bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, u
     return true;
 }
 
+bool nvmtl_compute_pcas_words(const NVMTLDeviceInfo *dev, uint32_t *out_pcas_a_hdr, uint32_t *out_pcas_b_immd) {
+    if (!dev || !out_pcas_a_hdr || !out_pcas_b_immd || dev->cls_compute <= NVMTL_CLS_TURING_COMP) {
+        return false;
+    }
+    uint32_t scratch[16] = {};
+    struct nv_push p;
+    nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
+    P_MTHD(&p, NVA0C0, SEND_PCAS_A);
+    P_NVA0C0_SEND_PCAS_A(&p, 0u);
+    P_IMMD(&p, NVC6C0, SEND_SIGNALING_PCAS2_B, PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
+    if (nv_push_dw_count(&p) != 3u) {
+        return false;
+    }
+    *out_pcas_a_hdr = scratch[0];
+    *out_pcas_b_immd = scratch[2];
+    return true;
+}
+
 bool nvmtl_emit_copy_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t src_va, uint64_t dst_va, uint64_t size_bytes) {
     (void)dev;
@@ -3107,7 +3182,7 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
     }
 
     struct nv_push p;
-    if (!push_begin(pb, 24u, &p)) {
+    if (!push_begin(pb, 32u, &p)) {
         return false;
     }
 
@@ -3115,6 +3190,13 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
         P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
     }
     if (inval_data || inval_const) {
+        P_IMMD(&p,
+               NVA097,
+               INVALIDATE_SHADER_CACHES_NO_WFI,
+               {
+                   .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
+                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+               });
         P_IMMD(&p,
                NVA0C0,
                INVALIDATE_SHADER_CACHES_NO_WFI,
@@ -3124,6 +3206,7 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
                });
     }
     if (inval_data) {
+        P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
         P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
     }
 
@@ -3319,6 +3402,23 @@ bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
     return true;
 }
 
+bool nvmtl_emit_wfi_before_copy(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool is_compute_only) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+    struct nv_push p;
+    if (!push_begin(pb, 4u, &p)) {
+        return false;
+    }
+    if (!is_compute_only) {
+        P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
+    }
+    P_IMMD(&p, NVA0C0, WAIT_FOR_IDLE, 0u);
+    push_end(pb, &p);
+    return true;
+}
+
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
     (void)dev;
     if (!pb) {
@@ -3392,6 +3492,30 @@ bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                .constant = CONSTANT_TRUE,
                .flush_data = FLUSH_DATA_TRUE,
            });
+    P_IMMD(&p,
+           NV9097,
+           INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+           {
+               .lines = LINES_ALL,
+           });
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_rop_to_tex_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 8u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p, NV9097, FLUSH_PENDING_WRITES, 0u);
+    P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
     P_IMMD(&p,
            NV9097,
            INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,

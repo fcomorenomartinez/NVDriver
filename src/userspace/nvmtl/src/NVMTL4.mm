@@ -658,6 +658,9 @@ API_AVAILABLE(macos(26.0))
     NSString *_label;
     std::atomic<uint64_t> _allocatedBytes;
     std::atomic<uint64_t> _generation;
+    id _privateData;
+    uint64_t _privateDataOffset;
+    id _logState;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
@@ -673,6 +676,9 @@ API_AVAILABLE(macos(26.0))
     _label = descriptor ? [descriptor.label copy] : nil;
     _allocatedBytes.store(4096u, std::memory_order_relaxed);
     _generation.store(1u, std::memory_order_relaxed);
+    _privateData = nil;
+    _privateDataOffset = 0u;
+    _logState = nil;
     return self;
 }
 
@@ -691,9 +697,24 @@ API_AVAILABLE(macos(26.0))
     return _generation.load(std::memory_order_acquire);
 }
 
+- (BOOL)getPrivateDataAndOffset:(id _Nullable *_Nullable)outData privateDataOffset:(uint64_t *_Nullable)outOffset {
+    if (outData) *outData = _privateData;
+    if (outOffset) *outOffset = _privateDataOffset;
+    return _privateData != nil;
+}
+
+- (void)setPrivateData:(nullable id)data privateDataOffset:(uint64_t)offset logState:(nullable id)logState {
+    _privateData = data;
+    _privateDataOffset = offset;
+    _logState = logState;
+}
+
 - (void)reset {
     _generation.fetch_add(1u, std::memory_order_acq_rel);
     _allocatedBytes.store(4096u, std::memory_order_relaxed);
+    _privateData = nil;
+    _privateDataOffset = 0u;
+    _logState = nil;
 }
 
 @end
@@ -822,7 +843,8 @@ static id<MTLFunction> _Nullable resolveMTL4FunctionDescriptor(MTL4FunctionDescr
     }
     if ([desc isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
         auto *lfd = static_cast<MTL4LibraryFunctionDescriptor *>(desc);
-        if (!lfd.library || !lfd.name) {
+        id<MTLLibrary> lib = static_cast<id<MTLLibrary>>(nvmtlUnwrapProxy(lfd.library));
+        if (!lib || !lfd.name) {
             if (error) {
                 *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
                                              code:2
@@ -830,7 +852,7 @@ static id<MTLFunction> _Nullable resolveMTL4FunctionDescriptor(MTL4FunctionDescr
             }
             return nil;
         }
-        id<MTLFunction> fn = [lfd.library newFunctionWithName:lfd.name];
+        id<MTLFunction> fn = static_cast<id<MTLFunction>>(nvmtlUnwrapProxy([lib newFunctionWithName:lfd.name]));
         if (!fn && error) {
             *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
                                          code:3
@@ -843,13 +865,14 @@ static id<MTLFunction> _Nullable resolveMTL4FunctionDescriptor(MTL4FunctionDescr
         MTL4FunctionDescriptor *inner = sfd.functionDescriptor;
         if ([inner isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
             auto *lfd = static_cast<MTL4LibraryFunctionDescriptor *>(inner);
-            if (!lfd.library || !lfd.name) {
+            id<MTLLibrary> lib = static_cast<id<MTLLibrary>>(nvmtlUnwrapProxy(lfd.library));
+            if (!lib || !lfd.name) {
                 return nil;
             }
-            if (sfd.constantValues) {
-                return [lfd.library newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error];
-            }
-            return [lfd.library newFunctionWithName:lfd.name];
+            id<MTLFunction> fn = sfd.constantValues
+                                     ? [lib newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error]
+                                     : [lib newFunctionWithName:lfd.name];
+            return static_cast<id<MTLFunction>>(nvmtlUnwrapProxy(fn));
         }
         return resolveMTL4FunctionDescriptor(inner, error);
     }
@@ -1236,6 +1259,7 @@ API_AVAILABLE(macos(26.0))
 - (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
 - (nullable NSString *)label { return _label; }
 - (nullable id<MTL4PipelineDataSetSerializer>)pipelineDataSetSerializer { return _serializer; }
+- (void)cancel {}
 
 - (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
                                               error:(NSError *_Nullable *_Nullable)error {
@@ -1645,7 +1669,10 @@ API_AVAILABLE(macos(26.0))
 @interface NVMTL4CommandBuffer : NSObject <MTL4CommandBuffer>
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
 - (void)appendPassBlock:(NVMTL4CmdBufPassBlock)block estBytes:(uint64_t)bytes;
+- (void)recordError:(NSString *)message;
 - (void)replayOntoCommandBuffer:(NVMTLCommandBuffer *)backingCb;
+- (uint64_t)currentGeneration;
+- (nullable id<MTL4CommandAllocator>)commandAllocator;
 @end
 
 // ============================================================================
@@ -1743,8 +1770,17 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (nullable id<MTL4CommandBuffer>)commandBuffer { return _cmdBuf; }
+- (nullable id<MTL4CommandAllocator>)commandAllocator { return _cmdBuf ? [_cmdBuf commandAllocator] : nil; }
 - (NSUInteger)tileWidth { return _tileWidth; }
 - (NSUInteger)tileHeight { return _tileHeight; }
+
+- (void)setToolsDispatchBufferSPI:(uint64_t)gpuAddress atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+    [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
+        [enc nvApplyRawBufferVa:gpuAddress length:0u attributeStride:MTLAttributeStrideStatic atIndex:index stage:stages];
+    }];
+}
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setDepthClipModeSPI:(NSUInteger)mode { (void)mode; }
 
 - (void)snapshotArgTablesBeforeDraw {
     auto maybeSnap = [&](NVMTL4ArgumentTable *tbl,
@@ -1771,10 +1807,14 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
+    id unwrapped = nvmtlUnwrapProxy(argumentTable);
     NVMTL4ArgumentTable *tbl =
-        (argumentTable && [argumentTable isKindOfClass:[NVMTL4ArgumentTable class]])
-            ? static_cast<NVMTL4ArgumentTable *>(argumentTable)
+        (unwrapped && [unwrapped isKindOfClass:[NVMTL4ArgumentTable class]])
+            ? static_cast<NVMTL4ArgumentTable *>(unwrapped)
             : nil;
+    if (argumentTable && !tbl) {
+        [_cmdBuf recordError:@"Invalid MTL4ArgumentTable bound to render encoder"];
+    }
     if (stages & MTLRenderStageVertex) _vsTable = tbl;
     if (stages & MTLRenderStageFragment) _fsTable = tbl;
     if (stages & MTLRenderStageObject) _objTable = tbl;
@@ -1786,7 +1826,7 @@ API_AVAILABLE(macos(26.0))
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::SetPipeline;
-    op.pso = pipelineState;
+    op.pso = static_cast<id<MTLRenderPipelineState>>(nvmtlUnwrapProxy(pipelineState));
     _ops.push_back(std::move(op));
 }
 - (void)setViewport:(MTLViewport)viewport {
@@ -2040,8 +2080,9 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
     (void)stage;
-    if (!counterHeap || ![counterHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
-    auto *heap = static_cast<NVMTL4CounterHeap *>(counterHeap);
+    id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
+    if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
+    auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
     if (index >= heap.count || heap.backingGpuVa == 0u) return;
     const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
     NVMTLBuffer *backing = heap.backingBuffer;
@@ -2074,8 +2115,12 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
     if (cb) {
         [cb appendPassBlock:^(NVMTLCommandBuffer *backingCb) {
             id<MTLRenderCommandEncoder> raw = [backingCb renderCommandEncoderWithDescriptor:rp];
-            if (!raw || ![raw isKindOfClass:[NVMTLRenderCommandEncoder class]]) return;
-            NVMTLRenderCommandEncoder *enc = static_cast<NVMTLRenderCommandEncoder *>(raw);
+            id unwrappedEnc = nvmtlUnwrapProxy(raw);
+            if (!unwrappedEnc || ![unwrappedEnc isKindOfClass:[NVMTLRenderCommandEncoder class]]) {
+                [backingCb markReplayError:@"Failed to create backing NVMTLRenderCommandEncoder during Metal 4 replay"];
+                return;
+            }
+            NVMTLRenderCommandEncoder *enc = static_cast<NVMTLRenderCommandEncoder *>(unwrappedEnc);
             if (lbl) enc.label = lbl;
             for (const NVMTL4RenderOp &op : ops) {
                 switch (op.kind) {
@@ -2141,6 +2186,7 @@ enum class NVMTL4UnifiedSubKind : uint8_t {
     BlitBlock = 1,
     ComputeSetPipeline,
     ComputeApplyArgTable,
+    ComputeSetToolsBuf,
     ComputeSetTgMem,
     ComputeDispatchGroups,
     ComputeDispatchThreads,
@@ -2236,6 +2282,10 @@ API_AVAILABLE(macos(26.0))
     uint32_t _tgMemMask;
     uint64_t _tgGen;
     uint64_t _snapTgGen;
+    uint64_t _toolsBufAddresses[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t _toolsBufMask;
+    uint64_t _toolsGen;
+    uint64_t _snapToolsGen;
     BOOL _ended;
 }
 
@@ -2254,12 +2304,17 @@ API_AVAILABLE(macos(26.0))
         _tgMemMask = 0u;
         _tgGen = 0u;
         _snapTgGen = 0u;
+        memset(_toolsBufAddresses, 0, sizeof(_toolsBufAddresses));
+        _toolsBufMask = 0u;
+        _toolsGen = 0u;
+        _snapToolsGen = 0u;
         _ended = NO;
     }
     return self;
 }
 
 - (nullable id<MTL4CommandBuffer>)commandBuffer { return _cmdBuf; }
+- (nullable id<MTL4CommandAllocator>)commandAllocator { return _cmdBuf ? [_cmdBuf commandAllocator] : nil; }
 - (MTLStages)stages { return MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure; }
 
 - (void)pushCompute:(NVMTL4ComputeOpBlock)blk {
@@ -2275,6 +2330,7 @@ API_AVAILABLE(macos(26.0))
     _snapArgTable = nil;
     _snapArgGen = 0u;
     _snapTgGen = 0u;
+    _snapToolsGen = 0u;
     NVMTL4UnifiedOp op {};
     op.kind = NVMTL4UnifiedSubKind::BlitBlock;
     op.blitOp = blk;
@@ -2289,6 +2345,7 @@ API_AVAILABLE(macos(26.0))
         op.pso = _currentPipeline;
         _ops.push_back(std::move(op));
     }
+    BOOL appliedArgTable = NO;
     if (_currentArgTable) {
         const uint64_t gen = [_currentArgTable generation];
         if (_currentArgTable != _snapArgTable || gen != _snapArgGen) {
@@ -2299,6 +2356,20 @@ API_AVAILABLE(macos(26.0))
             NVMTL4UnifiedOp op {};
             op.kind = NVMTL4UnifiedSubKind::ComputeApplyArgTable;
             op.snapIdx = idx;
+            _ops.push_back(op);
+            appliedArgTable = YES;
+        }
+    }
+    if (_toolsBufMask != 0u && (_snapToolsGen != _toolsGen || appliedArgTable)) {
+        _snapToolsGen = _toolsGen;
+        uint32_t tm = _toolsBufMask;
+        while (tm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(tm));
+            tm &= tm - 1u;
+            NVMTL4UnifiedOp op {};
+            op.kind = NVMTL4UnifiedSubKind::ComputeSetToolsBuf;
+            op.tgIndex = i;
+            op.addr0 = _toolsBufAddresses[i];
             _ops.push_back(op);
         }
     }
@@ -2318,14 +2389,30 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
-    _currentPipeline = state;
+    _currentPipeline = static_cast<id<MTLComputePipelineState>>(nvmtlUnwrapProxy(state));
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
+    id unwrapped = nvmtlUnwrapProxy(argumentTable);
     _currentArgTable =
-        (argumentTable && [argumentTable isKindOfClass:[NVMTL4ArgumentTable class]])
-            ? static_cast<NVMTL4ArgumentTable *>(argumentTable)
+        (unwrapped && [unwrapped isKindOfClass:[NVMTL4ArgumentTable class]])
+            ? static_cast<NVMTL4ArgumentTable *>(unwrapped)
             : nil;
+    if (argumentTable && !_currentArgTable) {
+        [_cmdBuf recordError:@"Invalid MTL4ArgumentTable bound to compute encoder"];
+    }
+}
+
+- (void)setToolsDispatchBufferSPI:(uint64_t)gpuAddress atIndex:(NSUInteger)index {
+    if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    const uint32_t bit = (1u << index);
+    if ((_toolsBufMask & bit) == 0u || _toolsBufAddresses[index] != gpuAddress) {
+        _toolsBufAddresses[index] = gpuAddress;
+        _toolsBufMask |= bit;
+        ++_toolsGen;
+    }
 }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
@@ -2541,11 +2628,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions {
     (void)destinationDimensions;
-    if (![sourceTensor isKindOfClass:[NVMTLTensor class]] || ![destinationTensor isKindOfClass:[NVMTLTensor class]]) {
+    id srcUnwrapped = nvmtlUnwrapProxy(sourceTensor);
+    id dstUnwrapped = nvmtlUnwrapProxy(destinationTensor);
+    if (![srcUnwrapped isKindOfClass:[NVMTLTensor class]] || ![dstUnwrapped isKindOfClass:[NVMTLTensor class]]) {
         return;
     }
-    auto *srcT = static_cast<NVMTLTensor *>(sourceTensor);
-    auto *dstT = static_cast<NVMTLTensor *>(destinationTensor);
+    auto *srcT = static_cast<NVMTLTensor *>(srcUnwrapped);
+    auto *dstT = static_cast<NVMTLTensor *>(dstUnwrapped);
     if (srcT.rankValue != dstT.rankValue || srcT.elemBits != dstT.elemBits || srcT.elemBits < 8u) {
         return;
     }
@@ -2597,7 +2686,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [self pushBlit:^(NVMTLBlitCommandEncoder *bl) { [bl generateMipmapsForTexture:texture]; }];
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
-    [self pushBlit:^(NVMTLBlitCommandEncoder *bl) { [bl fillBuffer:buffer range:range value:value]; }];
+    id<MTLBuffer> unwrapped = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(buffer));
+    [self pushBlit:^(NVMTLBlitCommandEncoder *bl) { [bl fillBuffer:unwrapped range:range value:value]; }];
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4 {
+    id<MTLBuffer> unwrapped = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(buffer));
+    [self pushBlit:^(NVMTLBlitCommandEncoder *bl) {
+        SEL p4Sel = sel_registerName("fillBuffer:range:pattern4:");
+        if ([bl respondsToSelector:p4Sel]) {
+            reinterpret_cast<void (*)(id, SEL, id, NSRange, uint32_t)>(objc_msgSend)(bl, p4Sel, unwrapped, range, pattern4);
+        } else {
+            [bl fillBuffer:unwrapped range:range value:static_cast<uint8_t>(pattern4 & 0xffu)];
+        }
+    }];
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
     [self pushBlit:^(NVMTLBlitCommandEncoder *bl) { [bl optimizeContentsForGPUAccess:texture]; }];
@@ -2690,8 +2791,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
                              intoHeap:(id<MTL4CounterHeap>)counterHeap
                               atIndex:(NSUInteger)index {
-    if (!counterHeap || ![counterHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
-    auto *heap = static_cast<NVMTL4CounterHeap *>(counterHeap);
+    id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
+    if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
+    auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
     if (index >= heap.count || heap.backingGpuVa == 0u) return;
     const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
     NVMTLBuffer *backing = heap.backingBuffer;
@@ -2743,18 +2845,24 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     if (!compEnc) {
                         id<MTLComputeCommandEncoder> raw =
                             [backingCb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                        if ([raw isKindOfClass:[NVMTLComputeCommandEncoder class]]) {
-                            compEnc = static_cast<NVMTLComputeCommandEncoder *>(raw);
+                        id unwrappedEnc = nvmtlUnwrapProxy(raw);
+                        if (unwrappedEnc && [unwrappedEnc isKindOfClass:[NVMTLComputeCommandEncoder class]]) {
+                            compEnc = static_cast<NVMTLComputeCommandEncoder *>(unwrappedEnc);
                             if (lbl) compEnc.label = lbl;
+                        } else {
+                            [backingCb markReplayError:@"Failed to create backing NVMTLComputeCommandEncoder during Metal 4 replay"];
+                            break;
                         }
                     }
-                    if (!compEnc) continue;
                     switch (op.kind) {
                     case NVMTL4UnifiedSubKind::ComputeSetPipeline:
                         [compEnc setComputePipelineState:op.pso];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeApplyArgTable:
                         applyArgTableToComputeEncoder(compEnc, snaps[op.snapIdx]);
+                        break;
+                    case NVMTL4UnifiedSubKind::ComputeSetToolsBuf:
+                        [compEnc nvApplyRawBufferVa:op.addr0 length:0u atIndex:op.tgIndex];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeSetTgMem:
                         [compEnc setThreadgroupMemoryLength:op.tgLength atIndex:op.tgIndex];
@@ -2784,9 +2892,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     }
                     if (!blitEnc) {
                         id<MTLBlitCommandEncoder> raw = [backingCb blitCommandEncoder];
-                        if ([raw isKindOfClass:[NVMTLBlitCommandEncoder class]]) {
-                            blitEnc = static_cast<NVMTLBlitCommandEncoder *>(raw);
+                        id unwrappedBlit = nvmtlUnwrapProxy(raw);
+                        if (unwrappedBlit && [unwrappedBlit isKindOfClass:[NVMTLBlitCommandEncoder class]]) {
+                            blitEnc = static_cast<NVMTLBlitCommandEncoder *>(unwrappedBlit);
                             if (lbl) blitEnc.label = lbl;
+                        } else {
+                            [backingCb markReplayError:@"Failed to create backing NVMTLBlitCommandEncoder during Metal 4 replay"];
+                            break;
                         }
                     }
                     if (blitEnc && op.blitOp) {
@@ -2815,6 +2927,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     __weak NVMTL4CommandAllocator *_allocator;
     NSMutableArray<NVMTL4CmdBufPassBlock> *_passes;
     NSMutableArray<id<MTLResidencySet>> *_residencySets;
+    NSString *_recordError;
+    id _privateData;
+    uint64_t _privateDataOffset;
+    uint64_t _generation;
     BOOL _recording;
 }
 
@@ -2829,20 +2945,52 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         _nvDevice = device;
         _passes = [[NSMutableArray alloc] initWithCapacity:16];
         _residencySets = [[NSMutableArray alloc] initWithCapacity:8];
+        _recordError = nil;
+        _privateData = nil;
+        _privateDataOffset = 0u;
+        _generation = 0u;
         _recording = NO;
     }
     return self;
 }
 
 - (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
+- (uint64_t)currentGeneration { return _generation; }
+- (nullable id<MTL4CommandAllocator>)commandAllocator { return _allocator; }
+- (nullable id)privateData { return _privateData; }
+- (void)setPrivateData:(nullable id)data { _privateData = data; }
+- (uint64_t)privateDataOffset { return _privateDataOffset; }
+- (void)setPrivateDataOffset:(uint64_t)offset { _privateDataOffset = offset; }
+- (void)setUpPrivateData:(nullable id)data { _privateData = data; }
+- (void)setupShaderLoggingWithLogState:(nullable id)logState allocator:(nullable id)allocator {
+    (void)logState;
+    (void)allocator;
+}
+- (void)resetCommandBuffer {
+    [_passes removeAllObjects];
+    [_residencySets removeAllObjects];
+    _recordError = nil;
+    _privateData = nil;
+    _privateDataOffset = 0u;
+    _recording = NO;
+}
+
+- (void)recordError:(NSString *)message {
+    if (!_recordError) {
+        _recordError = message ? [message copy] : @"Metal 4 command buffer recording error";
+    }
+}
 
 - (void)beginInternalWithAllocator:(id<MTL4CommandAllocator>)allocator
                            options:(nullable MTL4CommandBufferOptions *)options {
     (void)options;
     [_passes removeAllObjects];
     [_residencySets removeAllObjects];
-    _allocator = [allocator isKindOfClass:[NVMTL4CommandAllocator class]]
-                     ? static_cast<NVMTL4CommandAllocator *>(allocator)
+    _recordError = nil;
+    ++_generation;
+    id unwrappedAlloc = nvmtlUnwrapProxy(allocator);
+    _allocator = [unwrappedAlloc isKindOfClass:[NVMTL4CommandAllocator class]]
+                     ? static_cast<NVMTL4CommandAllocator *>(unwrappedAlloc)
                      : nil;
     _recording = YES;
 }
@@ -2891,18 +3039,28 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
-    if (residencySet) {
-        [_residencySets addObject:residencySet];
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (unwrapped) {
+        [_residencySets addObject:unwrapped];
     }
 }
 
 - (void)useResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
     if (!residencySets) return;
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i]) {
-            [_residencySets addObject:residencySets[i]];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped) {
+            [_residencySets addObject:unwrapped];
         }
     }
+}
+
+- (void)useInternalResidencySet:(id<MTLResidencySet>)residencySet {
+    [self useResidencySet:residencySet];
+}
+
+- (void)useInternalResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
+    [self useResidencySets:residencySets count:count];
 }
 
 - (void)pushDebugGroup:(NSString *)string {
@@ -2915,8 +3073,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)counterHeap atIndex:(NSUInteger)index {
-    if (!counterHeap || ![counterHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
-    auto *heap = static_cast<NVMTL4CounterHeap *>(counterHeap);
+    id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
+    if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
+    auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
     if (index >= heap.count || heap.backingGpuVa == 0u) return;
     const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
     NVMTLBuffer *backing = heap.backingBuffer;
@@ -2930,8 +3089,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 intoBuffer:(MTL4BufferRange)bufferRange
                  waitFence:(nullable id<MTLFence>)fenceToWait
                updateFence:(nullable id<MTLFence>)fenceToUpdate {
-    if (!counterHeap || ![counterHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
-    auto *heap = static_cast<NVMTL4CounterHeap *>(counterHeap);
+    id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
+    if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
+    auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
     if (range.length == 0u || range.location > heap.count || range.length > heap.count - range.location) return;
     if (heap.backingGpuVa == 0u || bufferRange.bufferAddress == 0u) return;
     const uint64_t srcVa = heap.backingGpuVa + static_cast<uint64_t>(range.location) * 16ull;
@@ -2955,6 +3115,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 
 - (void)replayOntoCommandBuffer:(NVMTLCommandBuffer *)backingCb {
     if (!backingCb) return;
+    if (_recordError) {
+        [backingCb markReplayError:_recordError];
+    }
     for (id<MTLResidencySet> rs in _residencySets) {
         [backingCb useResidencySet:rs];
     }
@@ -2983,6 +3146,9 @@ API_AVAILABLE(macos(26.0))
     dispatch_queue_t _feedbackQueue;
     std::mutex _queueLock;
     NSMutableArray<id<MTLResidencySet>> *_residencySets;
+    __weak NVMTLCommandBuffer *_lastCommittedBackingCb;
+    __weak id<MTL4CommandBuffer> _lastCommittedCb4;
+    uint64_t _lastCommittedGen;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
@@ -2996,7 +3162,8 @@ API_AVAILABLE(macos(26.0))
         return nil;
     }
     id<MTLCommandQueue> q = [device newCommandQueueWithMaxCommandBufferCount:64u];
-    if (!q || ![q isKindOfClass:[NVMTLCommandQueue class]]) {
+    id unwrappedQ = nvmtlUnwrapProxy(q);
+    if (!unwrappedQ || ![unwrappedQ isKindOfClass:[NVMTLCommandQueue class]]) {
         if (error) {
             *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
                                          code:MTL4CommandQueueErrorInternal
@@ -3005,7 +3172,7 @@ API_AVAILABLE(macos(26.0))
         return nil;
     }
     _nvDevice = device;
-    _backingQueue = static_cast<NVMTLCommandQueue *>(q);
+    _backingQueue = static_cast<NVMTLCommandQueue *>(unwrappedQ);
     _label = descriptor ? [descriptor.label copy] : nil;
     if (_label) {
         _backingQueue.label = _label;
@@ -3014,11 +3181,22 @@ API_AVAILABLE(macos(26.0))
                          ? descriptor.feedbackQueue
                          : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     _residencySets = [[NSMutableArray alloc] initWithCapacity:8];
+    _lastCommittedBackingCb = nil;
+    _lastCommittedCb4 = nil;
+    _lastCommittedGen = 0u;
     return self;
 }
 
 - (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
 - (nullable NSString *)label { return _label; }
+- (nullable id<MTL4CommandBuffer>)lastCommittedCommandBuffer {
+    std::lock_guard<std::mutex> lock(_queueLock);
+    return _lastCommittedCb4;
+}
+- (uint64_t)lastCommittedCommandBufferGeneration {
+    std::lock_guard<std::mutex> lock(_queueLock);
+    return _lastCommittedGen;
+}
 
 - (void)commit:(const id<MTL4CommandBuffer>[])commandBuffers count:(NSUInteger)count {
     [self commitInternal:commandBuffers count:count options:nil];
@@ -3027,6 +3205,16 @@ API_AVAILABLE(macos(26.0))
 - (void)commit:(const id<MTL4CommandBuffer>[])commandBuffers
          count:(NSUInteger)count
        options:(MTL4CommitOptions *)options {
+    [self commitInternal:commandBuffers count:count options:options];
+}
+
+- (void)commit:(const id<MTL4CommandBuffer>[])commandBuffers
+         count:(NSUInteger)count
+       options:(nullable MTL4CommitOptions *)options
+preprocessHandler:(nullable void (^)(void))preprocessHandler {
+    if (preprocessHandler) {
+        preprocessHandler();
+    }
     [self commitInternal:commandBuffers count:count options:options];
 }
 
@@ -3046,17 +3234,40 @@ API_AVAILABLE(macos(26.0))
 
     std::lock_guard<std::mutex> lock(_queueLock);
     id<MTLCommandBuffer> rawCb = [_backingQueue commandBuffer];
-    if (!rawCb || ![rawCb isKindOfClass:[NVMTLCommandBuffer class]]) {
+    id unwrappedCb = nvmtlUnwrapProxy(rawCb);
+    if (!unwrappedCb || ![unwrappedCb isKindOfClass:[NVMTLCommandBuffer class]]) {
+        if (feedbackDispatch) {
+            dispatch_queue_t fq = _feedbackQueue;
+            NSError *allocErr = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+                                                    code:MTL4CommandQueueErrorInternal
+                                                userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate backing NVMTLCommandBuffer"}];
+            NVMTL4CommitFeedback *fb = [[NVMTL4CommitFeedback alloc] initWithGPUStartTime:0.0 gpuEndTime:0.0 error:allocErr];
+            dispatch_async(fq, ^{
+                SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
+                if ([feedbackDispatch respondsToSelector:execSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(feedbackDispatch, execSel, fb);
+                }
+            });
+        }
         return;
     }
-    NVMTLCommandBuffer *backingCb = static_cast<NVMTLCommandBuffer *>(rawCb);
+    NVMTLCommandBuffer *backingCb = static_cast<NVMTLCommandBuffer *>(unwrappedCb);
     for (id<MTLResidencySet> rs in _residencySets) {
         [backingCb useResidencySet:rs];
     }
     for (NSUInteger i = 0u; i < count; ++i) {
         id<MTL4CommandBuffer> cb4 = commandBuffers[i];
-        if (cb4 && [cb4 isKindOfClass:[NVMTL4CommandBuffer class]]) {
-            [static_cast<NVMTL4CommandBuffer *>(cb4) replayOntoCommandBuffer:backingCb];
+        if (!cb4) {
+            continue;
+        }
+        id unwrappedCb4 = nvmtlUnwrapProxy(cb4);
+        if (unwrappedCb4 && [unwrappedCb4 isKindOfClass:[NVMTL4CommandBuffer class]]) {
+            NVMTL4CommandBuffer *nvCb4 = static_cast<NVMTL4CommandBuffer *>(unwrappedCb4);
+            [nvCb4 replayOntoCommandBuffer:backingCb];
+            _lastCommittedCb4 = cb4;
+            _lastCommittedGen = [nvCb4 currentGeneration];
+        } else {
+            [backingCb markReplayError:@"Unsupported MTL4CommandBuffer object during Metal 4 commit"];
         }
     }
     if (feedbackDispatch) {
@@ -3074,22 +3285,29 @@ API_AVAILABLE(macos(26.0))
             });
         }];
     }
+    _lastCommittedBackingCb = backingCb;
     [backingCb commit];
 }
 
 - (void)signalEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    if (!event) return;
+    id unwrappedEv = nvmtlUnwrapProxy(event);
+    if (!unwrappedEv) return;
     std::lock_guard<std::mutex> lock(_queueLock);
+    NVMTLCommandBuffer *prevCb = _lastCommittedBackingCb;
+    if (prevCb) {
+        [prevCb markSignaledExternalEvent];
+    }
     id<MTLCommandBuffer> cb = [_backingQueue commandBuffer];
-    [cb encodeSignalEvent:event value:value];
+    [cb encodeSignalEvent:unwrappedEv value:value];
     [cb commit];
 }
 
 - (void)waitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    if (!event) return;
+    id unwrappedEv = nvmtlUnwrapProxy(event);
+    if (!unwrappedEv) return;
     std::lock_guard<std::mutex> lock(_queueLock);
     id<MTLCommandBuffer> cb = [_backingQueue commandBuffer];
-    [cb encodeWaitForEvent:event value:value];
+    [cb encodeWaitForEvent:unwrappedEv value:value];
     [cb commit];
 }
 
@@ -3115,12 +3333,13 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet {
-    if (!residencySet) return;
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    if (![_residencySets containsObject:residencySet]) {
-        [_residencySets addObject:residencySet];
+    if (![_residencySets containsObject:unwrapped]) {
+        [_residencySets addObject:unwrapped];
     }
-    [_backingQueue addResidencySet:residencySet];
+    [_backingQueue addResidencySet:unwrapped];
 }
 
 - (void)addResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
@@ -3131,10 +3350,11 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet {
-    if (!residencySet) return;
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    [_residencySets removeObject:residencySet];
-    [_backingQueue removeResidencySet:residencySet];
+    [_residencySets removeObject:unwrapped];
+    [_backingQueue removeResidencySet:unwrapped];
 }
 
 - (void)removeResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
@@ -3142,6 +3362,19 @@ API_AVAILABLE(macos(26.0))
     for (NSUInteger i = 0u; i < count; ++i) {
         [self removeResidencySet:residencySets[i]];
     }
+}
+
+- (void)addInternalResidencySet:(id<MTLResidencySet>)residencySet {
+    [self addResidencySet:residencySet];
+}
+- (void)addInternalResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
+    [self addResidencySets:residencySets count:count];
+}
+- (void)removeInternalResidencySet:(id<MTLResidencySet>)residencySet {
+    [self removeResidencySet:residencySet];
+}
+- (void)removeInternalResidencySets:(const id<MTLResidencySet>[])residencySets count:(NSUInteger)count {
+    [self removeResidencySets:residencySets count:count];
 }
 
 - (void)updateTextureMappings:(id<MTLTexture>)texture

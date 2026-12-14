@@ -205,6 +205,8 @@ typedef struct NVMTLDeviceInfo {
     uint64_t nv_dev_raw[40];
 } NVMTLDeviceInfo;
 
+#define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
+
 typedef struct NVMTLFormatInfo {
     uint64_t mtl_format;
     uint32_t pipe_format;
@@ -388,6 +390,9 @@ typedef struct NVMTLRenderPassDesc {
     uint32_t layer_count;
     uint32_t sample_count;
     uint32_t color_count;
+    uint8_t prev_color_count_plus1;
+    bool skip_cache_invalidate;
+    bool defer_clear;
     bool has_custom_sample_positions;
     uint8_t sample_pos_x[8];
     uint8_t sample_pos_y[8];
@@ -441,6 +446,7 @@ typedef struct NVMTLVertexAttribHW {
 typedef struct NVMTLVertexStreamLayoutHW {
     bool enabled;
     uint32_t stride;
+    bool dynamic_stride;
     bool per_instance;
     uint32_t divisor;
 } NVMTLVertexStreamLayoutHW;
@@ -703,6 +709,8 @@ bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
 
+bool nvmtl_emit_render_pass_clear(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
+
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 
 bool nvmtl_emit_viewport(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint32_t index, const NVMTLViewport *vp);
@@ -795,6 +803,7 @@ bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
                                    uint64_t first_stage_cb0_va);
 
 bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va);
+bool nvmtl_compute_pcas_words(const NVMTLDeviceInfo *dev, uint32_t *out_pcas_a_hdr, uint32_t *out_pcas_b_immd);
 
 bool nvmtl_emit_copy_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t src_va, uint64_t dst_va, uint64_t size_bytes);
@@ -812,10 +821,14 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
+bool nvmtl_emit_wfi_before_copy(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool is_compute_only);
+
 bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,
                                      uint32_t after_stages,
                                      uint32_t before_stages);
+
+bool nvmtl_emit_rop_to_tex_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
 bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
                               NVMTLPushBuf *pb,

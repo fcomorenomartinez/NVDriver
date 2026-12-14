@@ -31,8 +31,8 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
-static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 52u;
+static constexpr uint32_t kCacheFormatVersion = 45u;
+static constexpr uint32_t kDiskCacheVersion = 67u;
 
 struct Sha256Ctx {
     uint32_t state[8];
@@ -283,6 +283,9 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     if (hdr.version == kLegacyCacheFormatVersion) {
         out_rec.reflection.can_pair_threadgroups = 0;
     }
+    if (hdr.version < 45u) {
+        out_rec.reflection.max_threads_per_threadgroup = 0;
+    }
 }
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
@@ -370,7 +373,10 @@ void compute_compile_cache_key(uint8_t sm,
                                uint32_t archive_version) {
     Sha256Ctx ctx;
     sha256_init(ctx);
-    const uint32_t revision = archive_version == 1u ? kLegacyCacheFormatVersion : (archive_version == 2u ? 40u : 43u);
+    const uint32_t revision = archive_version == 1u   ? kLegacyCacheFormatVersion
+                              : archive_version == 2u ? 40u
+                              : archive_version == 3u ? 41u
+                                                      : kCacheFormatVersion;
     sha256_update(ctx, &revision, sizeof(revision));
     sha256_update(ctx, &sm, sizeof(sm));
     sha256_update(ctx, &chipset, sizeof(chipset));
@@ -389,8 +395,13 @@ void compute_compile_cache_key(uint8_t sm,
                               (opts->disable_tensor_cores ? 8u : 0u) |
                               (opts->disable_hw_cbufs ? 16u : 0u) |
                               (opts->disable_smem_scratch ? 32u : 0u) |
-                              (opts->nonuniform_dispatch ? 64u : 0u);
+                              (opts->nonuniform_dispatch ? 64u : 0u) |
+                              (opts->opencl_mode ? 128u : 0u);
         sha256_update(ctx, &flags, sizeof(flags));
+        if (opts->opencl_mode) {
+            constexpr uint32_t opencl_revision = 7u;
+            sha256_update(ctx, &opencl_revision, sizeof(opencl_revision));
+        }
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {
                 return;
@@ -452,6 +463,11 @@ void compute_compile_cache_key(uint8_t sm,
             static const uint8_t kMbaTag[4] {'M', 'B', 'A', 0u};
             sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
             sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
+        }
+        {
+            const char *roEnv = std::getenv("NVMTL_RO_CONST");
+            const uint8_t roFlag = (roEnv != nullptr && roEnv[0] == '1') ? 1u : 0u;
+            sha256_update(ctx, &roFlag, sizeof(roFlag));
         }
     }
     sha256_final(ctx, out_key);
@@ -596,7 +612,7 @@ bool cache_deserialize_record(
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kCacheMagic || (hdr.version != kCacheFormatVersion && hdr.version != kLegacyCacheFormatVersion)) {
+    if (hdr.magic != kCacheMagic || hdr.version != kCacheFormatVersion) {
         return false;
     }
     if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {

@@ -92,7 +92,7 @@ struct FixedCbufReads {
     void apply(NVAirReflection &refl) const;
 };
 
-void nvair_opt_strip_mine_reads(nir_shader *nir);
+void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);

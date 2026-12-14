@@ -59,6 +59,9 @@ extern "C" {
 #define NV_HW_CBUF_MAX_BYTES 65536u
 
 #define NVAIR_MAX_BINDINGS 64u
+#define NVAIR_CL_DISPATCH_SLOT 0u
+#define NVAIR_CL_IMAGES_SLOT 2u
+#define NVAIR_CL_USER_BUFFER_BASE 3u
 #define NVAIR_MAX_STAGE_IOS 32u
 #define NVAIR_MAX_QMD_SIZE 384u
 
@@ -255,6 +258,7 @@ typedef struct NVAirCompileOptions {
     bool dump_nir;
     bool skip_cache;
     bool nonuniform_dispatch;
+    bool opencl_mode;
     uint8_t max_buffer_align;
     const char *cache_dir;
 } NVAirCompileOptions;
@@ -270,6 +274,8 @@ typedef struct NVAirBinding {
     bool is_depth_texture;
     uint8_t tex_data_type;
     char name[64];
+    uint8_t alignment;
+    uint8_t texture_dimension;
 } NVAirBinding;
 
 typedef struct NVAirStageIO {
@@ -319,8 +325,24 @@ typedef struct NVAirReflection {
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
     uint8_t hw_cbuf_only_bits;
+    uint16_t max_threads_per_threadgroup;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
+
+static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
+    if (!x || !y || !z || x > 1024u || y > 1024u || z > 64u || x * y * z > 1024u) {
+        return 0u;
+    }
+    return (uint32_t)(x * y * z);
+}
+
+static inline bool nvair_workgroup_fits(const NVAirReflection *refl, uint64_t x, uint64_t y, uint64_t z) {
+    const uint32_t total = nvair_workgroup_threads(x, y, z);
+    return total &&
+           (!refl->max_threads_per_threadgroup || total <= refl->max_threads_per_threadgroup) &&
+           (!refl->has_fixed_workgroup_size ||
+            (x == refl->workgroup_size[0] && y == refl->workgroup_size[1] && z == refl->workgroup_size[2]));
+}
 
 typedef struct NVAirMetallibEntry {
     char name[128];
@@ -535,6 +557,12 @@ NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compil
                                                            bool is_metallib,
                                                            const NVAirCompileOptions *options,
                                                            uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_v3_archive_key(NVAirCompiler *compiler,
+                                                   const void *payload,
+                                                   size_t payload_size,
+                                                   bool is_metallib,
+                                                   const NVAirCompileOptions *options,
+                                                   uint8_t out_key[32]);
 NVAIR_API NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
                                                    const void *payload,
                                                    size_t payload_size,
