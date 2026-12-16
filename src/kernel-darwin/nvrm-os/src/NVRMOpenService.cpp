@@ -1855,10 +1855,9 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     const uint64_t oldBar1Size = 1ULL << (20 + curK);
-    const bool conInBar1 = pe &&
-                           pe->getConsoleInfo(&con) == kIOReturnSuccess &&
-                           con.v_baseAddr >= oldBar1 &&
-                           con.v_baseAddr < oldBar1 + oldBar1Size;
+    const bool hasCon = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess;
+    const uint64_t oldConBase = hasCon ? (static_cast<uint64_t>(con.v_baseAddr) & ~3ULL) : 0ULL;
+    const bool conInBar1 = hasCon && oldConBase >= oldBar1 && oldConBase < oldBar1 + oldBar1Size;
     if (conInBar1) {
         pe->setConsoleInfo(nullptr, kPEDisableScreen);
     }
@@ -1866,7 +1865,7 @@ static void bar1Resize(IOPCIDevice *gpu) {
     if (!ok) {
         bar1Program(s, false, false);
         if (conInBar1) {
-            pe->setConsoleInfo(&con, kPEEnableScreen);
+            pe->setConsoleInfo(nullptr, kPEEnableScreen);
         }
         NVRM_LOG("BAR1: readback mismatch, firmware layout restored");
         return;
@@ -1877,9 +1876,10 @@ static void bar1Resize(IOPCIDevice *gpu) {
         }
     }
     if (conInBar1) {
-        con.v_baseAddr = newBar1 + (con.v_baseAddr - oldBar1);
+        // PR #6 (xnpty): tag the relocated console as a physical address for XNU.
+        // Leave the progress screen disabled until NVKMS takes over scanout.
+        con.v_baseAddr = static_cast<unsigned long>((newBar1 + (oldConBase - oldBar1)) | 1ULL);
         pe->setConsoleInfo(&con, kPEBaseAddressChange);
-        pe->setConsoleInfo(&con, kPEEnableScreen);
     }
     if (Bar1State *slot = bar1StateFor(gpu, true)) {
         *slot = s;
