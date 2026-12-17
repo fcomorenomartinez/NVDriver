@@ -12,6 +12,7 @@
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
+#include <sys/proc.h>
 
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
@@ -868,6 +869,8 @@ void NVChannel::attachOwnerQueue(NVCommandQueue *queue) {
     }
     IOLockLock(_ringLock);
     _ownerQueue = queue;
+    _ownerPid = proc_selfpid();
+    proc_selfname(_ownerName, sizeof(_ownerName));
     IOLockUnlock(_ringLock);
 }
 
@@ -2093,6 +2096,8 @@ void NVChannel::recoverIfFaulted() {
     uint32_t errCode = 0;
     if (nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)) {
         NVGFX_LOG("NVChannel: detected RC fault (code=%u) on stamp %d; resetting channel", errCode, _stampIndex);
+        IOLog("NV034 rc=%u stamp=%d engine=%u owner=%d %s\n", errCode, _stampIndex, (unsigned)_engineType,
+              _ownerPid, _ownerName);
         NVCommandQueue *guiltyQueue = nullptr;
         if (_ringLock != nullptr) {
             IOLockLock(_ringLock);
