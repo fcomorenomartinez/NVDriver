@@ -3114,9 +3114,11 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
         }
     }
 
-    if (_staticBar1 && _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u) {
+    if (_inFlightCommandBuffers.load(std::memory_order_acquire) == 0u) {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
-        if (_inFlightCommandBuffers.load(std::memory_order_acquire) == 0u && _freeBar1TransientBytes > 0u) {
+        const bool hasBar1 = (_staticBar1 && _freeBar1TransientBytes > 0u);
+        const bool hasSysmem = (_freeTransientBytes > 0u);
+        if (_inFlightCommandBuffers.load(std::memory_order_acquire) == 0u && (hasBar1 || hasSysmem)) {
             if (_transientLastUsedNs == 0u) {
                 _transientLastUsedNs = nowNs;
             }
@@ -3124,12 +3126,15 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
                 (nowNs >= _transientLastUsedNs && (nowNs - _transientLastUsedNs) >= ttlNs)) {
                 for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
                     NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
-                    if (slab.isBar1Vram) {
+                    if ((slab.isBar1Vram && _staticBar1) || !slab.isBar1Vram) {
                         pushDrop(slab);
                         [_freeTransientSlabs removeObjectAtIndex:i - 1u];
                     }
                 }
-                _freeBar1TransientBytes = 0u;
+                if (_staticBar1) {
+                    _freeBar1TransientBytes = 0u;
+                }
+                _freeTransientBytes = 0u;
             } else {
                 reschedule = true;
             }
@@ -3142,11 +3147,12 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
     }
 }
 
-- (void)recycleTransientSlabLocked:(NVMTLBuffer *)slab {
+- (void)recycleTransientSlabLocked:(NVMTLBuffer *)slab
+                        evictedOut:(NSMutableArray<NVMTLBuffer *> *_Nullable *_Nullable)evictedOut {
     const NSUInteger bytes = slab.length;
     const bool local = slab.isBar1Vram;
     const size_t maxBytes = local ? kTransientBar1MaxSlabBytes : kTransientSysmemMaxSlabBytes;
-    if (!bytes || bytes > maxBytes) {
+    if (!bytes || bytes > maxBytes || bytes > kTransientPoolMaxBytes) {
         return;
     }
     if (local && !_inFlightCommandBuffers.load(std::memory_order_acquire)) {
@@ -3159,23 +3165,74 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
         }
     }
     size_t &used = local ? _freeBar1TransientBytes : _freeTransientBytes;
+    if (!local) {
+        while (bytes > kTransientPoolMaxBytes - used) {
+            NSUInteger oldestIdx = NSNotFound;
+            for (NSUInteger i = 0u; i < _freeTransientSlabs.count; ++i) {
+                if (!_freeTransientSlabs[i].isBar1Vram) {
+                    oldestIdx = i;
+                    break;
+                }
+            }
+            if (oldestIdx == NSNotFound) {
+                break;
+            }
+            NVMTLBuffer *old = _freeTransientSlabs[oldestIdx];
+            const size_t oldLen = old.length;
+            [_freeTransientSlabs removeObjectAtIndex:oldestIdx];
+            used = (used >= oldLen) ? (used - oldLen) : 0u;
+            if (evictedOut) {
+                if (!*evictedOut) {
+                    *evictedOut = [[NSMutableArray alloc] initWithCapacity:4];
+                }
+                [*evictedOut addObject:old];
+            }
+        }
+    }
     if (bytes <= kTransientPoolMaxBytes - used) {
         [_freeTransientSlabs addObject:slab];
         used += bytes;
+        if (!local) {
+            _transientLastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
     }
 }
 
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab {
-    if (slab) {
+    if (!slab) {
+        return;
+    }
+    NSMutableArray<NVMTLBuffer *> *evicted = nil;
+    bool scheduleTrim = false;
+    {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
-        [self recycleTransientSlabLocked:slab];
+        [self recycleTransientSlabLocked:slab evictedOut:&evicted];
+        scheduleTrim = (!slab.isBar1Vram && _freeTransientBytes > 0u &&
+                        _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u);
+    }
+    if (evicted) {
+        [self releaseObjectsAsync:evicted];
+    }
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
     }
 }
 
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs {
-    std::lock_guard<std::mutex> lock(_transientPoolLock);
-    for (NVMTLBuffer *slab in slabs) {
-        [self recycleTransientSlabLocked:slab];
+    NSMutableArray<NVMTLBuffer *> *evicted = nil;
+    bool scheduleTrim = false;
+    {
+        std::lock_guard<std::mutex> lock(_transientPoolLock);
+        for (NVMTLBuffer *slab in slabs) {
+            [self recycleTransientSlabLocked:slab evictedOut:&evicted];
+        }
+        scheduleTrim = (_freeTransientBytes > 0u && _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u);
+    }
+    if (evicted) {
+        [self releaseObjectsAsync:evicted];
+    }
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
     }
 }
 
@@ -3251,13 +3308,15 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
 }
 
 static uint64_t copyStagingMaxBytesForDevice(uint64_t vramBytes, uint32_t pressure) {
-    if (pressure >= 2u) {
+    if (pressure >= 3u) {
         return 0ull;
     }
-    static constexpr uint64_t kCaps[4] = {
-        64ull << 20, 96ull << 20, 128ull << 20, 192ull << 20,
+    static constexpr uint64_t kCaps[3][4] = {
+        {64ull << 20, 96ull << 20, 128ull << 20, 192ull << 20},
+        {48ull << 20, 64ull << 20, 96ull << 20, 128ull << 20},
+        {16ull << 20, 32ull << 20, 32ull << 20, 48ull << 20},
     };
-    return kCaps[nvmtlVramTier(vramBytes)];
+    return kCaps[pressure][nvmtlVramTier(vramBytes)];
 }
 
 static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
@@ -3536,12 +3595,12 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
             }
             _freeBar1TransientBytes = kept;
         }
-        hasIdleBar1 = (_freeBar1TransientBytes > 0u);
+        hasIdleBar1 = (_freeBar1TransientBytes > 0u && _staticBar1) || (_freeTransientBytes > 0u);
     }
     if (evicted) {
         [self releaseObjectsAsync:evicted];
     }
-    if (hasIdleBar1 && _staticBar1) {
+    if (hasIdleBar1) {
         [self scheduleIdlePoolTrim];
     }
 }
@@ -4251,7 +4310,7 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
                 slab->zeroing = false;
                 const uint32_t tier = nvmtlVramTier(strongDev->_hwInfo.vram_bytes);
                 const uint32_t pressure = [strongDev vramPressureTier];
-                const NSUInteger maxWarmReady = (pressure >= 1u) ? 0u : ((tier >= 3u) ? 2u : 1u);
+                const NSUInteger maxWarmReady = (pressure >= 2u) ? 0u : ((pressure >= 1u) ? 1u : ((tier >= 3u) ? 2u : 1u));
                 if (ok && !strongDev->_privPoolClosed && strongDev->_readyPrivSlabs &&
                     strongDev->_readyPrivSlabs.count < maxWarmReady) {
                     slab->cursor = 0u;
@@ -4295,7 +4354,7 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         } else if (!slab->zeroing) {
             const uint32_t tier = nvmtlVramTier(_hwInfo.vram_bytes);
             const uint32_t pressure = [self vramPressureTier];
-            const NSUInteger maxWarmReady = (pressure >= 1u) ? 0u : ((tier >= 3u) ? 2u : 1u);
+            const NSUInteger maxWarmReady = (pressure >= 2u) ? 0u : ((pressure >= 1u) ? 1u : ((tier >= 3u) ? 2u : 1u));
             if (_privPoolClosed || !_readyPrivSlabs || _readyPrivSlabs.count >= maxWarmReady) {
                 // Clear retired so a concurrent retire/drain observer cannot double-decrement _privPoolSlabCount.
                 slab->retired = false;
@@ -4686,7 +4745,7 @@ static bool privTexAllocBestFit(NVMTLPrivTexPoolSlab *slab, NSUInteger size, NSU
     }
     const uint32_t tier = nvmtlVramTier(_hwInfo.vram_bytes);
     const uint32_t pressure = [self vramPressureTier];
-    const NSUInteger maxWarmEmpty = (pressure >= 1u) ? 0u : ((tier >= 3u) ? 3u : 2u);
+    const NSUInteger maxWarmEmpty = (pressure >= 2u) ? 0u : ((pressure >= 1u) ? 1u : ((tier >= 3u) ? 3u : 2u));
     std::vector<NSUInteger> emptyIdx;
     emptyIdx.reserve(_privTexPoolSlabs.count);
     for (NSUInteger i = 0u; i < _privTexPoolSlabs.count; ++i) {
@@ -5211,7 +5270,7 @@ static constexpr uint64_t kIosurfCacheMaxEntryBytes = 36ull * 1024ull * 1024ull;
                 (pressure >= 3u) ? 0ull : ((pressure >= 2u) ? (32ull << 20) : kIosurfCaps[nvmtlVramTier(_hwInfo.vram_bytes)]);
             // During churn (e.g. interleaved window resize / Stage Manager), keep caching repeated
             // steady surfaces while skipping brand-new one-shot IOSurfaceIDs.
-            if (!_iosurfCacheClosed && (!inChurn || seenRecently)) {
+            if (!_iosurfCacheClosed && (!inChurn || seenRecently) && sz <= maxTotalBytes) {
                 while (!_iosurfTexCache.empty() &&
                        (_iosurfTexCache.size() >= kIosurfCacheMaxEntries ||
                         _iosurfCacheBytes + sz > maxTotalBytes)) {

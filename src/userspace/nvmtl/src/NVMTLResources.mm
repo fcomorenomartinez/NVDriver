@@ -2250,6 +2250,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                     shDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     shDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     shDesc.allowGPUOptimizedContents = NO;
+                    shDesc.swizzle = MTLTextureSwizzleChannelsDefault;
                     shDesc.usage = (shDesc.usage ? shDesc.usage : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) |
                                    MTLTextureUsagePixelFormatView;
                     NVMTLTexture *shadow = nil;
@@ -2314,6 +2315,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
             shDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
             shDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
             shDesc.allowGPUOptimizedContents = NO;
+            shDesc.swizzle = MTLTextureSwizzleChannelsDefault;
             shDesc.usage = (shDesc.usage ? shDesc.usage : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) |
                            MTLTextureUsagePixelFormatView;
             NVMTLTexture *shadow = nil;

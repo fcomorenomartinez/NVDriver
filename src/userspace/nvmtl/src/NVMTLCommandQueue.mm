@@ -710,11 +710,20 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     }
 }
 - (void)deferFreeTscSlot:(uint32_t)slot {
-    if (slot != 0u) {
+    if (slot == 0u) {
+        return;
+    }
+    NVMTLDevice *immediateDev = nil;
+    {
         std::lock_guard<std::mutex> lock(_releaseLock);
         if (!_resourcesReleased) {
             _deferredFreeTscSlots.push_back(slot);
+        } else {
+            immediateDev = _nvDevice;
         }
+    }
+    if (immediateDev) {
+        [immediateDev freeTscSlot:slot];
     }
 }
 - (void)markUsedNonCopyEngine {
