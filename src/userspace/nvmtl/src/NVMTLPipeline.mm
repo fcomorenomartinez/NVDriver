@@ -1425,7 +1425,7 @@ static NVAirShaderResult *compileFunctionToAir(NVMTLDevice *device,
 static bool reflectionHasStorageWrites(const NVAirReflection &refl) {
     for (uint32_t bi = 0u; bi < refl.num_bindings; ++bi) {
         const NVAirBinding &b = refl.bindings[bi];
-        if ((b.kind == NVAIR_BINDING_BUFFER || b.kind == NVAIR_BINDING_INDIRECT_BUFFER) && b.address_space != 2u) {
+        if (b.kind == NVAIR_BINDING_INDIRECT_BUFFER || (b.kind == NVAIR_BINDING_BUFFER && b.address_space != 2u)) {
             if (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE) {
                 return true;
             }
@@ -1442,8 +1442,7 @@ static uint32_t computeWriteBufMask(const NVAirReflection &refl) {
     uint32_t mask = 0u;
     for (uint32_t bi = 0u; bi < refl.num_bindings; ++bi) {
         const NVAirBinding &b = refl.bindings[bi];
-        if ((b.kind == NVAIR_BINDING_BUFFER || b.kind == NVAIR_BINDING_INDIRECT_BUFFER) &&
-            b.address_space != 2u &&
+        if ((b.kind == NVAIR_BINDING_INDIRECT_BUFFER || (b.kind == NVAIR_BINDING_BUFFER && b.address_space != 2u)) &&
             (b.access == NVAIR_ACCESS_WRITE || b.access == NVAIR_ACCESS_READ_WRITE) &&
             b.slot < NV_ROOT_CBUF_MAX_BUFFERS) {
             const uint32_t cnt = b.array_size ? b.array_size : 1u;
@@ -3334,8 +3333,8 @@ struct NVMTLComputeVariant {
     NVMTLComputeVariant _singleWarp;
     NVMTLComputeVariant _nonuniform;
     NVMTLComputeVariant _unaligned[4]; // [nonuniform ? 2 : 0] | [align == 1 ? 1 : 0]
-    std::atomic<uint64_t> _lastWgKey;
-    std::atomic<const NVMTLComputeVariant *> _lastWgVar;
+    uint64_t _lastWgKey;
+    const NVMTLComputeVariant *_lastWgVar;
     std::unordered_map<uint64_t, std::unique_ptr<NVMTLComputeVariant>> _fixedWgVariants;
     BOOL _disableHwCbufs;
     BOOL _openCL;
@@ -3568,10 +3567,10 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                 (static_cast<uint64_t>(threads.depth) << 32) |
                 (static_cast<uint64_t>(threads.height) << 16) |
                 static_cast<uint64_t>(threads.width);
-            if (_lastWgKey.load(std::memory_order_acquire) == wgKey) {
-                variant = _lastWgVar.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> lock(_unalignedLock);
+            if (_lastWgKey == wgKey) {
+                variant = _lastWgVar;
             } else {
-                std::lock_guard<std::mutex> lock(_unalignedLock);
                 auto it = _fixedWgVariants.find(wgKey);
                 if (it == _fixedWgVariants.end() && _fixedWgVariants.size() < 16u) {
                     auto v = std::make_unique<NVMTLComputeVariant>();
@@ -3613,8 +3612,8 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
                     it->second->result &&
                     it->second->slice.valid) {
                     variant = it->second.get();
-                    _lastWgVar.store(variant, std::memory_order_release);
-                    _lastWgKey.store(wgKey, std::memory_order_release);
+                    _lastWgVar = variant;
+                    _lastWgKey = wgKey;
                 }
             }
         }

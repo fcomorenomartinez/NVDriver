@@ -532,6 +532,7 @@ struct NVMTLCbRtSnapEntry {
     uint64_t effVa = 0ull;
     uint64_t rootVa = 0ull;
     uint32_t surfId = 0u;
+    uint32_t surfPlane = 0u;
     uint32_t lvl = 0u;
     uint32_t slice = 0u;
     uint32_t rtW = 0u;
@@ -557,9 +558,10 @@ static inline bool nvmtlRtSnapMatchesTex(const NVMTLCbRtSnapEntry &e, NVMTLTextu
     NVMTLTexture *root = tex.rootTexture;
     const uint64_t rva = root.textureGpuVa;
     const uint32_t sid = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+    const uint32_t splane = root.surfaceRef ? static_cast<uint32_t>([root iosurfacePlane]) : 0u;
     return (tva != 0ull && (tva == e.effVa || tva == e.rootVa)) ||
            (rva != 0ull && (rva == e.rootVa || rva == e.effVa)) ||
-           (sid != 0u && sid == e.surfId);
+           (sid != 0u && sid == e.surfId && splane == e.surfPlane);
 }
 
 struct NVMTLSubRectPullEntry {
@@ -1611,6 +1613,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     ne.effVa = effVa;
     ne.rootVa = root.textureGpuVa;
     ne.surfId = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+    ne.surfPlane = root.surfaceRef ? static_cast<uint32_t>([root iosurfacePlane]) : 0u;
     ne.lvl = lvl;
     ne.slice = slice;
     ne.rtW = rtW;
@@ -1947,8 +1950,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
             }
         } else {
             [self addResourceToActiveSegment:root storage:storage access:reqAcc];
-            if (root.subRectShadowTex) {
-                [self addResourceToActiveSegment:root.subRectShadowTex storage:storage access:reqAcc];
+            if (root.subRectShadowTex && root.subRectShadowTex != root) {
+                [self trackResource:root.subRectShadowTex access:reqAcc];
             }
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
@@ -2031,8 +2034,8 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     [self addResourceToActiveSegment:resource storage:storage access:access];
     if ([resource isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *root = static_cast<NVMTLTexture *>(resource).rootTexture;
-        if (root && root.subRectShadowTex) {
-            [self addResourceToActiveSegment:root.subRectShadowTex storage:storage access:access];
+        if (root && root.subRectShadowTex && root.subRectShadowTex != root) {
+            [self trackResource:root.subRectShadowTex access:access];
         }
     }
 }
@@ -2314,7 +2317,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     if (_needEndOfSegmentFlush && _hasEncodedWork) {
         NVMTLPushBuf *pb = [self ensurePushSpaceDwords:16u];
         if (pb) {
-            if (_nvQueue.isAsyncCopyQueue || _lastEncoderKind == NVMTLEncoderKind::Blit) {
+            if ((_nvQueue.isAsyncCopyQueue && !_usedNonCopyEngine) || _lastEncoderKind == NVMTLEncoderKind::Blit) {
                 nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
             } else if (_lastEncoderKind == NVMTLEncoderKind::Render) {
                 nvmtl_emit_render_epilogue_flush(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
@@ -2344,7 +2347,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     NVMTLSlmAllocation slm {};
     NVMTLGpuSlabAlloc prologue {};
     bool usePrebakedInitSlot = false;
-    if (_usedNonCopyEngine && !_nvQueue.isAsyncCopyQueue) {
+    if (_usedNonCopyEngine) {
         NVMTLBuffer *descriptors = _nvDevice.descriptorBuffer;
         if (!descriptors) {
             _pbOverflowError = YES;
@@ -2479,7 +2482,7 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
                                  _hasEncodedWork &&
                                  [queue activeChannelReadyForInlineBlitLocked] &&
                                  _blitByteVolume < kInlineSmallBlitMaxBytes;
-    if (queue.isAsyncCopyQueue || (!_usedNonCopyEngine && _hasEncodedWork && !inlineSmallBlit)) {
+    if (!_usedNonCopyEngine && (queue.isAsyncCopyQueue || (_hasEncodedWork && !inlineSmallBlit))) {
         submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
     } else if ((_usedNonCopyEngine || inlineSmallBlit) && !queue.hasUsedGraphicsEngine) {
         submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;

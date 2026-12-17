@@ -5234,21 +5234,25 @@ static constexpr uint64_t kIosurfCacheMaxEntryBytes = 36ull * 1024ull * 1024ull;
                     }
                     _iosurfTexCache.erase(_iosurfTexCache.begin() + static_cast<ptrdiff_t>(victim));
                 }
-                _iosurfTexCache.push_back({sid,
-                                           plane,
-                                           wantBpr,
-                                           wantAlloc,
-                                           wantDisp,
-                                           descriptor.storageMode,
-                                           descriptor.cpuCacheMode,
-                                           descriptor.hazardTrackingMode,
-                                           descriptor.allowGPUOptimizedContents ? true : false,
-                                           sz,
-                                           nowNs,
-                                           0u,
-                                           created});
-                _iosurfCacheBytes += sz;
-                needSweep = true;
+                if (sz <= maxTotalBytes) {
+                    _iosurfTexCache.push_back({sid,
+                                               plane,
+                                               wantBpr,
+                                               wantAlloc,
+                                               wantDisp,
+                                               descriptor.storageMode,
+                                               descriptor.cpuCacheMode,
+                                               descriptor.hazardTrackingMode,
+                                               descriptor.allowGPUOptimizedContents ? true : false,
+                                               sz,
+                                               nowNs,
+                                               0u,
+                                               created});
+                    _iosurfCacheBytes += sz;
+                    needSweep = true;
+                } else if (!_iosurfTexCache.empty()) {
+                    needSweep = true;
+                }
             } else if (!_iosurfCacheClosed && !_iosurfTexCache.empty()) {
                 needSweep = true;
             }

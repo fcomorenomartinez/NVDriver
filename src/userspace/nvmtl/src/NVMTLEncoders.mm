@@ -266,12 +266,14 @@ static id<MTLTexture> resolveXrShadowTextureForView(NVMTLTexture *nvTex, NVMTLCo
     if ((pf == 554u || pf == 555u) && viewSwiz.alpha == MTLTextureSwizzleAlpha) {
         viewSwiz.alpha = MTLTextureSwizzleOne;
     }
+    const NSUInteger xrFaces =
+        (nvTex.textureType == MTLTextureTypeCube || nvTex.textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
     id<MTLTexture> view = [xrShadow newTextureViewWithPixelFormat:xrShadow.pixelFormat
                                                       textureType:nvTex.textureType
                                                            levels:NSMakeRange(nvTex.ticBaseLevel,
                                                                               nvTex.mipmapLevelCount)
                                                            slices:NSMakeRange(nvTex.ticBaseSlice,
-                                                                              nvTex.arrayLength)
+                                                                              nvTex.arrayLength * xrFaces)
                                                           swizzle:viewSwiz];
     if (view) {
         if (cmdBuf) {
@@ -1864,6 +1866,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     __unsafe_unretained NVMTLTexture *_colorAttachRoot[NVMTL_MAX_COLOR_TARGETS];
     uint64_t _colorAttachVa[NVMTL_MAX_COLOR_TARGETS];
     IOSurfaceID _colorAttachSurfId[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t _colorAttachSurfPlane[NVMTL_MAX_COLOR_TARGETS];
     uint32_t _colorAttachMask;
     uint32_t _colorAttachLevel[NVMTL_MAX_COLOR_TARGETS];
     uint32_t _colorAttachSlice[NVMTL_MAX_COLOR_TARGETS];
@@ -2322,6 +2325,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
             _colorAttachRoot[i] = attRoot;
             _colorAttachVa[i] = attRoot.textureGpuVa;
             _colorAttachSurfId[i] = attRoot.surfaceRef ? IOSurfaceGetID(attRoot.surfaceRef) : 0u;
+            _colorAttachSurfPlane[i] = attRoot.surfaceRef ? static_cast<uint32_t>([attRoot iosurfacePlane]) : 0u;
             _colorAttachMask |= (1u << i);
             _colorAttachLevel[i] = rp.color[i].mip_level;
             _colorAttachSlice[i] = rp.color[i].base_slice;
@@ -2434,6 +2438,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
             _colorAttachRoot[i] = attRoot;
             _colorAttachVa[i] = attRoot.textureGpuVa;
             _colorAttachSurfId[i] = attRoot.surfaceRef ? IOSurfaceGetID(attRoot.surfaceRef) : 0u;
+            _colorAttachSurfPlane[i] = attRoot.surfaceRef ? static_cast<uint32_t>([attRoot iosurfacePlane]) : 0u;
             _colorAttachMask |= (1u << i);
         }
     }
@@ -3016,10 +3021,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         NVMTLTexture *nvRoot = nvTex.rootTexture;
         const uint64_t nvVa = nvRoot.textureGpuVa;
         const IOSurfaceID nvSid = nvRoot.surfaceRef ? IOSurfaceGetID(nvRoot.surfaceRef) : 0u;
+        const uint32_t nvPlane = nvRoot.surfaceRef ? static_cast<uint32_t>([nvRoot iosurfacePlane]) : 0u;
         const bool sameBacking = (nvRoot == _colorAttachRoot[c]) ||
                                  (nvRoot == eff.rootTexture) ||
                                  (nvVa != 0u && nvVa == _colorAttachVa[c]) ||
-                                 (nvSid != 0u && nvSid == _colorAttachSurfId[c] &&
+                                 (nvSid != 0u && nvSid == _colorAttachSurfId[c] && nvPlane == _colorAttachSurfPlane[c] &&
                                   nvRoot.subRectShadowTex == nil &&
                                   _colorAttachRoot[c].subRectShadowTex == nil);
         if (!sameBacking) {
@@ -4968,11 +4974,12 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if (rtMask) {
             const uint64_t va = root.textureGpuVa;
             const IOSurfaceID sid = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+            const uint32_t splane = root.surfaceRef ? static_cast<uint32_t>([root iosurfacePlane]) : 0u;
             while (rtMask) {
                 const uint32_t c = static_cast<uint32_t>(__builtin_ctz(rtMask));
                 rtMask &= rtMask - 1u;
                 if (root == _colorAttachRoot[c] || (va != 0u && va == _colorAttachVa[c]) ||
-                    (sid != 0u && sid == _colorAttachSurfId[c])) {
+                    (sid != 0u && sid == _colorAttachSurfId[c] && splane == _colorAttachSurfPlane[c])) {
                 aliasesRt = true;
                 aliasRtAttach = static_cast<uint8_t>(c);
                 if (_colorAttachEffectiveTex[c] && _colorAttachEffectiveTex[c] != _colorAttachTex[c]) {
@@ -5313,11 +5320,12 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if (rtMask) {
             const uint64_t va = root.textureGpuVa;
             const IOSurfaceID sid = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+            const uint32_t splane = root.surfaceRef ? static_cast<uint32_t>([root iosurfacePlane]) : 0u;
             while (rtMask) {
                 const uint32_t c = static_cast<uint32_t>(__builtin_ctz(rtMask));
                 rtMask &= rtMask - 1u;
                 if (root == _colorAttachRoot[c] || (va != 0u && va == _colorAttachVa[c]) ||
-                    (sid != 0u && sid == _colorAttachSurfId[c])) {
+                    (sid != 0u && sid == _colorAttachSurfId[c] && splane == _colorAttachSurfPlane[c])) {
                 aliasesRt = true;
                 aliasRtAttach = static_cast<uint8_t>(c);
                 if (_colorAttachEffectiveTex[c] && _colorAttachEffectiveTex[c] != _colorAttachTex[c]) {
@@ -6986,6 +6994,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (!_isDetached && _cmdBuf) {
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
         [_cmdBuf markPendingRenderHazardUnknown];
+        if ((usage & MTLResourceUsageWrite) != 0u) {
+            [_cmdBuf markRenderStorageWrite];
+        }
     }
     [self trackRes:resource access:toResAccessFromUsage(usage)];
 }
@@ -6999,6 +7010,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (!_isDetached && _cmdBuf && count > 0u) {
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
         [_cmdBuf markPendingRenderHazardUnknown];
+        if ((usage & MTLResourceUsageWrite) != 0u) {
+            [_cmdBuf markRenderStorageWrite];
+        }
     }
     const uint32_t acc = toResAccessFromUsage(usage);
     for (NSUInteger i = 0u; i < count; ++i) {
@@ -7011,6 +7025,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (!_isDetached && _cmdBuf) {
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
         [_cmdBuf markPendingRenderHazardUnknown];
+        if ((usage & MTLResourceUsageWrite) != 0u) {
+            [_cmdBuf markRenderStorageWrite];
+        }
     }
     [self trackRes:resource access:toResAccessFromUsage(usage)];
 }
@@ -7026,6 +7043,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (!_isDetached && _cmdBuf && count > 0u) {
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
         [_cmdBuf markPendingRenderHazardUnknown];
+        if ((usage & MTLResourceUsageWrite) != 0u) {
+            [_cmdBuf markRenderStorageWrite];
+        }
     }
     const uint32_t acc = toResAccessFromUsage(usage);
     for (NSUInteger i = 0u; i < count; ++i) {
@@ -11301,7 +11321,10 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     const uint32_t baseSlice = static_cast<uint32_t>(nvTex.ticBaseSlice);
     const uint32_t viewLevels = nvTex.mipmapLevelCount ? static_cast<uint32_t>(nvTex.mipmapLevelCount) : layout->mip_levels;
     const uint32_t endLvl = (baseLvl + viewLevels <= layout->mip_levels) ? (baseLvl + viewLevels) : layout->mip_levels;
-    const uint32_t viewSlices = nvTex.arrayLength ? static_cast<uint32_t>(nvTex.arrayLength) : (layout->array_len ? layout->array_len : 1u);
+    const uint32_t mipFaces =
+        (nvTex.textureType == MTLTextureTypeCube || nvTex.textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+    const uint32_t viewSlices =
+        nvTex.arrayLength ? (static_cast<uint32_t>(nvTex.arrayLength) * mipFaces) : (layout->array_len ? layout->array_len : 1u);
     const uint32_t maxSlices = layout->array_len ? layout->array_len : 1u;
     const uint32_t endSlice = (baseSlice + viewSlices <= maxSlices) ? (baseSlice + viewSlices) : maxSlices;
 

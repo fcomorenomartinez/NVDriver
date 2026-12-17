@@ -1642,6 +1642,9 @@ static BOOL canUseCompressedVramTexture(NVMTLDevice *device,
     // for non-WindowServer processes at >= 256 KiB (keeping small transient RTs in the private pool
     // and multi-mip/View/ShaderWrite targets uncompressed). WindowServer stays opt-in via
     // NVMTL_WS_COLOR_COMPRESSION=1; NVMTL_COLOR_COMPRESSION=0 disables globally, =1 uses 64 KiB floor.
+    if (device.hwInfo->sm < 100u && isRenderColor && layout.sample_count > 1u) {
+        return NO;
+    }
     if (device.hwInfo->sm < 100u && isRenderColor && layout.sample_count <= 1u) {
         static const uint64_t sColorCompMinBytes = []() -> uint64_t {
             const char *e = getenv("NVMTL_COLOR_COMPRESSION");
@@ -1879,11 +1882,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         }
     }
 
-    const uint64_t vidAlignedSize = useVidMem ? pageAlign4K(layout.size_bytes) : 0ull;
+    const BOOL reqCompressed = (useVidMem && canUseCompressedVramTexture(device, descriptor, layout, canLinearShadow));
+    const uint64_t pageMask = reqCompressed ? 65535ull : 4095ull;
+    if (layout.size_bytes > UINT64_MAX - pageMask) {
+        return nil;
+    }
+    const uint64_t vidAlignedSize = useVidMem ? ((layout.size_bytes + pageMask) & ~pageMask) : 0ull;
     const uint64_t sysRawSize = canLinearShadow ? linearShadow.total_bytes : layout.size_bytes;
     const uint64_t sysAlignedSize =
         useVidMem ? (isManaged ? pageAlign4K(sysRawSize) : vidAlignedSize) : pageAlign4K(sysRawSize);
-    const BOOL reqCompressed = (useVidMem && canUseCompressedVramTexture(device, descriptor, layout, canLinearShadow));
     const uint32_t depthFlag = useVidMem ? depthResFlagForPixelFormat(descriptor.pixelFormat) : 0u;
     const BOOL useVendorExt = (reqCompressed || canLinearShadow || depthFlag != 0u);
 
@@ -2656,7 +2663,7 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
     case 11u:
         return 10u; // R8Unorm_sRGB -> R8Unorm
     case 31u:
-        return 30u; // RG8Unorm_sRGB -> RG8Unorm
+        return 70u; // RG8Unorm_sRGB (backed by 4B/px RGBA8_SRGB) -> RGBA8Unorm
     case 71u:
         return 70u; // RGBA8Unorm_sRGB -> RGBA8Unorm
     case 81u:
@@ -2676,12 +2683,21 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
     if (!parent || !device) {
         return nil;
     }
-    if (parent.isCompressedVram && pixelFormat != parent.pixelFormat &&
-        stripSrgbPixelFormatRes(pixelFormat) != stripSrgbPixelFormatRes(parent.pixelFormat) &&
-        (parent.usage & MTLTextureUsagePixelFormatView) == 0u) {
+    if (pixelFormat != parent.pixelFormat) {
         NVMTLFormatInfo pfi {};
-        if (!nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(parent.pixelFormat), &pfi) ||
-            (!pfi.is_depth && !pfi.is_stencil)) {
+        NVMTLFormatInfo vfi {};
+        const bool hasPfi =
+            nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(parent.pixelFormat), &pfi);
+        const bool hasVfi = nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(pixelFormat), &vfi);
+        if (hasPfi && hasVfi && !pfi.is_depth && !pfi.is_stencil && !vfi.is_depth && !vfi.is_stencil &&
+            (pfi.block_bytes != vfi.block_bytes || pfi.block_width != vfi.block_width ||
+             pfi.block_height != vfi.block_height)) {
+            return nil;
+        }
+        if (parent.isCompressedVram &&
+            stripSrgbPixelFormatRes(pixelFormat) != stripSrgbPixelFormatRes(parent.pixelFormat) &&
+            (parent.usage & MTLTextureUsagePixelFormatView) == 0u &&
+            (!hasPfi || (!pfi.is_depth && !pfi.is_stencil))) {
             return nil;
         }
     }
@@ -2729,10 +2745,15 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
 - (void)dealloc {
     NVMTLDevice *dev = _nvDevice;
     if (dev && !_parentTex) {
-        if (_subRectShadowTex) {
+        if (_subRectShadowTex &&
+            _subRectShadowTex.storageMode == MTLStorageModePrivate &&
+            _subRectShadowTex.ticSwizzle.red == MTLTextureSwizzleRed &&
+            _subRectShadowTex.ticSwizzle.green == MTLTextureSwizzleGreen &&
+            _subRectShadowTex.ticSwizzle.blue == MTLTextureSwizzleBlue &&
+            _subRectShadowTex.ticSwizzle.alpha == MTLTextureSwizzleAlpha) {
             [dev deferRecycleShadowTexture:_subRectShadowTex];
-            _subRectShadowTex = nil;
         }
+        _subRectShadowTex = nil;
         if (_alignedRtShadowTex) {
             [dev deferRecycleShadowTexture:_alignedRtShadowTex];
             _alignedRtShadowTex = nil;
@@ -2816,8 +2837,8 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
     case MTLPixelFormatR8Unorm_sRGB:
         bpp = 1u; channels = 1u; break;
     case MTLPixelFormatRG8Unorm:
-    case MTLPixelFormatRG8Unorm_sRGB:
         bpp = 2u; channels = 2u; break;
+    case MTLPixelFormatRG8Unorm_sRGB: // replaceRegion: expands 2B/px input to 4B/px RGBA8_SRGB before calling here.
     case MTLPixelFormatRGBA8Unorm:
     case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatBGRA8Unorm:
@@ -2981,8 +3002,8 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
         NVMTLTexture *root = [self rootTexture];
         if (root && root != self && root.surfaceRef) {
             [root replaceRegion:region
-                    mipmapLevel:(level + [self parentRelativeLevel])
-                          slice:(slice + [self parentRelativeSlice])
+                    mipmapLevel:(level + _ticBaseLevel)
+                          slice:(slice + _ticBaseSlice)
                       withBytes:pixelBytes
                     bytesPerRow:bytesPerRow
                   bytesPerImage:bytesPerImage];
@@ -3233,8 +3254,8 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
                bytesPerRow:bytesPerRow
              bytesPerImage:bytesPerImage
                 fromRegion:region
-               mipmapLevel:(level + [self parentRelativeLevel])
-                     slice:(slice + [self parentRelativeSlice])];
+               mipmapLevel:(level + _ticBaseLevel)
+                     slice:(slice + _ticBaseSlice)];
             finishRg8srgbPack();
             return;
         }
@@ -3944,10 +3965,14 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
     if (!descriptor || !_nvDevice || size == 0u || !slab) {
         return nil;
     }
+    const MTLResourceOptions effOpts =
+        (static_cast<MTLResourceOptions>([self storageMode]) << MTLResourceStorageModeShift) |
+        (static_cast<MTLResourceOptions>([self cpuCacheMode]) << MTLResourceCPUCacheModeShift) |
+        (static_cast<MTLResourceOptions>([self hazardTrackingMode]) << MTLResourceHazardTrackingModeShift);
     MTLIOAccelResource *subRes = [self newSubResourceAtOffset:offset
                                                    withLength:size
                                                     alignment:align
-                                                      options:descriptor.resourceOptions];
+                                                      options:effOpts];
     if (!subRes) {
         return nil;
     }
