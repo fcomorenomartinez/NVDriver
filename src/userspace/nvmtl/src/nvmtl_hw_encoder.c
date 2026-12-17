@@ -102,6 +102,7 @@ static bool nvmtl_pipe_format_to_zcull_format(enum pipe_format pf, uint32_t *out
 #define NVMTL_CLS_HOPPER_3D 0xcb97u
 #define NVMTL_CLS_BLACKWELL_3D 0xcd97u
 #define NVMTL_CLS_TURING_COMP 0xc5c0u
+#define NVMTL_CLS_ADA_COMP 0xc9c0u
 #define NVMTL_CLS_HOPPER_COMP 0xcbc0u
 #define NVMTL_CLS_BLACKWELL_COMP 0xcdc0u
 #define NVMTL_CLS_BLACKWELL_COPY 0xcab5u
@@ -400,6 +401,9 @@ bool nvmtl_emit_channel_init(const NVMTLDeviceInfo *dev,
     }
     if (dev->cls_compute >= NVMTL_CLS_HOPPER_COMP) {
         P_IMMD(&p, NVCBC0, SET_TEXTURE_HEADER_VERSION, 1u);
+    }
+    if (dev->cls_compute != 0u) {
+        P_IMMD(&p, NV90C0, SET_SHADER_CACHE_CONTROL, dev->cls_compute >= NVMTL_CLS_ADA_COMP);
     }
 
     P_IMMD(&p, NV9097, SET_RENDER_ENABLE_C, MODE_TRUE);
@@ -705,6 +709,7 @@ bool nvmtl_emit_compute_channel_init(const NVMTLDeviceInfo *dev,
     if (dev->cls_compute >= NVMTL_CLS_HOPPER_COMP) {
         P_IMMD(&p, NVCBC0, SET_TEXTURE_HEADER_VERSION, 1u);
     }
+    P_IMMD(&p, NV90C0, SET_SHADER_CACHE_CONTROL, dev->cls_compute >= NVMTL_CLS_ADA_COMP);
 
     push_end(pb, &p);
     return true;

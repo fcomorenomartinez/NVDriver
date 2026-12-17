@@ -256,6 +256,11 @@ struct NVMTLGpuSlabAlloc {
 @property(nonatomic, readonly) uint32_t tscPoolCapacity;
 @property(nonatomic, readonly) uint64_t zeroPageGpuVa;
 @property(nonatomic, readonly) uint64_t drawCb0GpuVa;
+@property(nonatomic, readonly) BOOL hasPrebakedChannelInit;
+@property(nonatomic, readonly) uint64_t gfxInitGpuVa;
+@property(nonatomic, readonly) uint32_t gfxInitDwords;
+@property(nonatomic, readonly) uint64_t compInitGpuVa;
+@property(nonatomic, readonly) uint32_t compInitDwords;
 @property(nonatomic, readonly) uint64_t shaderSlabGeneration;
 @property(nonatomic, readonly) uint64_t ticPoolGeneration;
 @property(nonatomic, readonly) uint64_t tscPoolGeneration;
@@ -1303,6 +1308,15 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count;
 @end
 
+struct NVMTLPendingRtKey {
+    uint64_t key;
+    uint32_t fmt;
+    uint16_t level;
+    uint16_t slice;
+};
+
+uint64_t nvmtlSubRectBackingKey(NVMTLTexture *_Nullable root);
+
 @interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) NVMTLCommandQueue *nvQueue;
@@ -1320,7 +1334,9 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
 - (void)markRenderStorageWrite;
+- (void)clearPendingRenderStorageWrite;
 - (BOOL)hasPendingRenderStorageWrite;
+- (BOOL)hasAnyResidencySets;
 - (void)markUsedNonCopyEngine;
 - (void)markUsedGraphicsEngine;
 - (void)markUsedComputeEngine;
@@ -1329,6 +1345,10 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (void)clearPendingRenderHazardState;
 - (void)markPendingRenderHazardUnknown;
 - (void)didEndCommandEncoder;
+- (BOOL)beginRenderPassWithWrittenKeys:(const struct NVMTLPendingRtKey *_Nullable)keys
+                                 count:(uint32_t)count
+                               unknown:(BOOL)unknown
+                       checkPrevRender:(BOOL)checkPrevRender;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
 - (BOOL)subRectNeedsPullForRoot:(NVMTLTexture *)root outSeed:(uint32_t *)outSeed;
@@ -1436,6 +1456,11 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor
                                hadEntryBarrier:(BOOL)hadEntryBarrier;
+- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
+                                    descriptor:(MTLRenderPassDescriptor *)descriptor
+                               hadEntryBarrier:(BOOL)hadEntryBarrier
+                                 recordHazards:(BOOL)recordHazards
+                               checkPrevRender:(BOOL)checkPrevRender;
 - (nullable instancetype)initDetachedWithDevice:(NVMTLDevice *)device
                                     renderWidth:(uint32_t)renderWidth
                                    renderHeight:(uint32_t)renderHeight

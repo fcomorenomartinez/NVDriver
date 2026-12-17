@@ -1116,7 +1116,10 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
                                              std::vector<NVMTLShadowWritebackOp> *outShadowOps,
                                              NSMutableArray **ioSampleBufRefs,
                                              std::vector<NVMTLEndSampleOp> *outEndSamples,
-                                             NVMTLTexture *__strong outColorEffectiveTex[NVMTL_MAX_COLOR_TARGETS] = nullptr) {
+                                             NVMTLTexture *__strong outColorEffectiveTex[NVMTL_MAX_COLOR_TARGETS] = nullptr,
+                                             bool recordHazards = false,
+                                             bool checkPrevRender = false,
+                                             bool *outHadEntryBarrier = nullptr) {
     memset(outRp, 0, sizeof(*outRp));
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         outColorStores[i] = MTLStoreActionDontCare;
@@ -1135,34 +1138,102 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
         descriptor.renderTargetArrayLength ? static_cast<uint32_t>(descriptor.renderTargetArrayLength) : 1u;
     uint32_t maxColor = 0u;
 
-    bool passHasBlockLinear = false;
-    {
-        id preDsTex = nvmtlUnwrapProxy(
-            descriptor.depthAttachment.texture ? descriptor.depthAttachment.texture : descriptor.stencilAttachment.texture);
-        if (preDsTex && [preDsTex isKindOfClass:[NVMTLTexture class]]) {
-            passHasBlockLinear = true;
-        } else {
-            for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-                MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
-                id rawAtt = att ? nvmtlUnwrapProxy(att.texture) : nil;
-                if (rawAtt && [rawAtt isKindOfClass:[NVMTLTexture class]]) {
-                    const NVMTLTextureLayout *lay = static_cast<NVMTLTexture *>(rawAtt).hwLayout;
-                    if (lay && !lay->is_linear) {
-                        passHasBlockLinear = true;
-                        break;
-                    }
+    MTLRenderPassColorAttachmentDescriptorArray *colorArr = descriptor.colorAttachments;
+    MTLRenderPassColorAttachmentDescriptor *cachedColorAtt[NVMTL_MAX_COLOR_TARGETS] {};
+    id cachedColorRaw[NVMTL_MAX_COLOR_TARGETS] {};
+    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
+    MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
+    id<MTLTexture> dsTex = datt.texture ? datt.texture : satt.texture;
+    id unwrappedDs = nvmtlUnwrapProxy(dsTex);
+    bool passHasBlockLinear = (unwrappedDs && [unwrappedDs isKindOfClass:[NVMTLTexture class]]);
+    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = colorArr ? colorArr[i] : nil;
+        cachedColorAtt[i] = att;
+        id rawAtt = (att && att.texture) ? nvmtlUnwrapProxy(att.texture) : nil;
+        cachedColorRaw[i] = rawAtt;
+        if (!passHasBlockLinear && rawAtt && [rawAtt isKindOfClass:[NVMTLTexture class]]) {
+            const NVMTLTextureLayout *lay = static_cast<NVMTLTexture *>(rawAtt).hwLayout;
+            if (lay && !lay->is_linear) {
+                passHasBlockLinear = true;
+            }
+        }
+    }
+
+    MTLRenderPassSampleBufferAttachmentDescriptorArray *cachedSba = nil;
+    if ([descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+        cachedSba = descriptor.sampleBufferAttachments;
+    }
+    if (recordHazards) {
+        NVMTLPendingRtKey curWritten[10u] {};
+        uint32_t curWrittenCount = 0u;
+        BOOL curUnknown = (descriptor.visibilityResultBuffer != nil || [cmdBuf hasAnyResidencySets]) ? YES : NO;
+        auto recordAtt = [&](MTLRenderPassAttachmentDescriptor *att, id raw) {
+            if (!att) {
+                return;
+            }
+            if (att.resolveTexture != nil) {
+                curUnknown = YES;
+            }
+            if (!raw) {
+                return;
+            }
+            if (![raw isKindOfClass:[NVMTLTexture class]]) {
+                curUnknown = YES;
+                return;
+            }
+            NVMTLTexture *tex = static_cast<NVMTLTexture *>(raw);
+            NVMTLTexture *root = tex.rootTexture;
+            const BOOL zeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
+            if (root.usesLinearShadow || root.subRectShadowTex || (root.hwLayout && root.hwLayout->is_linear) ||
+                isXrPixelFormat(tex.pixelFormat) || root.backingBuffer || root.parentHeap || zeroSid) {
+                curUnknown = YES;
+                return;
+            }
+            const uint64_t key = nvmtlSubRectBackingKey(root);
+            if (key == 0ull || curWrittenCount >= 10u) {
+                curUnknown = YES;
+                return;
+            }
+            const uint32_t lvl = static_cast<uint32_t>(att.level + tex.ticBaseLevel);
+            const uint32_t slc = (tex.textureType == MTLTextureType3D)
+                                     ? static_cast<uint32_t>(att.depthPlane)
+                                     : static_cast<uint32_t>(att.slice + tex.ticBaseSlice);
+            curWritten[curWrittenCount++] = {key,
+                                             static_cast<uint32_t>(tex.pixelFormat),
+                                             static_cast<uint16_t>(lvl > UINT16_MAX ? UINT16_MAX : lvl),
+                                             static_cast<uint16_t>(slc > UINT16_MAX ? UINT16_MAX : slc)};
+        };
+        for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            recordAtt(cachedColorAtt[i], cachedColorRaw[i]);
+        }
+        id dattRaw = (datt && datt.texture) ? nvmtlUnwrapProxy(datt.texture) : nil;
+        id sattRaw = (satt && satt.texture) ? nvmtlUnwrapProxy(satt.texture) : nil;
+        recordAtt(datt, dattRaw);
+        recordAtt(satt, sattRaw);
+        if (!curUnknown && cachedSba) {
+            for (NSUInteger i = 0u; i < 4u; ++i) {
+                if (cachedSba[i].sampleBuffer != nil) {
+                    curUnknown = YES;
+                    break;
                 }
             }
+        }
+        const BOOL emitted = [cmdBuf beginRenderPassWithWrittenKeys:curWritten
+                                                              count:curWrittenCount
+                                                            unknown:curUnknown
+                                                    checkPrevRender:checkPrevRender ? YES : NO];
+        if (emitted && outHadEntryBarrier) {
+            *outHadEntryBarrier = true;
         }
     }
     bool didPreCopyShadow = false;
 
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
-        if (!att || !att.texture) {
+        MTLRenderPassColorAttachmentDescriptor *att = cachedColorAtt[i];
+        id unwrappedTex = cachedColorRaw[i];
+        if (!att || !unwrappedTex) {
             continue;
         }
-        id unwrappedTex = nvmtlUnwrapProxy(att.texture);
         [cmdBuf trackResource:unwrappedTex];
         outColorStores[i] = att.storeAction;
         if ([unwrappedTex isKindOfClass:[NVMTLTexture class]]) {
@@ -1367,16 +1438,12 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
         }
     }
 
-    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
     if (datt) {
         *outDepthStore = datt.storeAction;
     }
     if (satt) {
         *outStencilStore = satt.storeAction;
     }
-    id<MTLTexture> dsTex = datt.texture ? datt.texture : satt.texture;
-    id unwrappedDs = nvmtlUnwrapProxy(dsTex);
     if (unwrappedDs && [unwrappedDs isKindOfClass:[NVMTLTexture class]]) {
         [cmdBuf trackResource:unwrappedDs];
         NVMTLTexture *nvDs = static_cast<NVMTLTexture *>(unwrappedDs);
@@ -1494,7 +1561,7 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
     if (didPreCopyShadow) {
         NVMTLPushBuf *syncPb = [cmdBuf ensurePushSpaceDwords:48u];
         nvmtl_emit_copy_barrier(dev.hwInfo, syncPb);
-        nvmtl_emit_barrier(dev.hwInfo, syncPb);
+        nvmtl_emit_copy_to_render_barrier(dev.hwInfo, syncPb, true);
     }
 
     const size_t needDw =
@@ -1505,8 +1572,8 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
         nvmtl_emit_statistics_enable_3d(dev.hwInfo, [cmdBuf ensurePushSpaceDwords:8u], true);
     }
 
-    if ([descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLRenderPassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
+    if (cachedSba) {
+        MTLRenderPassSampleBufferAttachmentDescriptorArray *sba = cachedSba;
         for (NSUInteger i = 0u; i < 4u; ++i) {
             MTLRenderPassSampleBufferAttachmentDescriptor *sa = sba[i];
             id unwrappedSb = sa ? nvmtlUnwrapProxy(sa.sampleBuffer) : nil;
@@ -1787,6 +1854,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     uint64_t _visBufVa;
     uint64_t _visBufLen;
     bool _visActive;
+    bool _hadPassStorageWrite;
     uint64_t _visOffset;
     MTLStoreAction _colorStoreActions[NVMTL_MAX_COLOR_TARGETS];
     MTLStoreAction _depthStoreAction;
@@ -2187,6 +2255,18 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor
                                hadEntryBarrier:(BOOL)hadEntryBarrier {
+    return [self initWithCommandBuffer:commandBuffer
+                            descriptor:descriptor
+                       hadEntryBarrier:hadEntryBarrier
+                         recordHazards:NO
+                       checkPrevRender:NO];
+}
+
+- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
+                                    descriptor:(MTLRenderPassDescriptor *)descriptor
+                               hadEntryBarrier:(BOOL)hadEntryBarrier
+                                 recordHazards:(BOOL)recordHazards
+                               checkPrevRender:(BOOL)checkPrevRender {
     if (!commandBuffer || !descriptor) {
         return nil;
     }
@@ -2205,6 +2285,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     NSMutableArray *resolveRefs = nil;
     NSMutableArray *shadowRefs = nil;
     NSMutableArray *sampleRefs = nil;
+    bool lazyEntryBarrier = hadEntryBarrier ? true : false;
     prepareRenderPassOnCommandBuffer(_nvDevice,
                                      _cmdBuf,
                                      descriptor,
@@ -2218,7 +2299,11 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
                                      &_shadowOps,
                                      &sampleRefs,
                                      &_endSampleOps,
-                                     _colorAttachEffectiveTex);
+                                     _colorAttachEffectiveTex,
+                                     recordHazards ? true : false,
+                                     checkPrevRender ? true : false,
+                                     &lazyEntryBarrier);
+    hadEntryBarrier = lazyEntryBarrier ? YES : NO;
     _resolveTexRefs = resolveRefs;
     _shadowTexRefs = shadowRefs;
     _sampleBufRefs = sampleRefs;
@@ -3561,6 +3646,7 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     }
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:2048u];
     if (_pipeline && _pipeline.hasStorageWrites) {
+        _hadPassStorageWrite = true;
         if (!_isDetached && _cmdBuf) {
             [_cmdBuf markRenderStorageWrite];
         } else if (_isDetached) {
@@ -3995,6 +4081,7 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
 
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:512u];
     if (_pipeline && _pipeline.hasStorageWrites) {
+        _hadPassStorageWrite = true;
         if (!_isDetached && _cmdBuf) {
             [_cmdBuf markRenderStorageWrite];
         } else if (_isDetached) {
@@ -6871,6 +6958,7 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
             reqCrs = _pipeline.maxCrsBytesPerWarp;
     }
     [self requireSlm:reqSlm crs:reqCrs];
+    _hadPassStorageWrite = true;
     if (!_isDetached && _cmdBuf) {
         [_cmdBuf markUsedComputeEngine];
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
@@ -7113,8 +7201,20 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     }
     if (!(!_isDetached && _flushed3dToL2 && !_hasDrawnAny && _colorBarrierDirtyMask == 0u &&
           _colorShadowDirtyMask == 0u)) {
-        nvmtl_emit_render_stage_barrier(
-            _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], hwAfter, toHwRenderStageMask(before));
+        const bool needShaderFlush = ((scope & MTLBarrierScopeBuffers) != 0u) || _hadPassStorageWrite || _isDetached ||
+                                     (_cmdBuf && [_cmdBuf hasPendingRenderStorageWrite]);
+        if (flushesFrag && !needShaderFlush) {
+            nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], false);
+        } else {
+            nvmtl_emit_render_stage_barrier(
+                _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], hwAfter, toHwRenderStageMask(before));
+            if (flushesFrag) {
+                _hadPassStorageWrite = false;
+                if (!_isDetached && _cmdBuf) {
+                    [_cmdBuf clearPendingRenderStorageWrite];
+                }
+            }
+        }
         if (flushesFrag) {
             _flushed3dToL2 = true;
             if (!_isDetached && _cmdBuf) {
@@ -7146,7 +7246,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], hwAfter, toHwRenderStageMask(before));
     if (hwAfter == 0u || (hwAfter & NVMTL_STAGE_BIT_FRAGMENT) != 0u) {
         _flushed3dToL2 = true;
+        _hadPassStorageWrite = false;
         if (!_isDetached && _cmdBuf) {
+            [_cmdBuf clearPendingRenderStorageWrite];
             [_cmdBuf clearPendingRenderHazardState];
         }
     }
@@ -7158,9 +7260,16 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     if (_colorShadowDirtyMask != 0u) {
         [self flushActiveRenderShadowsForBarrier];
     }
-    nvmtl_emit_render_stage_barrier(
-        _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_FRAGMENT);
+    const bool needShaderFlush =
+        _hadPassStorageWrite || _isDetached || (_cmdBuf && [_cmdBuf hasPendingRenderStorageWrite]);
+    nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], needShaderFlush);
     _flushed3dToL2 = true;
+    if (needShaderFlush) {
+        _hadPassStorageWrite = false;
+        if (!_isDetached && _cmdBuf) {
+            [_cmdBuf clearPendingRenderStorageWrite];
+        }
+    }
     if (!_isDetached && _cmdBuf) {
         [_cmdBuf clearPendingRenderHazardState];
     }

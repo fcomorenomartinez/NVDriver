@@ -327,7 +327,10 @@ static constexpr size_t kZeroPageOffset = 0x00000000u;
 static constexpr size_t kDrawCb0Offset = 0x00001000u;
 static constexpr size_t kTicPoolOffset = 0x00002000u;
 static constexpr size_t kTscPoolOffset = 0x001E2000u;
-static constexpr size_t kDescPoolBytes = 0x00200000u;
+static constexpr size_t kGfxInitSliceOffset = 0x00200000u;
+static constexpr size_t kCompInitSliceOffset = 0x00202000u;
+static constexpr size_t kChannelInitSliceBytes = 0x2000u;
+static constexpr size_t kDescPoolBytes = 0x00204000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
 static constexpr size_t kTransientSlabBytes = 0x00100000u;
 static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
@@ -889,6 +892,8 @@ struct NVMTLShaderUpload {
     NVMTLBuffer *_descriptorBuffer;
     uint8_t *_descriptorCpu;
     uint64_t _descriptorGpu;
+    uint32_t _gfxInitDwords;
+    uint32_t _compInitDwords;
 
     std::mutex _poolLock;
     uint32_t _icbSlmBytesPerLane;
@@ -1205,8 +1210,8 @@ extern "C" Class _Nullable gNVMTLCbClass = Nil;
     if (!nvmtl_device_info_from_desc(&airDesc, chip.c_str(), &_hwInfo))
         return nil;
 
-    // Clear-only ZCULL remains opt-in (NVMTL_ZCULL=1) until verified across concurrent post-reboot channels.
-    if (const char *zcEnv = getenv("NVMTL_ZCULL"); zcEnv != nullptr && zcEnv[0] == '1' &&
+    // Enable clear-only single-pass ZCULL by default when NVZcullInfo is valid (NVMTL_ZCULL=0 disables).
+    if (const char *zcEnv = getenv("NVMTL_ZCULL"); !(zcEnv != nullptr && zcEnv[0] == '0') &&
         _acceleratorPort != IO_OBJECT_NULL) {
         CFTypeRef zcVal = copyIORegProperty(_acceleratorPort, CFSTR("NVZcullInfo"));
         if (zcVal) {
@@ -1702,6 +1707,52 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     nvmtl_sampler_pack_tsc(&_hwInfo, &linearSamp, &linearTsc);
     _linearClampTscSlot = [self allocTscSlotLocked:&linearTsc];
 
+    // Pre-bake immutable channel-init pushbuffers inside _descriptorBuffer so per-CB prologues
+    // only need a tiny transient slice even if a reset or compute->graphics switch occurs before submit.
+    _gfxInitDwords = 0u;
+    _compInitDwords = 0u;
+    {
+        NVMTLPushBuf pb {};
+        nvmtl_push_init(&pb,
+                        reinterpret_cast<uint32_t *>(_descriptorCpu + kGfxInitSliceOffset),
+                        kChannelInitSliceBytes / sizeof(uint32_t),
+                        _descriptorGpu + kGfxInitSliceOffset);
+        if (nvmtl_emit_channel_init(&_hwInfo,
+                                    &pb,
+                                    _descriptorGpu + kTicPoolOffset,
+                                    kTicPoolCapacity,
+                                    _descriptorGpu + kTscPoolOffset,
+                                    kTscPoolCapacity,
+                                    _descriptorGpu + kZeroPageOffset,
+                                    _descriptorGpu + kDrawCb0Offset,
+                                    0u,
+                                    0u) &&
+            !pb.overflowed) {
+            _gfxInitDwords = static_cast<uint32_t>(nvmtl_push_dwords(&pb));
+        }
+    }
+    if (_hwInfo.cls_compute != 0u) {
+        NVMTLPushBuf pb {};
+        nvmtl_push_init(&pb,
+                        reinterpret_cast<uint32_t *>(_descriptorCpu + kCompInitSliceOffset),
+                        kChannelInitSliceBytes / sizeof(uint32_t),
+                        _descriptorGpu + kCompInitSliceOffset);
+        if (nvmtl_emit_compute_channel_init(&_hwInfo,
+                                            &pb,
+                                            _descriptorGpu + kTicPoolOffset,
+                                            kTicPoolCapacity,
+                                            _descriptorGpu + kTscPoolOffset,
+                                            kTscPoolCapacity,
+                                            0u,
+                                            0u) &&
+            !pb.overflowed) {
+            _compInitDwords = static_cast<uint32_t>(nvmtl_push_dwords(&pb));
+        }
+    }
+#if defined(__x86_64__)
+    __builtin_ia32_sfence();
+#endif
+
     _descPoolReady.store(true, std::memory_order_release);
     return YES;
 }
@@ -1811,6 +1862,22 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 - (nullable NVMTLBuffer *)descriptorBuffer {
     return [self ensureDescriptorPool] ? _descriptorBuffer : nil;
+}
+- (BOOL)hasPrebakedChannelInit {
+    return _descPoolReady.load(std::memory_order_acquire) && _gfxInitDwords > 0u &&
+           (_hwInfo.cls_compute == 0u || _compInitDwords > 0u);
+}
+- (uint64_t)gfxInitGpuVa {
+    return _gfxInitDwords > 0u ? (_descriptorGpu + kGfxInitSliceOffset) : 0ull;
+}
+- (uint32_t)gfxInitDwords {
+    return _gfxInitDwords;
+}
+- (uint64_t)compInitGpuVa {
+    return _compInitDwords > 0u ? (_descriptorGpu + kCompInitSliceOffset) : 0ull;
+}
+- (uint32_t)compInitDwords {
+    return _compInitDwords;
 }
 
 - (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic {
