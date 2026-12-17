@@ -21,6 +21,7 @@ extern "C" {
 extern NvBool NV_API_CALL os_is_administrator(void);
 #include <os/nv_memory_type.h>
 #include <nvos.h>
+extern NvBool NV_API_CALL os_check_access(RsAccessRight accessRight);
 #include <nv-kernel-rmapi-ops.h>
 #include <nvmisc.h>
 #include <alloc/alloc_channel.h>
@@ -169,6 +170,7 @@ struct NVRMChannelHandle {
     uint32_t clsGpfifo;
     uint32_t engineType;
     uint32_t priorityLevel;
+    bool highInterleaveAllowed;
     NvU32 nvEngine;
 };
 
@@ -246,6 +248,224 @@ static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *
     ops.params.control.paramsSize = paramsSize;
     rm_kernel_rmapi_op(nullptr, &ops);
     return ops.params.control.status;
+}
+
+static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
+    if (adapter == nullptr || adapter->rmClient == 0 || adapter->rmSubDevice == 0) {
+        return;
+    }
+    if (enable) {
+        if (__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS tdp {};
+        tdp.client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL;
+        tdp.input = NV2080_CTRL_PERF_RATED_TDP_ACTION_FORCE_FLOOR;
+        tdp.vPstateType = NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST;
+        NV_STATUS st = rmControl(
+            adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
+        if (st != NV_OK) {
+            tdp.vPstateType = NV2080_CTRL_PERF_VPSTATE_RATED_TDP;
+            st = rmControl(
+                adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
+        }
+        if (st == NV_OK) {
+            __atomic_store_n(&adapter->ratedTdpFloorActive, true, __ATOMIC_RELEASE);
+        } else if (st == NV_ERR_NOT_SUPPORTED || st == NV_ERR_INSUFFICIENT_PERMISSIONS) {
+            __atomic_store_n(&adapter->ratedTdpUnsupported, true, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    if (!__atomic_exchange_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS tdp {};
+    tdp.client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL;
+    tdp.input = NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT;
+    tdp.vPstateType = NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST;
+    (void)rmControl(
+        adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
+}
+
+void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr || !__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    rmSetRatedTdpFloor(adapter, false);
+}
+
+static void nvkmsAuxFlushCallback(thread_call_param_t param0, thread_call_param_t param1);
+
+static constexpr uint32_t kPerfBoostStopped = 0x80000000U;
+
+static bool rmTryAcquirePerfBoostEnter(NVRMOpenAdapter *adapter) {
+    uint32_t cur = __atomic_load_n(&adapter->perfBoostEnterState, __ATOMIC_ACQUIRE);
+    while ((cur & kPerfBoostStopped) == 0U) {
+        if (__atomic_compare_exchange_n(
+                &adapter->perfBoostEnterState, &cur, cur + 1U, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rmReleasePerfBoostEnter(NVRMOpenAdapter *adapter) {
+    __atomic_fetch_sub(&adapter->perfBoostEnterState, 1U, __ATOMIC_RELEASE);
+}
+
+void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls) {
+    if (adapter == nullptr) {
+        return;
+    }
+    __atomic_fetch_or(&adapter->perfBoostEnterState, kPerfBoostStopped, __ATOMIC_ACQ_REL);
+    for (uint32_t w = 0; w < 1000U && (__atomic_load_n(&adapter->perfBoostEnterState, __ATOMIC_ACQUIRE) &
+                                       ~kPerfBoostStopped) != 0U;
+         ++w) {
+        IOSleep(1);
+    }
+    // Cancel pending calls and wait for any running invocation using public thread_call_cancel KPI
+    // (thread_call_cancel_wait is not exported to third-party kexts on macOS 26). kPerfBoostStopped
+    // prevents rmChannelKickDoorbell or callbacks from re-arming either call after this point.
+    if (adapter->perfBoostCall != nullptr && thread_call_cancel(adapter->perfBoostCall)) {
+        __atomic_store_n(&adapter->perfBoostCallPending, false, __ATOMIC_RELEASE);
+    }
+    if (adapter->perfBoostIdleCall != nullptr && thread_call_cancel(adapter->perfBoostIdleCall)) {
+        __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_RELEASE);
+    }
+    for (uint32_t w = 0; w < 3000U; ++w) {
+        if (!__atomic_load_n(&adapter->perfBoostCallPending, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&adapter->perfBoostIdlePending, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&adapter->perfBoostInFlight, __ATOMIC_ACQUIRE) == 0U) {
+            break;
+        }
+        IOSleep(1);
+    }
+    if (adapter->perfBoostCall != nullptr && thread_call_cancel(adapter->perfBoostCall)) {
+        __atomic_store_n(&adapter->perfBoostCallPending, false, __ATOMIC_RELEASE);
+    }
+    if (adapter->perfBoostIdleCall != nullptr && thread_call_cancel(adapter->perfBoostIdleCall)) {
+        __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_RELEASE);
+    }
+    if (freeCalls &&
+        (__atomic_load_n(&adapter->perfBoostEnterState, __ATOMIC_ACQUIRE) & ~kPerfBoostStopped) == 0U &&
+        !__atomic_load_n(&adapter->perfBoostCallPending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->perfBoostIdlePending, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->perfBoostInFlight, __ATOMIC_ACQUIRE) == 0U) {
+        IOSleep(1);
+        if (adapter->perfBoostCall != nullptr) {
+            thread_call_free(adapter->perfBoostCall);
+            adapter->perfBoostCall = nullptr;
+        }
+        if (adapter->perfBoostIdleCall != nullptr) {
+            thread_call_free(adapter->perfBoostIdleCall);
+            adapter->perfBoostIdleCall = nullptr;
+        }
+    }
+}
+
+void rmResumePerfBoost(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr) {
+        return;
+    }
+    if (__atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_and(&adapter->perfBoostEnterState, ~kPerfBoostStopped, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_param_t param1) {
+    (void)param1;
+    auto *adapter = static_cast<NVRMOpenAdapter *>(param0);
+    if (adapter == nullptr) {
+        return;
+    }
+    __atomic_add_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_ACQ_REL);
+    bool needRearm = false;
+    uint32_t rearmMs = 15000U;
+    if (__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        uint64_t abstime = 0;
+        uint64_t nowNs = 0;
+        clock_get_uptime(&abstime);
+        absolutetime_to_nanoseconds(abstime, &nowNs);
+        const uint64_t lastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
+        if (nowNs >= lastNs && (nowNs - lastNs) >= 14800000000ULL) {
+            rmSetRatedTdpFloor(adapter, false);
+        } else if (__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
+            const uint64_t elapsedNs = (nowNs >= lastNs) ? (nowNs - lastNs) : 0ULL;
+            const uint64_t remMs = (elapsedNs < 15000000000ULL) ? ((15000000000ULL - elapsedNs) / 1000000ULL + 50ULL) : 500ULL;
+            rearmMs = static_cast<uint32_t>((remMs > 15000ULL) ? 15000ULL : remMs);
+            needRearm = true;
+        }
+    }
+    __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_RELEASE);
+    if (needRearm && rmTryAcquirePerfBoostEnter(adapter)) {
+        if (adapter->perfBoostIdleCall != nullptr &&
+            __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
+            !__atomic_exchange_n(&adapter->perfBoostIdlePending, true, __ATOMIC_ACQ_REL)) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(rearmMs, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(adapter->perfBoostIdleCall, deadline);
+        }
+        rmReleasePerfBoostEnter(adapter);
+    }
+    __atomic_sub_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_RELEASE);
+}
+
+static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t param1) {
+    (void)param1;
+    auto *adapter = static_cast<NVRMOpenAdapter *>(param0);
+    if (adapter == nullptr) {
+        return;
+    }
+    __atomic_add_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        queryPowerSource(&acPlugged, &batteryPresent, false);
+        if (acPlugged) {
+            if (!__atomic_load_n(&adapter->perfBoostUnsupported, __ATOMIC_ACQUIRE)) {
+                NV2080_CTRL_PERF_BOOST_PARAMS boost {};
+                boost.flags = DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CMD, _BOOST_TO_MAX) |
+                              DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA, _YES) |
+                              DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA_PRIORITY, _HIGH) |
+                              DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES);
+                boost.duration = 15U;
+                NV_STATUS st =
+                    rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
+                if (st == NV_ERR_INVALID_ARGUMENT) {
+                    boost.flags = DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CMD, _BOOST_TO_MAX) |
+                                  DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA, _NO) |
+                                  DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES);
+                    st = rmControl(
+                        adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
+                }
+                if (st == NV_ERR_NOT_SUPPORTED) {
+                    __atomic_store_n(&adapter->perfBoostUnsupported, true, __ATOMIC_RELEASE);
+                }
+            }
+            rmSetRatedTdpFloor(adapter, true);
+            if (__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE) &&
+                rmTryAcquirePerfBoostEnter(adapter)) {
+                if (adapter->perfBoostIdleCall != nullptr &&
+                    __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
+                    !__atomic_exchange_n(&adapter->perfBoostIdlePending, true, __ATOMIC_ACQ_REL)) {
+                    uint64_t deadline = 0;
+                    clock_interval_to_deadline(15000U, kMillisecondScale, &deadline);
+                    thread_call_enter_delayed(adapter->perfBoostIdleCall, deadline);
+                }
+                rmReleasePerfBoostEnter(adapter);
+            }
+        } else {
+            rmSetRatedTdpFloor(adapter, false);
+        }
+    }
+    __atomic_store_n(&adapter->perfBoostCallPending, false, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_RELEASE);
 }
 
 static NV_STATUS rmFreeObj(NvHandle hRoot, NvHandle hParent, NvHandle hObject) {
@@ -1300,6 +1520,41 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     adapter->pmumonClkUnsupported = false;
     adapter->gpumonUtilUnsupported = false;
     adapter->rusdPollUnsupported = false;
+    int noBoost = 0;
+    const bool enableBoost = !PE_parse_boot_argn("-nvnoboost", &noBoost, sizeof(noBoost));
+    char boostMode[16] {};
+    adapter->perfBoostAppsOnly =
+        PE_parse_boot_argn("nvrmboost", boostMode, sizeof(boostMode)) && (strcmp(boostMode, "apps") == 0);
+    __atomic_store_n(&adapter->perfBoostEnabled, enableBoost, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostInFlight, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostCallPending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_RELEASE);
+    if (enableBoost && adapter->perfBoostCall == nullptr) {
+        adapter->perfBoostCall = thread_call_allocate(&rmPerfBoostCallback, adapter);
+    }
+    if (enableBoost && adapter->perfBoostIdleCall == nullptr) {
+        adapter->perfBoostIdleCall = thread_call_allocate(&rmPerfBoostIdleCallback, adapter);
+    }
+    __atomic_store_n(&adapter->perfBoostEnterState,
+                     (enableBoost && adapter->perfBoostCall != nullptr) ? 0U : kPerfBoostStopped,
+                     __ATOMIC_RELEASE);
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        NVRMHeadDisplayState &head = adapter->heads[h];
+        head.auxFlushAdapter = adapter;
+        head.auxFlushHeadIndex = h;
+        __atomic_store_n(&head.auxFlushInFlight, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&head.auxFlushPending, false, __ATOMIC_RELEASE);
+        if (head.auxFlushCall == nullptr) {
+            head.auxFlushCall = thread_call_allocate(&nvkmsAuxFlushCallback, &head);
+        }
+        __atomic_store_n(&head.auxFlushEnterState,
+                         (head.auxFlushCall != nullptr) ? 0U : kPerfBoostStopped,
+                         __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&adapter->rmClientReady, true, __ATOMIC_RELEASE);
     NVRM_DBG("RMAPI client ready (client=0x%x dev=%u gpfifo=0x%04X usermode=%u vram=%llu MiB bar1Wc=%llu MiB cbc=%u "
              "copyEngines=%u)",
@@ -1321,6 +1576,10 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     // Active channels are quiesced before RM releases their mappings.
     rmMemoryFree(adapter, __atomic_exchange_n(&adapter->bar1Readback, nullptr, __ATOMIC_ACQ_REL));
     __atomic_store_n(&adapter->rmClientReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostEnabled, false, __ATOMIC_RELEASE);
+    rmQuiescePerfBoost(adapter, true);
+    nvkmsQuiesceAuxFlush(adapter, true);
+    rmSetRatedTdpFloor(adapter, false);
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
         IOLockLock(adapter->rmTelemetryLock);
@@ -2305,20 +2564,65 @@ static NvU32 translatePriorityToInterleave(uint32_t priorityLevel) {
     }
 }
 
+static NvU64 translatePriorityToTimesliceUs(uint32_t priorityLevel) {
+    switch (priorityLevel) {
+    case NVRM_CHANNEL_PRIORITY_HIGH:
+        // Exceed a full 144Hz frame (6.94 ms) so WindowServer finishes compositing uninterrupted.
+        return 8192ULL;
+    case NVRM_CHANNEL_PRIORITY_LOW:
+        return 1024ULL;
+    default:
+        // Preserve RM's native default timeslice for normal/compute channels (avoid clamping long kernels).
+        return 0ULL;
+    }
+}
+
 static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     if (adapter == nullptr || ch == nullptr || !adapter->rmClientReady || ch->hTsg == 0) {
         return;
     }
+    // IOAcceleratorFamily2 already validates the macOS high-priority entitlement before
+    // forwarding NVRM_CHANNEL_PRIORITY_HIGH (WindowServer runs as uid 88 _windowserver, not root).
+    // Only request HIGH interleave when the caller satisfies os_check_access(RS_ACCESS_NICE)
+    // (root or uid 88 _windowserver). Never let an unprivileged denial poison highInterleaveDenied
+    // for WindowServer channels created later in the same boot.
+    const bool hasNice = (os_check_access(RS_ACCESS_NICE) != NV_FALSE);
+    const bool allowHigh = hasNice || ch->highInterleaveAllowed;
     NVA06C_CTRL_SET_INTERLEAVE_LEVEL_PARAMS ilParams {};
     ilParams.tsgInterleaveLevel = translatePriorityToInterleave(ch->priorityLevel);
-    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH && !os_is_administrator()) {
+    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH &&
+        (!allowHigh || __atomic_load_n(&adapter->highInterleaveDenied, __ATOMIC_ACQUIRE))) {
+        ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
+    }
+    const bool needOverride = (!hasNice && ch->highInterleaveAllowed && ch->priorityLevel == NVRM_CHANNEL_PRIORITY_HIGH);
+    const int niceSlot = needOverride ? nvrmPushNiceAccessOverride() : -1;
+    const bool effectiveAllowHigh = hasNice || (niceSlot >= 0);
+    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH && !effectiveAllowHigh) {
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
     }
     NV_STATUS st =
         rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     if (st != NV_OK && ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH) {
+        if (effectiveAllowHigh && (st == NV_ERR_INSUFFICIENT_PERMISSIONS || st == NV_ERR_NOT_SUPPORTED)) {
+            if (!__atomic_exchange_n(&adapter->highInterleaveDenied, true, __ATOMIC_ACQ_REL)) {
+                NVRM_LOG("applyTsgInterleaveLevel: HIGH interleave denied (st=0x%x); falling back to MEDIUM", st);
+            }
+        }
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
         (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
+    }
+
+    const uint32_t effPriority = (ch->priorityLevel == NVRM_CHANNEL_PRIORITY_HIGH && !effectiveAllowHigh)
+                                     ? NVRM_CHANNEL_PRIORITY_MEDIUM
+                                     : ch->priorityLevel;
+    const NvU64 timesliceUs = translatePriorityToTimesliceUs(effPriority);
+    if (timesliceUs != 0ULL) {
+        NVA06C_CTRL_TIMESLICE_PARAMS tsParams {};
+        tsParams.timesliceUs = timesliceUs;
+        (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_TIMESLICE, &tsParams, sizeof(tsParams));
+    }
+    if (niceSlot >= 0) {
+        nvrmPopNiceAccessOverride(niceSlot);
     }
 }
 
@@ -2539,6 +2843,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     ch->engineType = params->engineType;
     ch->nvEngine = nvEngine;
     ch->priorityLevel = NVRM_CHANNEL_PRIORITY_MEDIUM;
+    ch->highInterleaveAllowed = false;
 
     ch->hErrorMem = rmAllocHandle(adapter);
     NvU64 errLimit = kErrorNotifierBytes - 1ULL;
@@ -2740,14 +3045,24 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
 }
 
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t gpPut) {
+    rmChannelKickDoorbellEx(adapter, ch, gpPut, true);
+}
+
+void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_t gpPut, bool flushBar1) {
     if (!adapter || !ch) {
         return;
     }
-    __asm__ __volatile__("mfence" ::: "memory");
+    if (flushBar1) {
+        __asm__ __volatile__("mfence" ::: "memory");
+    } else {
+        __asm__ __volatile__("sfence" ::: "memory");
+    }
     if (ch->userdCpuAddr != nullptr) {
         // Drain posted VRAM writes before the GPU can observe GPPut in coherent system memory.
-        if (const auto *page = __atomic_load_n(&adapter->bar1Readback, __ATOMIC_ACQUIRE)) {
-            (void)*static_cast<volatile const uint32_t *>(page->kernelCpuAddr);
+        if (flushBar1) {
+            if (const auto *page = __atomic_load_n(&adapter->bar1Readback, __ATOMIC_ACQUIRE)) {
+                (void)*static_cast<volatile const uint32_t *>(page->kernelCpuAddr);
+            }
         }
         // NV_RAMUSERD_GP_PUT is at byte offset 0x8C (dword 0x23).
         ch->userdCpuAddr[0x23] = gpPut;
@@ -2762,6 +3077,33 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
             }
         }
         *ch->doorbellCpuAddr = token;
+    }
+    if (!flushBar1) {
+        return;
+    }
+    if (__atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_RELAXED) &&
+        (!__atomic_load_n(&adapter->perfBoostUnsupported, __ATOMIC_RELAXED) ||
+         !__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_RELAXED)) &&
+        !__atomic_load_n(&adapter->suspended, __ATOMIC_RELAXED) &&
+        (__atomic_load_n(&adapter->perfBoostEnterState, __ATOMIC_RELAXED) & kPerfBoostStopped) == 0U) {
+        if (!adapter->perfBoostAppsOnly || os_check_access(RS_ACCESS_NICE) == NV_FALSE) {
+            uint64_t abstime = 0;
+            uint64_t nowNs = 0;
+            clock_get_uptime(&abstime);
+            absolutetime_to_nanoseconds(abstime, &nowNs);
+            const bool floorOff = !__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
+            uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
+            if ((floorOff || (nowNs - prevNs) >= 3000000000ULL) &&
+                rmTryAcquirePerfBoostEnter(adapter)) {
+                if (adapter->perfBoostCall != nullptr &&
+                    __atomic_compare_exchange_n(
+                        &adapter->lastPerfBoostNs, &prevNs, nowNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
+                    !__atomic_exchange_n(&adapter->perfBoostCallPending, true, __ATOMIC_ACQ_REL)) {
+                    thread_call_enter(adapter->perfBoostCall);
+                }
+                rmReleasePerfBoostEnter(adapter);
+            }
+        }
     }
 }
 
@@ -2795,9 +3137,8 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
     const NvHandle hDevice = adapter->rmDevice;
 
     if (ch->hChannel != 0) {
-#ifdef DEBUG
         uint32_t rcErrCode = 0;
-        if (gDebugLogging && rmChannelGetError(adapter, ch, &rcErrCode) && rcErrCode == 31U) {
+        if (rmChannelGetError(adapter, ch, &rcErrCode) && rcErrCode == 31U) {
             auto *faultInfo = static_cast<NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS *>(
                 IOMallocZero(sizeof(NV906F_CTRL_GET_MMU_FAULT_INFO_PARAMS)));
             if (faultInfo != nullptr) {
@@ -2829,7 +3170,6 @@ IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint32_
                 IOFree(faultInfo, sizeof(*faultInfo));
             }
         }
-#endif
         auto *stop = static_cast<NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *>(
             IOMallocZero(sizeof(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS)));
         if (!stop) {
@@ -2905,6 +3245,10 @@ IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, u
         return kIOReturnNotReady;
     }
     ch->priorityLevel = (priorityLevel <= NVRM_CHANNEL_PRIORITY_HIGH) ? priorityLevel : NVRM_CHANNEL_PRIORITY_MEDIUM;
+    if (ch->priorityLevel == NVRM_CHANNEL_PRIORITY_HIGH && !ch->highInterleaveAllowed &&
+        os_check_access(RS_ACCESS_NICE) == NV_FALSE) {
+        ch->highInterleaveAllowed = nvrmTaskHasHighInterleaveEntitlement();
+    }
     applyTsgInterleaveLevel(adapter, ch);
     return kIOReturnSuccess;
 }
@@ -2992,6 +3336,79 @@ void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle) {
         return;
     }
     rmFreeObj(adapter->rmClient, adapter->rmSubDevice, handle);
+}
+
+static int64_t fp16ToFixed24(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1U;
+    const uint32_t exp = (h >> 10) & 0x1FU;
+    const uint32_t mant = h & 0x3FFU;
+    if (exp == 0x1FU) {
+        return 0;
+    }
+    int64_t val = 0;
+    if (exp == 0U) {
+        val = static_cast<int64_t>(mant);
+    } else {
+        const int32_t shift = static_cast<int32_t>(exp) - 15 + 14;
+        const uint64_t sig = 0x400ULL | static_cast<uint64_t>(mant);
+        val = (shift >= 0) ? static_cast<int64_t>(sig << static_cast<uint32_t>(shift))
+                           : static_cast<int64_t>(sig >> static_cast<uint32_t>(-shift));
+    }
+    return sign ? -val : val;
+}
+
+static uint16_t fixed24ToFp16(int64_t v) {
+    if (v == 0) {
+        return 0x0000U;
+    }
+    const uint16_t sign = (v < 0) ? 0x8000U : 0x0000U;
+    const uint64_t mag = (v < 0) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+    const int32_t msb = 63 - __builtin_clzll(mag);
+    int32_t exp = msb - 24 + 15;
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    if (exp <= 0) {
+        return static_cast<uint16_t>(sign | static_cast<uint16_t>(mag & 0x3FFU));
+    }
+    const int32_t shift = msb - 10;
+    uint64_t mant = 0ULL;
+    if (shift > 0) {
+        mant = (mag + (1ULL << static_cast<uint32_t>(shift - 1))) >> static_cast<uint32_t>(shift);
+    } else {
+        mant = mag << static_cast<uint32_t>(-shift);
+    }
+    if (mant >= 0x800ULL) {
+        mant >>= 1;
+        ++exp;
+        if (exp >= 31) {
+            return static_cast<uint16_t>(sign | 0x7BFFU);
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant & 0x3FFU));
+}
+
+static uint16_t sampleFp16LutInterpolated(const uint16_t *table, uint32_t inCount, uint32_t outIdx, uint32_t outCount) {
+    if (table == nullptr || inCount == 0U || outCount == 0U) {
+        const int64_t v = (outCount > 1U)
+                              ? ((static_cast<int64_t>(outIdx) << 24) / static_cast<int64_t>(outCount - 1U))
+                              : (1LL << 24);
+        return fixed24ToFp16(v);
+    }
+    if (inCount == 1U || outCount == 1U) {
+        return table[0];
+    }
+    const uint64_t posNum = static_cast<uint64_t>(outIdx) * static_cast<uint64_t>(inCount - 1U);
+    const uint64_t denom = static_cast<uint64_t>(outCount - 1U);
+    const uint32_t idx0 = static_cast<uint32_t>(posNum / denom);
+    const uint64_t rem = posNum % denom;
+    if (idx0 + 1U >= inCount || rem == 0ULL) {
+        return table[(idx0 < inCount) ? idx0 : (inCount - 1U)];
+    }
+    const int64_t v0 = fp16ToFixed24(table[idx0]);
+    const int64_t v1 = fp16ToFixed24(table[idx0 + 1U]);
+    const int64_t interp = v0 + ((v1 - v0) * static_cast<int64_t>(rem)) / static_cast<int64_t>(denom);
+    return fixed24ToFp16(interp);
 }
 
 static uint16_t unorm16ToFp16(uint16_t v) {
@@ -3328,6 +3745,7 @@ IOReturn rmDisplayDpAuxI2c(NVRMOpenAdapter *adapter,
     return kIOReturnSuccess;
 }
 
+
 static void applyLayerFmtAndCsc(struct NvKmsKapiLayerRequestedConfig &lc,
                                 const NVRMHeadDisplayState &head,
                                 uint32_t layerIdx,
@@ -3339,11 +3757,16 @@ static void applyLayerFmtAndCsc(struct NvKmsKapiLayerRequestedConfig &lc,
                                 bool *outNextFmtSwapActive) {
     if (wantSwapRB) {
         const auto *previous = head.layer(layerIdx).surface;
-        const bool xr = surface && surface->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR;
-        const bool wasXr = previous && previous->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR;
-        lc.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(xr);
+        // On primary layer (layer 0), Apple w30r (X2B10G10R10_XR) is decoded in the FP16 ILUT
+        // BEFORE CSC so pre-CSC color math sees true signed extended range; fmtCtm is pure R/B swap.
+        // Overlay layers lack a dedicated ILUT and keep the w30r scale+bias in fmtCtm.
+        const bool xrInCtm = (layerIdx != NVKMS_KAPI_LAYER_PRIMARY_IDX) && surface &&
+                             surface->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR;
+        const bool wasXrInCtm = (layerIdx != NVKMS_KAPI_LAYER_PRIMARY_IDX) && previous &&
+                                previous->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR;
+        lc.config.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(xrInCtm);
         lc.config.matrixOverrides.enabled.fmtCtm = NV_TRUE;
-        if (!head.layer(layerIdx).swapRB || xr != wasXr) {
+        if (!head.layer(layerIdx).swapRB || xrInCtm != wasXrInCtm) {
             lc.flags.matrixOverridesChanged = NV_TRUE;
         }
     } else if (head.layer(layerIdx).swapRB) {
@@ -3629,6 +4052,14 @@ void nvkmsDisplaySurfaceDestroy(NVRMOpenAdapter *adapter, NVRMDisplaySurfaceHand
     nvkmsDisplaySurfaceDestroyInternal(adapter, nullptr, surface);
 }
 
+struct NvKmsKapiSurface *nvkmsDisplaySurfaceKapiSurf(const NVRMDisplaySurfaceHandle *surface) {
+    return (surface != nullptr) ? surface->surf : nullptr;
+}
+
+uint32_t nvkmsDisplaySurfacePixelFormat(const NVRMDisplaySurfaceHandle *surface) {
+    return (surface != nullptr) ? surface->pixelFormat : 0U;
+}
+
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,
@@ -3640,7 +4071,9 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            bool enabled,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
-                           uint32_t *outLutEntries) {
+                           uint32_t *outLutEntries,
+                           bool isFp16Input,
+                           bool decodeXrW30r) {
     if (adapter == nullptr ||
         headIndex >= NVKMS_KAPI_MAX_HEADS ||
         headIndex >= adapter->numHwHeads ||
@@ -3732,13 +4165,31 @@ bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
     const uint32_t activeEntries = direct10 ? 1024U : caps.lutEntries;
     const bool encodeFp16 = !isOlut;
     for (uint32_t i = 0; i < activeEntries; ++i) {
-        const uint16_t rv = sampleLutInterpolated(r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t gv = sampleLutInterpolated(g != nullptr ? g : r, entryCount, bitWidth, i, activeEntries);
-        const uint16_t bv = sampleLutInterpolated(b != nullptr ? b : r, entryCount, bitWidth, i, activeEntries);
-        dst[i * 4U + 0U] = encodeFp16 ? unorm16ToFp16(rv) : rv;
-        dst[i * 4U + 1U] = encodeFp16 ? unorm16ToFp16(gv) : gv;
-        dst[i * 4U + 2U] = encodeFp16 ? unorm16ToFp16(bv) : bv;
-        dst[i * 4U + 3U] = 0U;
+        if (encodeFp16 && decodeXrW30r) {
+            // Apple w30r (BGR10_XR) maps 10-bit code i -> (i - 384) / 510 in signed FP16 [-0.7529, +1.2529].
+            const int64_t code10 = (activeEntries == 1024U)
+                                       ? static_cast<int64_t>(i)
+                                       : ((static_cast<int64_t>(i) * 1023LL) / static_cast<int64_t>(activeEntries - 1U));
+            const int64_t fixed = ((code10 - 384LL) * (1LL << 24)) / 510LL;
+            const uint16_t h = fixed24ToFp16(fixed);
+            dst[i * 4U + 0U] = h;
+            dst[i * 4U + 1U] = h;
+            dst[i * 4U + 2U] = h;
+            dst[i * 4U + 3U] = 0U;
+        } else if (encodeFp16 && isFp16Input) {
+            dst[i * 4U + 0U] = sampleFp16LutInterpolated(r, entryCount, i, activeEntries);
+            dst[i * 4U + 1U] = sampleFp16LutInterpolated(g != nullptr ? g : r, entryCount, i, activeEntries);
+            dst[i * 4U + 2U] = sampleFp16LutInterpolated(b != nullptr ? b : r, entryCount, i, activeEntries);
+            dst[i * 4U + 3U] = 0U;
+        } else {
+            const uint16_t rv = sampleLutInterpolated(r, entryCount, bitWidth, i, activeEntries);
+            const uint16_t gv = sampleLutInterpolated(g != nullptr ? g : r, entryCount, bitWidth, i, activeEntries);
+            const uint16_t bv = sampleLutInterpolated(b != nullptr ? b : r, entryCount, bitWidth, i, activeEntries);
+            dst[i * 4U + 0U] = encodeFp16 ? unorm16ToFp16(rv) : rv;
+            dst[i * 4U + 1U] = encodeFp16 ? unorm16ToFp16(gv) : gv;
+            dst[i * 4U + 2U] = encodeFp16 ? unorm16ToFp16(bv) : bv;
+            dst[i * 4U + 3U] = 0U;
+        }
     }
     if (direct10) {
         memcpy(&dst[1024U * 4U], &dst[1023U * 4U], 4U * sizeof(uint16_t));
@@ -3878,8 +4329,9 @@ bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadReques
     c.inputColorSpace = plane.inputColorSpace;
     c.inputColorRange = plane.inputColorRange;
     if (head.layer(idx).swapRB) {
-        c.matrixOverrides.fmtCtm =
-            makeSwapRbCscMatrix(cached && cached->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR);
+        const bool xrInCtm = (idx != NVKMS_KAPI_LAYER_PRIMARY_IDX) && cached &&
+                             cached->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR;
+        c.matrixOverrides.fmtCtm = makeSwapRbCscMatrix(xrInCtm);
         c.matrixOverrides.enabled.fmtCtm = NV_TRUE;
     }
     if (head.ilutEnabled) {
@@ -3891,7 +4343,120 @@ bool nvkmsConfigurePrimary(const NVRMHeadDisplayState &head, NvKmsKapiHeadReques
     return true;
 }
 
-IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, struct NvKmsKapiDevice *dev) {
+static constexpr uint32_t kAuxFlushDeferMs = 14U;
+
+static void nvkmsAuxFlushCallback(thread_call_param_t param0, thread_call_param_t param1) {
+    (void)param1;
+    auto *head = static_cast<NVRMHeadDisplayState *>(param0);
+    if (head == nullptr) {
+        return;
+    }
+    __atomic_add_fetch(&head->auxFlushInFlight, 1U, __ATOMIC_ACQ_REL);
+    bool clearedPending = false;
+    NVRMOpenAdapter *adapter = head->auxFlushAdapter;
+    const uint32_t headIndex = head->auxFlushHeadIndex;
+    if (adapter != nullptr && headIndex < adapter->numHwHeads && adapter->displayFlipLock != nullptr &&
+        adapter->displayFlipScratch != nullptr && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+        NVNvkmsDeviceRef nvkmsDev(adapter);
+        if (nvkmsDev.get() != nullptr) {
+            IOLockLock(adapter->displayFlipLock);
+            if (!__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) && adapter->flipEventsEnabled &&
+                adapter->nvkmsKapiDevice == nvkmsDev.get() && head->hasPendingUpdates()) {
+                (void)nvkmsCommitAuxLocked(adapter, headIndex, nvkmsDev.get(), false);
+            }
+            // Clear under displayFlipLock so a concurrent scheduler never misses re-arming.
+            __atomic_store_n(&head->auxFlushPending, false, __ATOMIC_RELEASE);
+            clearedPending = true;
+            IOLockUnlock(adapter->displayFlipLock);
+        }
+    }
+    if (!clearedPending) {
+        __atomic_store_n(&head->auxFlushPending, false, __ATOMIC_RELEASE);
+    }
+    __atomic_sub_fetch(&head->auxFlushInFlight, 1U, __ATOMIC_RELEASE);
+}
+
+static bool nvkmsScheduleAuxFlushLocked(NVRMOpenAdapter *adapter, uint32_t headIndex) {
+    NVRMHeadDisplayState &head = adapter->heads[headIndex];
+    uint32_t cur = __atomic_load_n(&head.auxFlushEnterState, __ATOMIC_ACQUIRE);
+    while ((cur & kPerfBoostStopped) == 0U) {
+        if (__atomic_compare_exchange_n(
+                &head.auxFlushEnterState, &cur, cur + 1U, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            bool scheduled = false;
+            if (head.auxFlushCall != nullptr && !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+                scheduled = true;
+                if (!__atomic_exchange_n(&head.auxFlushPending, true, __ATOMIC_ACQ_REL)) {
+                    uint64_t deadline = 0;
+                    clock_interval_to_deadline(kAuxFlushDeferMs, kMillisecondScale, &deadline);
+                    thread_call_enter_delayed(head.auxFlushCall, deadline);
+                }
+            }
+            __atomic_fetch_sub(&head.auxFlushEnterState, 1U, __ATOMIC_RELEASE);
+            return scheduled;
+        }
+    }
+    return false;
+}
+
+static void nvkmsCancelAuxFlushLocked(NVRMHeadDisplayState &head) {
+    if (head.auxFlushCall != nullptr && thread_call_cancel(head.auxFlushCall)) {
+        __atomic_store_n(&head.auxFlushPending, false, __ATOMIC_RELEASE);
+    }
+}
+
+void nvkmsQuiesceAuxFlush(NVRMOpenAdapter *adapter, bool freeCalls) {
+    if (adapter == nullptr) {
+        return;
+    }
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        __atomic_fetch_or(&adapter->heads[h].auxFlushEnterState, kPerfBoostStopped, __ATOMIC_ACQ_REL);
+    }
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        NVRMHeadDisplayState &head = adapter->heads[h];
+        for (uint32_t w = 0;
+             w < 1000U && (__atomic_load_n(&head.auxFlushEnterState, __ATOMIC_ACQUIRE) & ~kPerfBoostStopped) != 0U;
+             ++w) {
+            IOSleep(1);
+        }
+        if (head.auxFlushCall != nullptr && thread_call_cancel(head.auxFlushCall)) {
+            __atomic_store_n(&head.auxFlushPending, false, __ATOMIC_RELEASE);
+        }
+        for (uint32_t w = 0; w < 3000U; ++w) {
+            if (!__atomic_load_n(&head.auxFlushPending, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&head.auxFlushInFlight, __ATOMIC_ACQUIRE) == 0U) {
+                break;
+            }
+            IOSleep(1);
+        }
+        if (head.auxFlushCall != nullptr && thread_call_cancel(head.auxFlushCall)) {
+            __atomic_store_n(&head.auxFlushPending, false, __ATOMIC_RELEASE);
+        }
+        if (freeCalls && head.auxFlushCall != nullptr &&
+            (__atomic_load_n(&head.auxFlushEnterState, __ATOMIC_ACQUIRE) & ~kPerfBoostStopped) == 0U &&
+            !__atomic_load_n(&head.auxFlushPending, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&head.auxFlushInFlight, __ATOMIC_ACQUIRE) == 0U) {
+            IOSleep(1);
+            thread_call_free(head.auxFlushCall);
+            head.auxFlushCall = nullptr;
+        }
+    }
+}
+
+void nvkmsResumeAuxFlush(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr) {
+        return;
+    }
+    for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        if (adapter->heads[h].auxFlushCall != nullptr) {
+            __atomic_fetch_and(&adapter->heads[h].auxFlushEnterState, ~kPerfBoostStopped, __ATOMIC_ACQ_REL);
+        }
+    }
+}
+
+IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter,
+                              uint32_t headIndex,
+                              struct NvKmsKapiDevice *dev,
+                              bool allowDefer) {
     auto &head = adapter->heads[headIndex];
     if (!head.hasPendingUpdates() || !head.hasActiveSink()) {
         return kIOReturnSuccess;
@@ -3915,6 +4480,12 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     if (head.flip.busy() && (needsFlip || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
+    // Defer flip-requiring cursor/OLUT updates briefly so an imminent WindowServer flip
+    // can piggyback them instead of losing a VBlank to a standalone repeatPrimary flip.
+    if (needsFlip && allowDefer && adapter->flipEventsEnabled && nvkmsScheduleAuxFlushLocked(adapter, headIndex)) {
+        return kIOReturnSuccess;
+    }
+    nvkmsCancelAuxFlushLocked(head);
     IOReturn rc = kIOReturnSuccess;
     if (needsFlip &&
         (!adapter->flipEventsEnabled || !nvkmsConfigurePrimary(head, hc, false) || !armNvkmsFlip(dev, headIndex))) {
@@ -4056,11 +4627,19 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         hc.flags.olutChanged = NV_TRUE;
     }
 
+    bool primaryIncomingFp16 = false;
+    for (uint32_t i = 0; i < req->layerCount; ++i) {
+        const NVRMDisplayLayerFlip &in = req->layers[i];
+        if (in.layerIndex == NVKMS_KAPI_LAYER_PRIMARY_IDX && in.enabled && in.surface != nullptr && in.surface->isFp16) {
+            primaryIncomingFp16 = true;
+            break;
+        }
+    }
     struct NvKmsKapiSurface *preLutSurf = nullptr;
     uint32_t preVssSegs = 0U;
     uint32_t preLutEntries = 0U;
     bool havePreLut = false;
-    if (req->commit && req->hasPreLut) {
+    if (req->commit && req->hasPreLut && !primaryIncomingFp16) {
         havePreLut = nvkmsUploadLutSurface(adapter,
                                            req->headIndex,
                                            false,
@@ -4072,20 +4651,28 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                            req->preLut.enabled != 0U,
                                            &preLutSurf,
                                            &preVssSegs,
-                                           &preLutEntries);
+                                           &preLutEntries,
+                                           req->preLut.isFp16 != 0U,
+                                           false);
         if (!havePreLut) {
             IOLockUnlock(adapter->displayFlipLock);
             return kIOReturnIOError;
         }
     }
 
+    bool nextPrimaryXrW30r = head.layerWasXrW30r;
+
+    bool layerTouched[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    NVRMDisplaySurfaceHandle *layerNextSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool nextCscActive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool nextFmtSwapActive[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     bool nextWasFp16[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
+    enum NvKmsInputColorSpace nextFp16Cs[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
     for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
         nextCscActive[i] = head.layer(i).cscActive;
         nextFmtSwapActive[i] = head.layer(i).swapRB;
         nextWasFp16[i] = head.layer(i).fp16;
+        nextFp16Cs[i] = head.layerFp16ColorSpace[i];
     }
 
     for (uint32_t i = 0; i < req->layerCount; ++i) {
@@ -4118,11 +4705,21 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         lc.config.dstHeight =
             (in.dstHeight != 0U) ? in.dstHeight : static_cast<NvU16>(head.committed().activeMode.timings.vVisible);
 
+        const bool vpValid = head.layerViewportValid[lIdx];
+        const auto &prevVp = head.layerViewports[lIdx];
         lc.flags.surfaceChanged = NV_TRUE;
-        lc.flags.srcXYChanged = NV_TRUE;
-        lc.flags.srcWHChanged = NV_TRUE;
-        lc.flags.dstXYChanged = NV_TRUE;
-        lc.flags.dstWHChanged = NV_TRUE;
+        lc.flags.srcXYChanged =
+            (!vpValid || lc.config.srcX != prevVp.srcX || lc.config.srcY != prevVp.srcY) ? NV_TRUE : NV_FALSE;
+        lc.flags.srcWHChanged = (!vpValid || lc.config.srcWidth != prevVp.srcWidth ||
+                                 lc.config.srcHeight != prevVp.srcHeight)
+                                    ? NV_TRUE
+                                    : NV_FALSE;
+        lc.flags.dstXYChanged =
+            (!vpValid || lc.config.dstX != prevVp.dstX || lc.config.dstY != prevVp.dstY) ? NV_TRUE : NV_FALSE;
+        lc.flags.dstWHChanged = (!vpValid || lc.config.dstWidth != prevVp.dstWidth ||
+                                 lc.config.dstHeight != prevVp.dstHeight)
+                                    ? NV_TRUE
+                                    : NV_FALSE;
 
         const bool applyCsc = (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX && req->hasCscMatrix != 0U);
         applyLayerFmtAndCsc(lc,
@@ -4137,22 +4734,74 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
 
         if (surf->isFp16) {
             // FP16 surfaces require linear input transfer and no ILUT per NVKMS validation rules.
+            const enum NvKmsInputColorSpace wantCs = NVKMS_INPUT_COLOR_SPACE_SCRGB;
+            const bool enteredFp16 = !head.layer(lIdx).fp16;
             lc.config.inputTf = NVKMS_INPUT_TF_LINEAR;
-            lc.config.inputColorSpace = NVKMS_INPUT_COLOR_SPACE_SCRGB;
+            lc.config.inputColorSpace = wantCs;
             lc.config.ilut.enabled = NV_FALSE;
             lc.config.ilut.lutSurface = nullptr;
-            lc.flags.inputTfChanged = NV_TRUE;
-            lc.flags.inputColorSpaceChanged = NV_TRUE;
-            lc.flags.ilutChanged = NV_TRUE;
-            nextWasFp16[lIdx] = true;
-        } else {
-            if (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX && havePreLut) {
-                lc.config.ilut.enabled = (req->preLut.enabled != 0U && preLutSurf != nullptr) ? NV_TRUE : NV_FALSE;
-                lc.config.ilut.lutSurface = preLutSurf;
-                lc.config.ilut.offset = 0;
-                lc.config.ilut.vssSegments = preVssSegs;
-                lc.config.ilut.lutEntries = preLutEntries;
+            if (enteredFp16) {
+                lc.flags.inputTfChanged = NV_TRUE;
                 lc.flags.ilutChanged = NV_TRUE;
+            }
+            if (enteredFp16 || head.layerFp16ColorSpace[lIdx] != wantCs) {
+                lc.flags.inputColorSpaceChanged = NV_TRUE;
+            }
+            nextWasFp16[lIdx] = true;
+            nextFp16Cs[lIdx] = wantCs;
+            if (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX) {
+                nextPrimaryXrW30r = false;
+            }
+        } else {
+            if (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX) {
+                if (havePreLut && req->preLut.enabled != 0U && preLutSurf != nullptr) {
+                    lc.config.ilut.enabled = NV_TRUE;
+                    lc.config.ilut.lutSurface = preLutSurf;
+                    lc.config.ilut.offset = 0;
+                    lc.config.ilut.vssSegments = preVssSegs;
+                    lc.config.ilut.lutEntries = preLutEntries;
+                    lc.flags.ilutChanged = NV_TRUE;
+                    nextPrimaryXrW30r = false;
+                } else if (surf->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR) {
+                    if (req->commit && (!head.layerWasXrW30r || havePreLut)) {
+                        struct NvKmsKapiSurface *xrSurf = nullptr;
+                        uint32_t xrVss = 0U;
+                        uint32_t xrEntries = 0U;
+                        if (nvkmsUploadLutSurface(adapter,
+                                                  req->headIndex,
+                                                  false,
+                                                  nullptr,
+                                                  nullptr,
+                                                  nullptr,
+                                                  0U,
+                                                  16U,
+                                                  true,
+                                                  &xrSurf,
+                                                  &xrVss,
+                                                  &xrEntries,
+                                                  true,
+                                                  true) &&
+                            xrSurf != nullptr) {
+                            lc.config.ilut.enabled = NV_TRUE;
+                            lc.config.ilut.lutSurface = xrSurf;
+                            lc.config.ilut.offset = 0;
+                            lc.config.ilut.vssSegments = xrVss;
+                            lc.config.ilut.lutEntries = xrEntries;
+                            lc.flags.ilutChanged = NV_TRUE;
+                            nextPrimaryXrW30r = true;
+                        }
+                    }
+                } else if (havePreLut) {
+                    lc.config.ilut.enabled = NV_FALSE;
+                    lc.config.ilut.lutSurface = nullptr;
+                    lc.flags.ilutChanged = NV_TRUE;
+                    nextPrimaryXrW30r = false;
+                } else if (head.layerWasXrW30r) {
+                    lc.config.ilut.enabled = NV_FALSE;
+                    lc.config.ilut.lutSurface = nullptr;
+                    lc.flags.ilutChanged = NV_TRUE;
+                    nextPrimaryXrW30r = false;
+                }
             }
             if (head.layer(lIdx).fp16) {
                 lc.config.inputTf = NVKMS_INPUT_TF_LINEAR;
@@ -4201,6 +4850,38 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
         }
     }
 
+    // Piggyback pending cursor / OLUT updates onto this committed display flip so cursor motion
+    // does not trigger a separate repeatPrimary flip that steals the next VBlank from WindowServer.
+    bool piggybackedAux = false;
+    if (req->commit && head.hasPendingUpdates()) {
+        const bool hadPostLut = (hc.flags.olutChanged != NV_FALSE);
+        const auto savedOlut = hc.modeSetConfig.olut;
+        head.configureAux(hc, false);
+        if (hadPostLut) {
+            hc.modeSetConfig.olut = savedOlut;
+            hc.flags.olutChanged = NV_TRUE;
+        } else if (hc.flags.olutChanged) {
+            hc.flags.olutFpNormScaleChanged = NV_TRUE;
+        }
+        const bool auxNeedsPrimary = (!hadPostLut && hc.flags.olutChanged) ||
+                                     (hc.cursorRequestedConfig.flags.surfaceChanged != NV_FALSE);
+        if (auxNeedsPrimary && !(changedLayers & (1U << NVKMS_KAPI_LAYER_PRIMARY_IDX))) {
+            if (nvkmsConfigurePrimary(head, hc, false)) {
+                changedLayers |= 1U << NVKMS_KAPI_LAYER_PRIMARY_IDX;
+                piggybackedAux = true;
+            } else {
+                memset(&hc.cursorRequestedConfig, 0, sizeof(hc.cursorRequestedConfig));
+                if (!hadPostLut) {
+                    memset(&hc.modeSetConfig.olut, 0, sizeof(hc.modeSetConfig.olut));
+                    hc.flags.olutChanged = NV_FALSE;
+                    hc.flags.olutFpNormScaleChanged = NV_FALSE;
+                }
+            }
+        } else {
+            piggybackedAux = true;
+        }
+    }
+
     // NVKMS signals the displaced layer, including disable. First activation has no previous reader.
     const uint32_t expected = changedLayers & head.activeLayers();
     if (req->commit && expected != 0U) {
@@ -4217,6 +4898,10 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     }
     if (req->commit) {
         head.acceptPresentation(hc);
+        if (piggybackedAux) {
+            head.finishAux(true);
+            nvkmsCancelAuxFlushLocked(head);
+        }
         flipSeq = head.flip.accept(expected);
         // A native pipe may terminate while the head is still reading its prepared resources.
         if (req->readerOwner && !head.readerOwner && req->layerCount) {
@@ -4228,12 +4913,17 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             head.acceptLayerColor(
                 pIdx, nextCscActive[pIdx], hc.layerRequestedConfig[pIdx].config.csc, nextFmtSwapActive[pIdx]);
         }
-        for (uint32_t i = 0; i < req->layerCount; ++i) {
-            const auto &layer = req->layers[i];
-            const uint32_t lIdx = layer.layerIndex;
+        for (uint32_t lIdx = 0; lIdx < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++lIdx) {
+            if (!layerTouched[lIdx]) {
+                continue;
+            }
             head.acceptLayerColor(
                 lIdx, nextCscActive[lIdx], hc.layerRequestedConfig[lIdx].config.csc, nextFmtSwapActive[lIdx]);
-            auto *nextSurf = layer.enabled ? layer.surface : nullptr;
+            head.layerFp16ColorSpace[lIdx] = nextFp16Cs[lIdx];
+            if (lIdx == NVKMS_KAPI_LAYER_PRIMARY_IDX) {
+                head.layerWasXrW30r = nextPrimaryXrW30r;
+            }
+            NVRMDisplaySurfaceHandle *nextSurf = layerNextSurf[lIdx];
             if (nextSurf != nullptr) {
                 nvkmsDisplaySurfaceRetain(nextSurf);
             }
