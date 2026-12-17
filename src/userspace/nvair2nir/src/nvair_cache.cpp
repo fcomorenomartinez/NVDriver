@@ -8,13 +8,18 @@
 #include "nvair_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <list>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __APPLE__
@@ -38,7 +43,7 @@ static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
 static constexpr uint32_t kPreMatrixCacheVersion = 42u;
 static constexpr uint32_t kMatrixCacheVersion = 43u;
 static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 66u;
+static constexpr uint32_t kDiskCacheVersion = 109u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -434,7 +439,17 @@ void compute_compile_cache_key(uint8_t sm,
             for (uint32_t fi = 0u; fi < count; ++fi) {
                 const NVAirFunctionConstant &fc = fcs[fi];
                 const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
-                sha256_update(ctx, &fc.index, sizeof(fc.index));
+                sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+                if (fc.is_named) {
+                    const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                    const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                    sha256_update(ctx, &nlen32, sizeof(nlen32));
+                    if (nlen > 0u) {
+                        sha256_update(ctx, fc.name, nlen);
+                    }
+                } else {
+                    sha256_update(ctx, &fc.index, sizeof(fc.index));
+                }
                 sha256_update(ctx, &sz, sizeof(sz));
                 if (sz > 0u) {
                     sha256_update(ctx, fc.data, sz);
@@ -449,6 +464,11 @@ void compute_compile_cache_key(uint8_t sm,
                 const NVAirLinkedFunction &lf = opts->linked_functions[i];
                 if (lf.name) {
                     sha256_update(ctx, lf.name, std::strlen(lf.name) + 1);
+                }
+                if (lf.entry_name && lf.entry_name[0]) {
+                    static const uint8_t kEnTag[2] {'E', 'N'};
+                    sha256_update(ctx, kEnTag, sizeof(kEnTag));
+                    sha256_update(ctx, lf.entry_name, std::strlen(lf.entry_name) + 1);
                 }
                 const uint64_t bsz = static_cast<uint64_t>(lf.bitcode_size);
                 sha256_update(ctx, &bsz, sizeof(bsz));
@@ -484,6 +504,29 @@ void compute_compile_cache_key(uint8_t sm,
             }
         }
         sha256_update(ctx, opts->prev_stage_prim_omap, sizeof(opts->prev_stage_prim_omap));
+        if (opts->max_buffer_align != 0u) {
+            static const uint8_t kMbaTag[4] {'M', 'B', 'A', 0u};
+            sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
+            sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
+        }
+        if (opts->disable_unwritten_readonly_opt) {
+            static const uint8_t kNroTag[4] {'N', 'R', 'O', 1u};
+            sha256_update(ctx, kNroTag, sizeof(kNroTag));
+        }
+    }
+    if (const char *ie = std::getenv("NVMTL_IF_ELSE_MAX"); ie && *ie) {
+        static const uint8_t kIeTag[4] {'I', 'E', 'M', 1u};
+        sha256_update(ctx, kIeTag, sizeof(kIeTag));
+        sha256_update(ctx, ie, strlen(ie));
+    }
+    if (const char *clg = std::getenv("NVMTL_CL_TARGET_GPRS"); clg && *clg) {
+        static const uint8_t kClgTag[4] {'C', 'L', 'G', 1u};
+        sha256_update(ctx, kClgTag, sizeof(kClgTag));
+        sha256_update(ctx, clg, strlen(clg));
+    }
+    if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && uro[0] == '1') {
+        static const uint8_t kUroTag[4] {'U', 'R', 'O', 1u};
+        sha256_update(ctx, kUroTag, sizeof(kUroTag));
     }
     sha256_final(ctx, out_key);
 }
@@ -673,6 +716,106 @@ bool cache_deserialize_record(
     return true;
 }
 
+namespace {
+
+using CacheKey32 = std::array<uint8_t, 32>;
+
+struct CacheKey32Hash {
+    size_t operator()(const CacheKey32 &k) const noexcept {
+        uint64_t h0 = 0, h1 = 0;
+        std::memcpy(&h0, k.data(), sizeof(h0));
+        std::memcpy(&h1, k.data() + 8, sizeof(h1));
+        return static_cast<size_t>(h0 ^ (h1 * 0x9e3779b97f4a7c15ull));
+    }
+};
+
+struct MemCacheEntry {
+    CacheKey32 key;
+    std::shared_ptr<const CacheRecord> rec;
+    size_t bytes = 0;
+};
+
+struct MemShaderCache {
+    static constexpr size_t kMaxEntries = 4096u;
+    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+
+    std::mutex mu;
+    std::list<MemCacheEntry> lru;
+    std::unordered_map<CacheKey32, std::list<MemCacheEntry>::iterator, CacheKey32Hash> index;
+    size_t total_bytes = 0;
+};
+
+static bool mem_cache_enabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("NVMTL_NO_MEM_SHADER_CACHE");
+        return !(e && e[0] == '1');
+    }();
+    return enabled;
+}
+
+static MemShaderCache &mem_shader_cache() {
+    static auto *cache = new MemShaderCache();
+    return *cache;
+}
+
+static size_t estimate_record_bytes(const CacheRecord &rec) {
+    return sizeof(CacheRecord) + rec.code.size() + rec.rodata.size() + rec.asm_str.size();
+}
+
+} // namespace
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]) {
+    if (!key || !mem_cache_enabled()) {
+        return nullptr;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it == c.index.end()) {
+        return nullptr;
+    }
+    if (it->second != c.lru.begin()) {
+        c.lru.splice(c.lru.begin(), c.lru, it->second);
+    }
+    return it->second->rec;
+}
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec) {
+    if (!key || !rec || rec->code.empty() || !mem_cache_enabled()) {
+        return;
+    }
+    const size_t entry_bytes = estimate_record_bytes(*rec);
+    if (entry_bytes > MemShaderCache::kMaxBytes / 2u) {
+        return;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it != c.index.end()) {
+        c.total_bytes -= it->second->bytes;
+        it->second->rec = std::move(rec);
+        it->second->bytes = entry_bytes;
+        c.total_bytes += entry_bytes;
+        if (it->second != c.lru.begin()) {
+            c.lru.splice(c.lru.begin(), c.lru, it->second);
+        }
+    } else {
+        c.lru.push_front(MemCacheEntry {k, std::move(rec), entry_bytes});
+        c.index.emplace(k, c.lru.begin());
+        c.total_bytes += entry_bytes;
+    }
+    while (c.lru.size() > MemShaderCache::kMaxEntries || c.total_bytes > MemShaderCache::kMaxBytes) {
+        const auto &back = c.lru.back();
+        c.total_bytes -= back.bytes;
+        c.index.erase(back.key);
+        c.lru.pop_back();
+    }
+}
+
 }
 
 extern "C" void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]) {
@@ -725,12 +868,29 @@ extern "C" uint64_t nvair_visible_function_id(const char *name,
         for (uint32_t i = 0; i < num_fconsts; ++i) {
             order[i] = i;
         }
-        std::sort(
-            order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return fconsts[a].index < fconsts[b].index; });
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            if (fconsts[a].is_named != fconsts[b].is_named) {
+                return fconsts[a].is_named < fconsts[b].is_named;
+            }
+            if (fconsts[a].is_named) {
+                return std::strncmp(fconsts[a].name, fconsts[b].name, sizeof(fconsts[a].name)) < 0;
+            }
+            return fconsts[a].index < fconsts[b].index;
+        });
         for (uint32_t idx : order) {
             const NVAirFunctionConstant &fc = fconsts[idx];
             const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
-            nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            nvair::sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+            if (fc.is_named) {
+                const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                nvair::sha256_update(ctx, &nlen32, sizeof(nlen32));
+                if (nlen > 0u) {
+                    nvair::sha256_update(ctx, fc.name, nlen);
+                }
+            } else {
+                nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            }
             nvair::sha256_update(ctx, &sz, sizeof(sz));
             if (sz > 0) {
                 nvair::sha256_update(ctx, fc.data, sz);
