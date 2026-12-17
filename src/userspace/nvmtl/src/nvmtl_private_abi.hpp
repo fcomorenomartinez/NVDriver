@@ -73,7 +73,7 @@ typedef struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t vramPressureTier;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
 } NVSharedStatusPage;
@@ -385,6 +385,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
 - (void)commit;
 - (void)commitAndReset;
+- (BOOL)commitAndWaitUntilSubmitted;
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
 - (void)commitEncoder;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
@@ -430,6 +432,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (uint64_t)resourceID;
 - (BOOL)isWriteComplete;
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
+- (nullable id<MTLHeap>)heap;
+- (BOOL)isAliasable;
+- (void)makeAliasable;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @property(readonly) MTLStorageMode storageMode;
