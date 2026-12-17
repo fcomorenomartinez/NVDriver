@@ -331,9 +331,9 @@ public:
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
     void drainCursorWorker();
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
-    // NV-037: the next reconcile performs a full modeset even for identical timings.
+    // The next reconcile performs a full modeset even for identical timings.
     void forceFullModeset() { _forceFull = true; }
-    // NV-039: mach_absolute_time of the last commit that retimed this head (0 = none).
+    // mach_absolute_time of the last commit that retimed this head (0 = none).
     uint64_t lastRetimeAt() const { return _retimeAt; }
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
@@ -439,7 +439,7 @@ private:
     NVDisplayPanelController _panel;
     NVDisplayVblankController _vblank;
 
-    // NV-037: debounce short HDMI hot-plug drops (sink re-handshake after a modeset).
+    // Debounce short HDMI hot-plug drops (sink re-handshake after a modeset).
     static constexpr uint32_t kHpdHoldMs = 3000U;
     static constexpr uint32_t kHpdHoldWindowMs = 5000U;
     thread_call_t _hpdCall = nullptr;

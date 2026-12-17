@@ -171,8 +171,6 @@ private:
     IOLock *_ringLock = nullptr;
     IOLock *_sharedSubmitLock = nullptr;
     NVCommandQueue *_ownerQueue = nullptr;
-    int _ownerPid = -1;          // NV-034: process that last attached a queue
-    char _ownerName[32] {};
     uint64_t _stampBaseVa = 0;
     uint32_t _engineType = 0;
     uint32_t _usablePushbufDwords = 0;

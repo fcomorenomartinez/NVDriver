@@ -185,11 +185,11 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         IOFree(snap, sizeof(*snap));
         return;
     }
-    // NV-037: an HDMI sink can drop HPD for ~2 s while it re-handshakes after the first modeset.
+    // An HDMI sink can drop HPD for ~2 s while it re-handshakes after the first modeset.
     // Reporting that as an unplug makes WindowServer rebuild every display twice. Hold the
     // disconnect briefly; if the same sink returns, replay its mode on this head only.
     bool replayAfterHold = false;
-    // NV-039: only right after this head was retimed; a later unplug is reported at once.
+    // Only right after this head was retimed; a later unplug is reported at once.
     bool recentRetime = false;
     if (const uint64_t at = _head.lastRetimeAt()) {
         uint64_t window = 0;
@@ -209,7 +209,6 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                 if (thread_call_enter_delayed(_hpdCall, _hpdUntil)) {
                     release();
                 }
-                IOLog("NV037 h=%u hpd hold dpy=%x src=%s\n", _headIndex, (unsigned)_topology.displayHandle(), source);
                 IOFree(snap, sizeof(*snap));
                 return;
             }
@@ -218,7 +217,6 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
             return;
         } else {
             _hpdHeld = false;
-            IOLog("NV037 h=%u hpd hold expired, applying unplug\n", _headIndex);
         }
     } else if (_hpdHeld && snap->connected) {
         _hpdHeld = false;
@@ -226,8 +224,6 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
             release();
         }
         replayAfterHold = snap->displayHandle == _topology.displayHandle();
-        IOLog("NV037 h=%u hpd back dpy=%x replay=%d\n", _headIndex, (unsigned)snap->displayHandle,
-              (int)replayAfterHold);
     }
     uint32_t brightness = 0;
     const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
@@ -255,6 +251,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     _catalog.replaceStandard(snap->modes, snap->modeCount);
     _head.syncFallbackAndDefaultSelection(_catalog);
     const auto snapshotGen = ++_diagGen;
+#ifdef DEBUG
     if (_diagBudget[0] < 48) {
         const auto *pref = _catalog.preferredMode();
         IOLog("NV028 h=%u q=%u ev=refresh g=%u src=%s scan=%u filter=%x old=%x dpy=%x port=%u sig=%u "
@@ -265,6 +262,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
               (unsigned)notifyListeners, oldStd, _catalog.count(), oldDet, _catalog.diagnosticDetailedCount(),
               pref ? pref->width : 0U, pref ? pref->height : 0U, (unsigned)_head.modeId(), ++_diagBudget[0]);
     }
+#endif
     _head.setVrrSupported(snap->connected && snap->vrrSupported, delta.newSink);
     const bool connected = snap->connected || _head.usesFirmware();
     if (notifyListeners && !connected) {
@@ -311,8 +309,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     }
     if (replayAfterHold) {
         _head.forceFullModeset();
-        const IOReturn rc = replayHead();
-        IOLog("NV037 h=%u hpd replay rc=%x\n", _headIndex, rc);
+        (void)replayHead();
     }
 }
 
@@ -470,6 +467,11 @@ const char *NVDADisplayFramebuffer::getPixelFormats() { return kNVPixelFormats; 
 void NVDADisplayFramebuffer::diagMode(const char *event, IODisplayModeID id, IOIndex depth,
                                       const NVDisplayModeEntry *mode, IOReturn rc,
                                       bool nullOut, uint32_t extra) {
+#ifndef DEBUG
+    // NV028 mode diagnostics: development builds only.
+    (void)event; (void)id; (void)depth; (void)mode; (void)rc; (void)nullOut; (void)extra;
+    return;
+#endif
     // Independent limits: expected misses on high IDs must not hide a lost standard mode.
     const bool pixel = !strcmp(event, "pixel");
     const unsigned group = pixel ? (rc == 0 ? 1 : (unsigned)id > 0x7fffffffU && id != -1 ? 2 : 3) :

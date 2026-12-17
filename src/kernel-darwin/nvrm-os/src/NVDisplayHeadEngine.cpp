@@ -573,19 +573,6 @@ IOReturn NVDisplayHeadController::reconcile(
     }
     const auto transition =
         planTransition(head, sink.display, entry, depth, change, keepAperture, formatChanged || bpcChanged);
-    {
-        // NV-037: which reconfigurations really retime a head.
-        static uint32_t budget;
-        if (__atomic_fetch_add(&budget, 1, __ATOMIC_RELAXED) < 256) {
-            const auto &o = old.activeMode.timings;
-            const auto &w = entry.kapiMode.timings;
-            IOLog("NV037 h=%u id=%x chg=%d tr=%d act=%d ap=%d fmt=%d bpc=%d gam=%d vrr=%d/%d %ux%u@%u pclk=%u htot=%u vtot=%u <- %ux%u@%u pclk=%u htot=%u vtot=%u\n",
-                  _headIndex, (unsigned)entry.modeId, (int)change, (int)transition, (int)head.drives(sink.display),
-                  (int)keepAperture, (int)formatChanged, (int)bpcChanged, (int)_gammaDirty,
-                  (int)old.vrrEnabled, (int)head.vrrRequested(), w.hVisible, w.vVisible, w.refreshRate, w.pixelClockHz,
-                  w.hTotal, w.vTotal, o.hVisible, o.vVisible, o.refreshRate, o.pixelClockHz, o.hTotal, o.vTotal);
-        }
-    }
     _forceFull = false;
     if (transition == Transition::NoOp) {
         return kIOReturnSuccess;

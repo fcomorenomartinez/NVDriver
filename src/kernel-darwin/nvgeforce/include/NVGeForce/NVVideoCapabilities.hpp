@@ -48,7 +48,6 @@ struct NVVideoEncodeClass {
 
 static constexpr NVVideoEncodeClass kNVVideoEncodeClasses[] {
     {NVRM_ARCH_ADA, 0xc9b7, 0xc9b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Ada82},
-    // NV-036: GA10x NVENC is the same generation as Turing (Tu10x picture layout).
     {NVRM_ARCH_AMPERE, 0xc7b7, 0xc7b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Tu10x},
     {NVRM_ARCH_TURING, 0xc4b7, 0xc4b70006, kNVVideoCodecH264 | kNVVideoCodecHEVC, NVEncodeLayoutID::Tu10x},
 };

@@ -17,7 +17,7 @@ static constexpr size_t kCmdBufPushBytesLarge = 256u * 1024u;
 static constexpr size_t kTransientSlabMid = 512u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
 
-// NV-037: MTLIOAccelCommandBufferStorageEndSegment writes through storage->currentSegment without a null
+// MTLIOAccelCommandBufferStorageEndSegment writes through storage->currentSegment without a null
 // check. WindowServer crashed there (SIGSEGV at 0x10) when our _segmentActive outlived Metal's segment.
 // Read the field offset from the function prologue (mov rax, [rdi+imm8]) instead of hardcoding it.
 static int storageCurrentSegmentOffset() {
@@ -2106,10 +2106,6 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
         return;
     }
     if (!storageHasOpenSegment(storage)) {
-        static uint32_t budget;
-        if (__atomic_fetch_add(&budget, 1, __ATOMIC_RELAXED) < 16) {
-            NSLog(@"NV037 NVMTL: segment already closed by Metal, skipping endSegment");
-        }
         _segmentActive = NO;
         memset(_trackedResCache, 0, sizeof(_trackedResCache));
         return;
