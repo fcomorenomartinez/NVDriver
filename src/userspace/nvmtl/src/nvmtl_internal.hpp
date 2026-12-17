@@ -336,7 +336,8 @@ struct NVMTLGpuSlabAlloc {
 - (void)deferRecycleShadowTexture:(nullable NVMTLTexture *)tex;
 - (void)releasePooledPrivateTextureSlab:(NVMTLPrivTexPoolSlab *)slab
                                  offset:(NSUInteger)offset
-                                   size:(NSUInteger)size;
+                                   size:(NSUInteger)size
+                             retiredNow:(BOOL)retiredNow;
 - (void)recycleCopyStagingTextures:(NSArray<NVMTLTexture *> *)textures;
 - (void)commandBufferDidBeginActive;
 - (uint64_t)commandBufferAssignCommitSeq;
@@ -683,6 +684,7 @@ struct NVMTLLinearShadowLayout {
 - (void)syncCpuToXrFloatShadowIfNeeded;
 @property(nonatomic, readonly, nullable) NVMTLTexture *subRectShadowTex;
 @property(nonatomic, readonly) BOOL isPrivTexPooled;
+- (void)markPrivTexPoolRetired;
 @property(nonatomic, readonly, nullable) NVMTLTexture *depthPteBacking;
 @property(nonatomic, readonly) uint64_t subRectBackingGpuVa;
 @property(nonatomic, readonly, nullable) const NVMTLTextureLayout *subRectBackingLayout;
@@ -1257,6 +1259,7 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                                             height:(uint32_t)height
                                                          mipLevels:(uint32_t)mipLevels
                                                   needStorageWrite:(BOOL)needStorageWrite;
+- (void)releaseExactCopyStagingTexture:(nullable NVMTLTexture *)tex;
 - (void)deferFreeTicSlot:(uint32_t)slot;
 - (void)keepSampler:(nullable id<MTLSamplerState>)sampler;
 - (void)deferFreeTscSlot:(uint32_t)slot;

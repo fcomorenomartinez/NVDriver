@@ -545,6 +545,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     BOOL _trackedResidencySets;
     NSMutableArray<NVMTLBuffer *> *_transientSlabs;
     NSMutableArray<NVMTLTexture *> *_copyStagingTexs;
+    NSMutableArray<NVMTLTexture *> *_freeExactStagingTexs;
     uint8_t *_curSlabCpu;
     uint64_t _curSlabGpu;
     size_t _curSlabCap;
@@ -895,6 +896,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 - (void)releaseTransientAndRetainedResources {
     NSMutableArray<NVMTLBuffer *> *slabs = nil;
     NSMutableArray<NVMTLTexture *> *copyStages = nil;
+    NSMutableArray<NVMTLTexture *> *freeExactStages = nil;
     std::vector<NVMTLPendingPacket> packets;
     std::vector<uint32_t> tics;
     std::vector<uint32_t> tscs;
@@ -921,6 +923,8 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         _transientSlabs = nil;
         copyStages = _copyStagingTexs;
         _copyStagingTexs = nil;
+        freeExactStages = _freeExactStagingTexs;
+        _freeExactStagingTexs = nil;
         tics.swap(_deferredFreeTicSlots);
         tscs.swap(_deferredFreeTscSlots);
         retained = _retainedObjects;
@@ -997,6 +1001,8 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     retained = nil;
     [resSets removeAllObjects];
     resSets = nil;
+    [freeExactStages removeAllObjects];
+    freeExactStages = nil;
     if (dev) {
         if (slabs.count > 0u) {
             [dev recycleTransientSlabs:slabs];
@@ -1097,8 +1103,22 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     const uint32_t effH = (lay->dim == NVMTL_TEX_DIM_1D) ? 1u : height;
     const MTLTextureType ttype = (lay->dim == NVMTL_TEX_DIM_1D) ? MTLTextureType1D : MTLTextureType2D;
 
-    // Acquire a dedicated exact-dimensions texture from the device pool (never aliasing another
-    // in-flight attachment snapshot within the same command buffer) and recycle on GPU completion.
+    // Reuse an exact-dimensions snapshot already owned by this command buffer whose prior
+    // render encoder has finished (endEncoding). Sequential encoders share the same channel and
+    // emit nvmtl_emit_barrier before overwriting the snapshot, while keeping active MRT slots distinct.
+    if (_freeExactStagingTexs) {
+        for (NSUInteger i = _freeExactStagingTexs.count; i > 0u; --i) {
+            NVMTLTexture *cand = _freeExactStagingTexs[i - 1u];
+            if (cand.pixelFormat == fmt && cand.sampleCount == 1u && cand.textureType == ttype &&
+                cand.width == width && cand.height == effH && cand.mipmapLevelCount == mipLevels &&
+                (!needStorageWrite || (cand.usage & MTLTextureUsageShaderWrite) != 0u)) {
+                [_freeExactStagingTexs removeObjectAtIndex:i - 1u];
+                [self trackResource:cand access:kNVMTLResAccessReadWrite];
+                return cand;
+            }
+        }
+    }
+
     NVMTLTexture *tex = [_nvDevice acquireExactCopyStagingTextureWithFormat:fmt
                                                                       width:width
                                                                      height:effH
@@ -1131,6 +1151,18 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     [_copyStagingTexs addObject:tex];
     [self trackResource:tex access:kNVMTLResAccessReadWrite];
     return tex;
+}
+
+- (void)releaseExactCopyStagingTexture:(nullable NVMTLTexture *)tex {
+    if (!tex) {
+        return;
+    }
+    if (!_freeExactStagingTexs) {
+        _freeExactStagingTexs = [[NSMutableArray alloc] initWithCapacity:4];
+    } else if ([_freeExactStagingTexs indexOfObjectIdenticalTo:tex] != NSNotFound) {
+        return;
+    }
+    [_freeExactStagingTexs addObject:tex];
 }
 
 - (void)didCompleteWithStartTime:(unsigned long long)startTime

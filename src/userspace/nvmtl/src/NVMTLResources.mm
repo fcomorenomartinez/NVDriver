@@ -965,6 +965,7 @@ static bool validLockedSurfaceRegion(const NVMTLTextureLayout &layout,
     NVMTLPrivTexPoolSlab *_privTexPoolSlab;
     NSUInteger _privTexPoolOffset;
     NSUInteger _privTexPoolSize;
+    std::atomic<bool> _privTexRetiredNow;
 }
 
 - (void)addInFlightGpuRef {
@@ -1081,6 +1082,9 @@ static bool nvmtlTextureIsIdlePred(void *ctx) {
 }
 - (BOOL)isPrivTexPooled {
     return _privTexPoolSlab != nil;
+}
+- (void)markPrivTexPoolRetired {
+    _privTexRetiredNow.store(true, std::memory_order_release);
 }
 - (nullable NVMTLTexture *)depthPteBacking {
     return _depthPteBacking;
@@ -2702,9 +2706,11 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     NVMTLPrivTexPoolSlab *ptSlab = _privTexPoolSlab;
     const NSUInteger ptOff = _privTexPoolOffset;
     const NSUInteger ptSz = _privTexPoolSize;
+    const BOOL retiredNow = (_privTexRetiredNow.load(std::memory_order_acquire) &&
+                             _inFlightGpuRefs.load(std::memory_order_acquire) <= 0);
     _privTexPoolSlab = nil;
     if (ptSlab && dev) {
-        [dev releasePooledPrivateTextureSlab:ptSlab offset:ptOff size:ptSz];
+        [dev releasePooledPrivateTextureSlab:ptSlab offset:ptOff size:ptSz retiredNow:retiredNow];
     }
 }
 

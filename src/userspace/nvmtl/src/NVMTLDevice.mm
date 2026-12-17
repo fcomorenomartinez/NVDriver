@@ -2868,7 +2868,8 @@ static inline uint32_t nvmtlVramTier(uint64_t vramBytes) {
 
 static constexpr uint64_t kIdlePoolTrimNs = 2000000000ull;         // 2 s idle TTL (steady state)
 static constexpr uint64_t kIdlePoolTrimPressureNs = 500000000ull;  // 500 ms idle TTL under >=65% VRAM pressure
-static constexpr size_t kIdleStaticBar1Bytes = 4u * 1024u * 1024u;
+static constexpr size_t kIdleStaticBar1Bytes = 12u * 1024u * 1024u;
+static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
 
 - (uint32_t)vramPressureTier {
     const NVSharedStatusPage *sp = _statusPage;
@@ -3011,6 +3012,9 @@ static constexpr size_t kIdleStaticBar1Bytes = 4u * 1024u * 1024u;
             if (ttlNs == 0ull ||
                 (nowNs >= _copyStagingLastUsedNs && (nowNs - _copyStagingLastUsedNs) >= ttlNs)) {
                 for (NVMTLTexture *t in _freeCopyStagingTexs) {
+                    if (t.isPrivTexPooled) {
+                        [t markPrivTexPoolRetired];
+                    }
                     pushDrop(t);
                 }
                 [_freeCopyStagingTexs removeAllObjects];
@@ -3056,8 +3060,11 @@ static constexpr size_t kIdleStaticBar1Bytes = 4u * 1024u * 1024u;
         return;
     }
     if (local && !_inFlightCommandBuffers.load(std::memory_order_acquire)) {
-        if (!_staticBar1 || _freeBar1TransientBytes > kIdleStaticBar1Bytes ||
-            bytes > kIdleStaticBar1Bytes - _freeBar1TransientBytes) {
+        const uint32_t pressure = [self vramPressureTier];
+        const size_t idleCap =
+            (pressure >= 2u) ? 0u : ((pressure >= 1u) ? kIdleStaticBar1PressureBytes : kIdleStaticBar1Bytes);
+        if (!_staticBar1 || _freeBar1TransientBytes > idleCap ||
+            bytes > idleCap - _freeBar1TransientBytes) {
             return;
         }
     }
@@ -3164,12 +3171,16 @@ static uint64_t copyStagingMaxBytesForDevice(uint64_t vramBytes, uint32_t pressu
 static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
                                        NVMTLTexture *tex,
                                        uint64_t maxTotalBytes,
-                                       std::vector<NVMTLTexture *> &evictedOut) {
+                                       std::vector<NVMTLTexture *> &evictedOut,
+                                       bool markEvictedRetired) {
     static constexpr NSUInteger kMaxPooledCopyStagingTexs = 64u;
     static constexpr uint64_t kMaxPooledCopyStagingBytes = 48ull * 1024ull * 1024ull;
     if (!pool || !tex || !tex.hwLayout || tex.hwLayout->size_bytes > kMaxPooledCopyStagingBytes ||
         maxTotalBytes == 0ull || tex.hwLayout->size_bytes > maxTotalBytes) {
         if (tex) {
+            if (markEvictedRetired && tex.isPrivTexPooled) {
+                [tex markPrivTexPoolRetired];
+            }
             evictedOut.push_back(tex);
         }
         return false;
@@ -3188,6 +3199,9 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
             totalBytes -= evicted.hwLayout->size_bytes;
         }
         if (evicted) {
+            if (evicted.isPrivTexPooled) {
+                [evicted markPrivTexPoolRetired];
+            }
             evictedOut.push_back(evicted);
         }
         [pool removeObjectAtIndex:0u];
@@ -3206,9 +3220,10 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         _pendingRecycleTexs.pop_front();
         _pendingRecycleBytes = (_pendingRecycleBytes >= rsz) ? (_pendingRecycleBytes - rsz) : 0ull;
         if (ready && ready.isPrivTexPooled) {
-            // Return slab-backed textures directly to _privTexPool instead of hoarding exact-size entries.
+            // Return already-retired slab-backed shadows directly to _privTexPool without re-fencing.
+            [ready markPrivTexPoolRetired];
             evictedOut.push_back(ready);
-        } else if (insertCopyStagingTexLocked(_freeCopyStagingTexs, ready, maxTotalBytes, evictedOut)) {
+        } else if (insertCopyStagingTexLocked(_freeCopyStagingTexs, ready, maxTotalBytes, evictedOut, true)) {
             insertedAny = true;
         }
     }
@@ -3295,9 +3310,9 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         }
         const uint64_t maxTotalBytes = copyStagingMaxBytesForDevice(_hwInfo.vram_bytes, [self vramPressureTier]);
         for (NVMTLTexture *tex in textures) {
-            if (tex && tex.isPrivTexPooled) {
-                evicted.push_back(tex);
-            } else if (insertCopyStagingTexLocked(_freeCopyStagingTexs, tex, maxTotalBytes, evicted)) {
+            // Retain slab-backed copy-staging textures in _freeCopyStagingTexs while warm to avoid
+            // per-frame NVMTLTexture wrapper/TIC rebuilds and double-fencing behind _cbSubmitSeq.
+            if (insertCopyStagingTexLocked(_freeCopyStagingTexs, tex, maxTotalBytes, evicted, true)) {
                 insertedAny = true;
             }
         }
@@ -3399,7 +3414,9 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         return;
     }
     const uint32_t pressure = [self vramPressureTier];
-    const size_t idleCap = _staticBar1 ? ((pressure >= 2u) ? 0u : kIdleStaticBar1Bytes) : kIdleBar1Bytes;
+    const size_t idleCap =
+        _staticBar1 ? ((pressure >= 2u) ? 0u : ((pressure >= 1u) ? kIdleStaticBar1PressureBytes : kIdleStaticBar1Bytes))
+                    : kIdleBar1Bytes;
     const size_t maxKeepSlab = _staticBar1 ? kIdleStaticBar1Bytes : (2u * kTransientBar1SlabBytes);
     NSMutableArray<NVMTLBuffer *> *evicted = nil;
     bool hasIdleBar1 = false;
@@ -4556,7 +4573,7 @@ static bool privTexAllocBestFit(NVMTLPrivTexPoolSlab *slab, NSUInteger size, NSU
     }
     const uint32_t tier = nvmtlVramTier(_hwInfo.vram_bytes);
     const uint32_t pressure = [self vramPressureTier];
-    const NSUInteger maxWarmEmpty = (pressure >= 1u) ? 0u : ((tier >= 3u) ? 2u : 1u);
+    const NSUInteger maxWarmEmpty = (pressure >= 1u) ? 0u : ((tier >= 3u) ? 3u : 2u);
     std::vector<NSUInteger> emptyIdx;
     emptyIdx.reserve(_privTexPoolSlabs.count);
     for (NSUInteger i = 0u; i < _privTexPoolSlabs.count; ++i) {
@@ -4616,11 +4633,12 @@ static bool privTexAllocBestFit(NVMTLPrivTexPoolSlab *slab, NSUInteger size, NSU
 
 - (void)releasePooledPrivateTextureSlab:(NVMTLPrivTexPoolSlab *)slab
                                  offset:(NSUInteger)offset
-                                   size:(NSUInteger)size {
+                                   size:(NSUInteger)size
+                             retiredNow:(BOOL)retiredNow {
     if (!slab || size == 0u) {
         return;
     }
-    const uint64_t retireSeq = _cbSubmitSeq.load(std::memory_order_seq_cst);
+    const uint64_t retireSeq = retiredNow ? 0ull : _cbSubmitSeq.load(std::memory_order_seq_cst);
     std::vector<NVMTLPrivTexPoolSlab *> droppedSlabs;
     bool hasIdle = false;
     {
@@ -4628,9 +4646,21 @@ static bool privTexAllocBestFit(NVMTLPrivTexPoolSlab *slab, NSUInteger size, NSU
         if (_privTexPoolClosed) {
             return;
         }
-        _pendingPrivTexFrees.push_back({retireSeq, slab, offset, size});
-        _pendingPrivTexFreeCount.store(static_cast<uint32_t>(_pendingPrivTexFrees.size()), std::memory_order_seq_cst);
-        hasIdle = [self drainPendingPrivTexFreesLocked:droppedSlabs];
+        if (retiredNow) {
+            privTexFreeRangeInsert(slab->freeRanges, offset, size);
+            if (slab->liveCount > 0u) {
+                slab->liveCount--;
+            }
+            if (slab->liveCount == 0u && slab->freeRanges.size() == 1u &&
+                slab->freeRanges[0].first == 0u && slab->freeRanges[0].second == slab->capacity) {
+                slab->idleSinceNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
+            hasIdle = [self trimEmptyPrivTexSlabsLocked:droppedSlabs];
+        } else {
+            _pendingPrivTexFrees.push_back({retireSeq, slab, offset, size});
+            _pendingPrivTexFreeCount.store(static_cast<uint32_t>(_pendingPrivTexFrees.size()), std::memory_order_seq_cst);
+            hasIdle = [self drainPendingPrivTexFreesLocked:droppedSlabs];
+        }
     }
     [self releasePrivTexSlabsAsync:droppedSlabs];
     if (hasIdle) {
@@ -4771,8 +4801,8 @@ extern "C" Boolean IOSurfaceIsDisplayable(IOSurfaceRef surface) __attribute__((w
 
 static constexpr uint64_t kIosurfCacheIdleNs = 200000000ull;      // 200 ms idle TTL (steady state)
 static constexpr uint64_t kIosurfCacheSweepNs = 100000000ull;     // 100 ms sweep tick (steady state)
-static constexpr uint64_t kIosurfCacheChurnIdleNs = 25000000ull;  // 25 ms idle TTL during resize churn
-static constexpr uint64_t kIosurfCacheChurnSweepNs = 25000000ull; // 25 ms sweep tick during resize churn
+static constexpr uint64_t kIosurfCacheChurnIdleNs = 100000000ull; // 100 ms idle TTL during resize/animation churn
+static constexpr uint64_t kIosurfCacheChurnSweepNs = 50000000ull; // 50 ms sweep tick during resize/animation churn
 static constexpr uint64_t kIosurfCacheBacklogNs = 8000000ull;     // 8 ms pacing when backlog remains
 static constexpr uint64_t kIosurfChurnWindowNs = 250000000ull;    // 250 ms sliding window for churn detection
 static constexpr uint32_t kIosurfChurnThreshold = 8u;             // >= 8 distinct new IDs in window

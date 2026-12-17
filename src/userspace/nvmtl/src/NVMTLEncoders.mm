@@ -1742,6 +1742,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     uint64_t _fsSnapOverrideMask[2];
     uint64_t _vsSnapOverrideMask[2];
     NVMTLTexture *_rtSnapTex[NVMTL_MAX_COLOR_TARGETS];
+    bool _rtSnapFromCmdBuf[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapValid[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapHasFullBase[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapFullDirty[NVMTL_MAX_COLOR_TARGETS];
@@ -2522,12 +2523,14 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
         return existing;
     }
     NVMTLTexture *snap = nil;
+    bool fromCmdBuf = false;
     if (slices == 1u && !_isDetached && _cmdBuf) {
         snap = [_cmdBuf acquireExactCopyStagingTextureForSource:eff
                                                           width:w
                                                          height:h
                                                       mipLevels:mipLevels
                                                needStorageWrite:needStorageWrite];
+        fromCmdBuf = (snap != nil);
     }
     if (!snap) {
         MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
@@ -2553,6 +2556,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
         }
     }
     _rtSnapTex[c] = snap;
+    _rtSnapFromCmdBuf[c] = fromCmdBuf;
     _rtSnapValid[c] = false;
     _rtSnapHasFullBase[c] = false;
     _rtSnapFullDirty[c] = true;
@@ -6960,7 +6964,11 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
         _colorAttachTex[i] = nil;
         _colorAttachEffectiveTex[i] = nil;
+        if (_rtSnapTex[i] && _rtSnapFromCmdBuf[i] && !_isDetached && _cmdBuf) {
+            [_cmdBuf releaseExactCopyStagingTexture:_rtSnapTex[i]];
+        }
         _rtSnapTex[i] = nil;
+        _rtSnapFromCmdBuf[i] = false;
         _rtSnapValid[i] = false;
         _rtSnapMipsCopied[i] = false;
         _rtSnapViewTic[i] = 0u;
