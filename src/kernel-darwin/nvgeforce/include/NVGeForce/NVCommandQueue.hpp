@@ -38,6 +38,7 @@ static constexpr uint32_t kNVSubmitFlagNeedSysmemRead = (1U << 1);
 static constexpr uint32_t kNVSubmitFlagNeedSysmemWrite = (1U << 2);
 static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
 static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
+static constexpr uint32_t kNVSubmitFlagNoCompute = (1U << 5);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -242,7 +243,8 @@ public:
                                           bool needInterSegmentWfi,
                                           bool forceCacheInval,
                                           int32_t startTsSlot,
-                                          uint32_t startTsTag);
+                                          uint32_t startTsTag,
+                                          bool usesCompute = true);
     IOReturn submitGpfifoEntries(const NVGpfifoWireEntry *entries, uint32_t count, bool kickDoorbell = true);
     IOReturn submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                       uint32_t count,
@@ -254,7 +256,8 @@ public:
                                       int32_t startTsSlot,
                                       uint32_t startTsTag,
                                       bool kickDoorbell = false,
-                                      bool *outEmitted = nullptr);
+                                      bool *outEmitted = nullptr,
+                                      bool usesCompute = true);
     void flushDoorbell();
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
@@ -331,6 +334,7 @@ private:
     bool _segNeedSysmemRead = true;
     bool _segNeedSysmemWrite = true;
     bool _segNeedInterSegWfi = false;
+    bool _segUsesCompute = true;
     bool _inCoalescedBatch = false;
     NVChannel *_coalescedChannel = nullptr;
     bool _coalescedSubmitted = false;

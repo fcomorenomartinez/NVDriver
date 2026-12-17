@@ -902,7 +902,8 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
                                                  bool needInterSegmentWfi,
                                                  bool forceCacheInval,
                                                  int32_t startTsSlot,
-                                                 uint32_t startTsTag) {
+                                                 uint32_t startTsTag,
+                                                 bool usesCompute) {
     if (_rmChannel == nullptr ||
         _accel == nullptr ||
         _chanInfo.pushbufCpuAddr == nullptr ||
@@ -992,7 +993,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
             pb[n++] = makeImmdMethodHeader(0, k3dMethodInvalShCachesNoWfi, kCompInvalGlobalAndConst);
             pb[n++] = makeImmdMethodHeader(0, k3dMethodInvalTexDataNoWfi, 0U);
         }
-        if (_accel->getGpuInfo().classes.clsCompute != 0) {
+        if (usesCompute && _accel->getGpuInfo().classes.clsCompute != 0) {
             pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalShCachesNoWfi, kCompInvalGlobalAndConst);
             pb[n++] = makeImmdMethodHeader(1, kCompMethodInvalTexDataNoWfi, 0U);
         }
@@ -1040,7 +1041,8 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                              int32_t startTsSlot,
                                              uint32_t startTsTag,
                                              bool kickDoorbell,
-                                             bool *outEmitted) {
+                                             bool *outEmitted,
+                                             bool usesCompute) {
     if (outEmitted) {
         *outEmitted = false;
     }
@@ -1063,7 +1065,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     const uint32_t startPut = _gpPut;
     if (emitPrologue) {
         rc = emitPrologueAndBarrierLocked(
-            barrier, needSysmemRead, needInterSegmentWfi, forceCacheInval, startTsSlot, startTsTag);
+            barrier, needSysmemRead, needInterSegmentWfi, forceCacheInval, startTsSlot, startTsTag, usesCompute);
         if (rc != kIOReturnSuccess) {
             IOLockUnlock(_ringLock);
             IOLockUnlock(_submitLock);
@@ -2624,6 +2626,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
     bool hasKernelSyncCmd = false;
     bool allAsyncCopy = true;
     bool allComputeOnly = true;
+    bool allNoCompute = true;
     uint32_t aggFlags = 0;
     if (cmdStart != nullptr && cmdEnd != nullptr && cmdStart < cmdEnd) {
         const auto *cur = reinterpret_cast<const uint8_t *>(cmdStart);
@@ -2639,12 +2642,17 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                 if ((pkt->reserved & kNVSubmitFlagExplicitCoherency) != 0) {
                     hasExplicitFlags = true;
                     aggFlags |= pkt->reserved;
+                } else {
+                    allNoCompute = false;
                 }
                 if ((pkt->reserved & kNVSubmitFlagAsyncCopy) == 0) {
                     allAsyncCopy = false;
                 }
                 if ((pkt->reserved & kNVSubmitFlagComputeOnly) == 0) {
                     allComputeOnly = false;
+                }
+                if ((pkt->reserved & kNVSubmitFlagNoCompute) == 0) {
+                    allNoCompute = false;
                 }
             } else {
                 hasKernelSyncCmd = true;
@@ -2655,6 +2663,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
 
     _segNeedSysmemRead = hasExplicitFlags ? ((aggFlags & kNVSubmitFlagNeedSysmemRead) != 0) : true;
     _segNeedSysmemWrite = hasExplicitFlags ? ((aggFlags & kNVSubmitFlagNeedSysmemWrite) != 0) : true;
+    _segUsesCompute = !(hasExplicitFlags && hasGpfifo && allNoCompute);
     const bool wantAsyncCopy = hasExplicitFlags && hasGpfifo && allAsyncCopy && !hasKernelSyncCmd;
     const bool wantComputeOnly = hasExplicitFlags && hasGpfifo && allComputeOnly && !wantAsyncCopy;
     NVChannel *activeCh =
@@ -2966,7 +2975,8 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                                                                        startTsSlot,
                                                                        startTsTag,
                                                                        false,
-                                                                       &emitted);
+                                                                       &emitted,
+                                                                       _segUsesCompute);
                 if (emitPro) {
                     _needSegmentPrologue = false;
                     _cbNeedStartTimestamp = false;
