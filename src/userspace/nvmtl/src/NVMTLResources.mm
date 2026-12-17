@@ -1638,23 +1638,30 @@ static BOOL canUseCompressedVramTexture(NVMTLDevice *device,
     if (!isDs && !isRenderColor) {
         return NO;
     }
-    // On Turing/Ampere/Ada (SM < 100), single-sample color compression stays opt-in (matching NVK)
-    // so multi-mip Liquid Glass targets, self-sampling render passes, and fast Copy Engine blits
-    // remain uncompressed and coherent by default. NVMTL_COLOR_COMPRESSION=1 opts in for 1-mip 2D RTs.
+    // On Turing/Ampere/Ada (SM < 100), enable 1-mip 2D single-sample color compression by default
+    // for non-WindowServer processes at >= 256 KiB (keeping small transient RTs in the private pool
+    // and multi-mip/View/ShaderWrite targets uncompressed). WindowServer stays opt-in via
+    // NVMTL_WS_COLOR_COMPRESSION=1; NVMTL_COLOR_COMPRESSION=0 disables globally, =1 uses 64 KiB floor.
     if (device.hwInfo->sm < 100u && isRenderColor && layout.sample_count <= 1u) {
-        static const bool sColorComp = []() {
+        static const uint64_t sColorCompMinBytes = []() -> uint64_t {
             const char *e = getenv("NVMTL_COLOR_COMPRESSION");
-            if (e == nullptr || e[0] != '1') {
-                return false;
+            if (e != nullptr && e[0] == '0') {
+                return UINT64_MAX;
             }
             const char *prog = getprogname();
             if (prog != nullptr && strcmp(prog, "WindowServer") == 0) {
                 const char *ws = getenv("NVMTL_WS_COLOR_COMPRESSION");
-                return ws != nullptr && ws[0] == '1';
+                if (ws == nullptr || ws[0] != '1') {
+                    return UINT64_MAX;
+                }
+                return (e != nullptr && e[0] == '1') ? 65536ull : (256ull * 1024ull);
             }
-            return true;
+            if (e != nullptr && e[0] == '1') {
+                return 65536ull;
+            }
+            return 256ull * 1024ull;
         }();
-        if (!sColorComp ||
+        if (layout.size_bytes < sColorCompMinBytes ||
             layout.dim != NVMTL_TEX_DIM_2D ||
             layout.mip_levels != 1u ||
             layout.array_len != 1u ||
@@ -2619,6 +2626,21 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     return self;
 }
 
+static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
+    switch (static_cast<uint64_t>(fmt)) {
+    case 11u:
+        return 10u; // R8Unorm_sRGB -> R8Unorm
+    case 31u:
+        return 30u; // RG8Unorm_sRGB -> RG8Unorm
+    case 71u:
+        return 70u; // RGBA8Unorm_sRGB -> RGBA8Unorm
+    case 81u:
+        return 80u; // BGRA8Unorm_sRGB -> BGRA8Unorm
+    default:
+        return static_cast<uint64_t>(fmt);
+    }
+}
+
 - (nullable instancetype)initWithParentTexture:(NVMTLTexture *)parent
                                    pixelFormat:(MTLPixelFormat)pixelFormat
                                    textureType:(MTLTextureType)textureType
@@ -2628,6 +2650,15 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     NVMTLDevice *device = static_cast<NVMTLDevice *>(parent.device);
     if (!parent || !device) {
         return nil;
+    }
+    if (parent.isCompressedVram && pixelFormat != parent.pixelFormat &&
+        stripSrgbPixelFormatRes(pixelFormat) != stripSrgbPixelFormatRes(parent.pixelFormat) &&
+        (parent.usage & MTLTextureUsagePixelFormatView) == 0u) {
+        NVMTLFormatInfo pfi {};
+        if (!nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(parent.pixelFormat), &pfi) ||
+            (!pfi.is_depth && !pfi.is_stencil)) {
+            return nil;
+        }
     }
 
     self = [super initWithTexture:parent

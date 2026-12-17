@@ -434,26 +434,16 @@ static NVMTLTexture *allocUncompressedStaging2D(NVMTLDevice *dev,
                                                 NVMTLCommandBuffer *cmdBuf,
                                                 uint64_t linearMtlFormat,
                                                 uint32_t width,
-                                                uint32_t height) {
-    if (!dev || !cmdBuf || width == 0u || height == 0u) {
+                                                uint32_t height,
+                                                NVMTLTexture *excluded = nil) {
+    (void)dev;
+    if (!cmdBuf || width == 0u || height == 0u) {
         return nil;
     }
-    MTLTextureDescriptor *desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:static_cast<MTLPixelFormat>(linearMtlFormat)
-                                                           width:width
-                                                          height:height
-                                                       mipmapped:NO];
-    desc.storageMode = MTLStorageModePrivate;
-    // PixelFormatView guarantees canUseCompressedVramTexture() returns NO (uncompressed block-linear VRAM).
-    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    id<MTLTexture> raw = [dev newTextureWithDescriptor:desc];
-    if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
-        return nil;
-    }
-    NVMTLTexture *tex = static_cast<NVMTLTexture *>(raw);
-    [cmdBuf trackResource:tex access:kNVMTLResAccessReadWrite];
-    [cmdBuf retainDriverObject:tex];
-    return tex;
+    return [cmdBuf acquireRenderCopyStagingTextureWithFormat:static_cast<MTLPixelFormat>(linearMtlFormat)
+                                                       width:width
+                                                      height:height
+                                                   excluding:excluded];
 }
 
 static NVMTLTexture *allocCopyStagingTexture(NVMTLDevice *dev,
@@ -3266,6 +3256,11 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
                 }
                 didCeCopy = true;
                 ok = true;
+            }
+            if (!ok && useCompute) {
+                if (!_isDetached && _cmdBuf) {
+                    [_cmdBuf markPushBufferError];
+                }
             }
             if (ok) {
                 _rtSnapValid[c] = true;
@@ -10137,88 +10132,100 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         }
     }
     if (_nvDevice.hwInfo->sm < 100u && dstTex.isCompressedVram && dstTex.hwLayout &&
-        dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D && sourceSize.width > 0u && sourceSize.height > 0u) {
+        sourceSize.width > 0u && sourceSize.height > 0u) {
         const uint64_t linearFmt = stripSrgbMtlFormat(static_cast<uint64_t>(dstTex.pixelFormat));
         NVMTLFormatInfo cfi {};
-        if (nvmtl_format_lookup_for_device(_nvDevice.hwInfo, linearFmt, &cfi) &&
-            !cfi.is_depth && !cfi.is_stencil && !cfi.is_compressed && cfi.rt_format != 0u) {
-            const uint32_t copyW = static_cast<uint32_t>(sourceSize.width);
-            const uint32_t copyH = static_cast<uint32_t>(sourceSize.height);
-            NVMTLTexture *staging = allocUncompressedStaging2D(_nvDevice, _cmdBuf, linearFmt, copyW, copyH);
-            if (staging) {
-                if (dstTex.rootTexture.subRectShadowTex) {
-                    NVMTLTexture *dstRoot = dstTex.rootTexture;
-                    const bool fullCover = (destinationOrigin.x == 0u && destinationOrigin.y == 0u &&
-                                            sourceSize.width >= dstTex.hwLayout->width &&
-                                            sourceSize.height >= dstTex.hwLayout->height);
-                    uint32_t curSeed = 0u;
-                    if (!fullCover && subRectIOSurfaceNeedsPull(_cmdBuf, dstRoot, &curSeed)) {
-                        NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                        [self prepareForCopyOpOnPushBuf:pPb];
-                        emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, dstRoot, false);
-                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
-                        _lastEngine = NVMTLBlitLastEngine::Copy;
-                        markSubRectIOSurfaceSynced(_cmdBuf, dstRoot, curSeed);
+        const bool haveFmt = nvmtl_format_lookup_for_device(_nvDevice.hwInfo, linearFmt, &cfi);
+        if (!haveFmt || (!cfi.is_depth && !cfi.is_stencil)) {
+            bool ok = false;
+            if (haveFmt && dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D && dstTex.sampleCount <= 1u &&
+                !cfi.is_compressed && cfi.rt_format != 0u) {
+                const uint32_t copyW = static_cast<uint32_t>(sourceSize.width);
+                const uint32_t copyH = static_cast<uint32_t>(sourceSize.height);
+                NVMTLTexture *staging = allocUncompressedStaging2D(_nvDevice, _cmdBuf, linearFmt, copyW, copyH);
+                if (staging) {
+                    if (dstTex.rootTexture.subRectShadowTex) {
+                        NVMTLTexture *dstRoot = dstTex.rootTexture;
+                        const bool fullCover = (destinationOrigin.x == 0u && destinationOrigin.y == 0u &&
+                                                sourceSize.width >= dstTex.hwLayout->width &&
+                                                sourceSize.height >= dstTex.hwLayout->height);
+                        uint32_t curSeed = 0u;
+                        if (!fullCover && subRectIOSurfaceNeedsPull(_cmdBuf, dstRoot, &curSeed)) {
+                            NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                            [self prepareForCopyOpOnPushBuf:pPb];
+                            emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, dstRoot, false);
+                            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
+                            _lastEngine = NVMTLBlitLastEngine::Copy;
+                            markSubRectIOSurfaceSynced(_cmdBuf, dstRoot, curSeed);
+                        }
+                    }
+                    const uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
+                    const uint64_t sliceBytes =
+                        sourceBytesPerImage ? static_cast<uint64_t>(sourceBytesPerImage)
+                                            : static_cast<uint64_t>(sourceBytesPerRow) * static_cast<uint64_t>(copyH);
+                    [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
+                    const uint32_t dstLvl = static_cast<uint32_t>(destinationLevel + dstTex.ticBaseLevel);
+                    const uint32_t dstBaseSlice = static_cast<uint32_t>(destinationSlice + dstTex.ticBaseSlice);
+                    ok = true;
+                    for (uint32_t z = 0u; z < totalSlices && ok; ++z) {
+                        NVMTLCopySurface s {};
+                        s.is_buffer = true;
+                        s.gpu_va = resolveBufferGpuVa(sourceBuffer, sourceOffset) +
+                                   static_cast<uint64_t>(z) * static_cast<uint64_t>(sourceBytesPerImage);
+                        s.row_stride_bytes = static_cast<uint32_t>(sourceBytesPerRow);
+                        s.image_stride_bytes = static_cast<uint32_t>(sourceBytesPerImage);
+                        s.aspect = toHwCopyAspect(options);
+
+                        NVMTLCopySurface d {};
+                        d.is_buffer = false;
+                        d.gpu_va = staging.textureGpuVa;
+                        d.layout = staging.hwLayout;
+                        d.aspect = s.aspect;
+
+                        NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                        if (z == 0u) {
+                            [self prepareForCopyOpOnPushBuf:cPb];
+                        }
+                        nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
+                        ok = emitSubRectPointCopyPass(_nvDevice,
+                                                      _cmdBuf,
+                                                      staging,
+                                                      0u,
+                                                      0u,
+                                                      0u,
+                                                      0u,
+                                                      dstTex,
+                                                      dstLvl,
+                                                      dstBaseSlice + z,
+                                                      static_cast<uint32_t>(destinationOrigin.x),
+                                                      static_cast<uint32_t>(destinationOrigin.y),
+                                                      copyW,
+                                                      copyH);
+                        nvmtl_emit_render_to_copy_barrier(
+                            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], false);
+                    }
+                    if (ok) {
+                        if (dstTex.rootTexture.subRectShadowTex) {
+                            NVMTLTexture *root = dstTex.rootTexture;
+                            NVMTLPushBuf *wbPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
+                            emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, wbPb, root, true);
+                            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
+                            markSubRectIOSurfaceSynced(
+                                _cmdBuf, root, root.surfaceRef ? IOSurfaceGetSeed(root.surfaceRef) : 0u);
+                        } else if (dstTex.rootTexture.surfaceRef) {
+                            [_cmdBuf invalidateSubRectBackingForRoot:dstTex.rootTexture];
+                        }
+                        _lastEngine = NVMTLBlitLastEngine::Graphics;
                     }
                 }
-                const uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
-                const uint64_t sliceBytes =
-                    sourceBytesPerImage ? static_cast<uint64_t>(sourceBytesPerImage)
-                                        : static_cast<uint64_t>(sourceBytesPerRow) * static_cast<uint64_t>(copyH);
-                [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
-                const uint32_t dstLvl = static_cast<uint32_t>(destinationLevel + dstTex.ticBaseLevel);
-                const uint32_t dstBaseSlice = static_cast<uint32_t>(destinationSlice + dstTex.ticBaseSlice);
-                for (uint32_t z = 0u; z < totalSlices; ++z) {
-                    NVMTLCopySurface s {};
-                    s.is_buffer = true;
-                    s.gpu_va = resolveBufferGpuVa(sourceBuffer, sourceOffset) +
-                               static_cast<uint64_t>(z) * static_cast<uint64_t>(sourceBytesPerImage);
-                    s.row_stride_bytes = static_cast<uint32_t>(sourceBytesPerRow);
-                    s.image_stride_bytes = static_cast<uint32_t>(sourceBytesPerImage);
-                    s.aspect = toHwCopyAspect(options);
-
-                    NVMTLCopySurface d {};
-                    d.is_buffer = false;
-                    d.gpu_va = staging.textureGpuVa;
-                    d.layout = staging.hwLayout;
-                    d.aspect = s.aspect;
-
-                    NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                    if (z == 0u) {
-                        [self prepareForCopyOpOnPushBuf:cPb];
-                    }
-                    nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
-                    nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, cPb, 0u, NVMTL_STAGE_BIT_FRAGMENT);
-                    emitSubRectPointCopyPass(_nvDevice,
-                                             _cmdBuf,
-                                             staging,
-                                             0u,
-                                             0u,
-                                             0u,
-                                             0u,
-                                             dstTex,
-                                             dstLvl,
-                                             dstBaseSlice + z,
-                                             static_cast<uint32_t>(destinationOrigin.x),
-                                             static_cast<uint32_t>(destinationOrigin.y),
-                                             copyW,
-                                             copyH);
-                    nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
-                }
-                if (dstTex.rootTexture.subRectShadowTex) {
-                    NVMTLTexture *root = dstTex.rootTexture;
-                    NVMTLPushBuf *wbPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
-                    emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, wbPb, root, true);
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
-                    markSubRectIOSurfaceSynced(_cmdBuf, root, root.surfaceRef ? IOSurfaceGetSeed(root.surfaceRef) : 0u);
-                } else if (dstTex.rootTexture.surfaceRef) {
-                    [_cmdBuf invalidateSubRectBackingForRoot:dstTex.rootTexture];
-                }
-                _lastEngine = NVMTLBlitLastEngine::Graphics;
-                return;
             }
+            if (!ok) {
+                // Never fall through to raw Copy Engine on SM < 100 compressed color (would corrupt CBC metadata).
+                [_cmdBuf markPushBufferError];
+            }
+            return;
         }
     }
     if (dstTex.rootTexture.subRectShadowTex) {
@@ -10432,68 +10439,81 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         }
     }
     if (_nvDevice.hwInfo->sm < 100u && srcTex.isCompressedVram && srcTex.hwLayout &&
-        srcTex.hwLayout->dim == NVMTL_TEX_DIM_2D && sourceSize.width > 0u && sourceSize.height > 0u) {
+        sourceSize.width > 0u && sourceSize.height > 0u) {
         const uint64_t linearFmt = stripSrgbMtlFormat(static_cast<uint64_t>(srcTex.pixelFormat));
         NVMTLFormatInfo cfi {};
-        if (nvmtl_format_lookup_for_device(_nvDevice.hwInfo, linearFmt, &cfi) &&
-            !cfi.is_depth && !cfi.is_stencil && !cfi.is_compressed && cfi.rt_format != 0u) {
-            const uint32_t copyW = static_cast<uint32_t>(sourceSize.width);
-            const uint32_t copyH = static_cast<uint32_t>(sourceSize.height);
-            NVMTLTexture *staging = allocUncompressedStaging2D(_nvDevice, _cmdBuf, linearFmt, copyW, copyH);
-            if (staging) {
-                const uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
-                const uint64_t sliceBytes =
-                    destinationBytesPerImage ? static_cast<uint64_t>(destinationBytesPerImage)
-                                             : static_cast<uint64_t>(destinationBytesPerRow) * static_cast<uint64_t>(copyH);
-                [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
-                if (_lastEngine == NVMTLBlitLastEngine::Copy) {
-                    NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
-                    nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, syncPb, 0u, NVMTL_STAGE_BIT_FRAGMENT);
-                } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-                    nvmtl_emit_compute_barrier_scoped(
-                        _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], true, true, true, false);
+        const bool haveFmt = nvmtl_format_lookup_for_device(_nvDevice.hwInfo, linearFmt, &cfi);
+        if (!haveFmt || (!cfi.is_depth && !cfi.is_stencil)) {
+            bool ok = false;
+            if (haveFmt && srcTex.hwLayout->dim == NVMTL_TEX_DIM_2D && srcTex.sampleCount <= 1u &&
+                !cfi.is_compressed && cfi.rt_format != 0u) {
+                const uint32_t copyW = static_cast<uint32_t>(sourceSize.width);
+                const uint32_t copyH = static_cast<uint32_t>(sourceSize.height);
+                NVMTLTexture *staging = allocUncompressedStaging2D(_nvDevice, _cmdBuf, linearFmt, copyW, copyH);
+                if (staging) {
+                    const uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
+                    const uint64_t sliceBytes =
+                        destinationBytesPerImage
+                            ? static_cast<uint64_t>(destinationBytesPerImage)
+                            : static_cast<uint64_t>(destinationBytesPerRow) * static_cast<uint64_t>(copyH);
+                    [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
+                    if (_lastEngine == NVMTLBlitLastEngine::Copy) {
+                        NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
+                    } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
+                        nvmtl_emit_compute_barrier_scoped(
+                            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], true, true, true, false);
+                    }
+                    const uint32_t srcLvl = static_cast<uint32_t>(sourceLevel + srcTex.ticBaseLevel);
+                    const uint32_t srcBaseSlice = static_cast<uint32_t>(sourceSlice + srcTex.ticBaseSlice);
+                    ok = true;
+                    for (uint32_t z = 0u; z < totalSlices && ok; ++z) {
+                        ok = emitSubRectPointCopyPass(_nvDevice,
+                                                      _cmdBuf,
+                                                      srcTex,
+                                                      srcLvl,
+                                                      srcBaseSlice + z,
+                                                      static_cast<uint32_t>(sourceOrigin.x),
+                                                      static_cast<uint32_t>(sourceOrigin.y),
+                                                      staging,
+                                                      0u,
+                                                      0u,
+                                                      0u,
+                                                      0u,
+                                                      copyW,
+                                                      copyH);
+                        if (!ok) {
+                            break;
+                        }
+                        NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                        nvmtl_emit_render_to_copy_barrier(_nvDevice.hwInfo, cPb, false);
+
+                        NVMTLCopySurface s {};
+                        s.is_buffer = false;
+                        s.gpu_va = staging.textureGpuVa;
+                        s.layout = staging.hwLayout;
+                        s.aspect = toHwCopyAspect(options);
+
+                        NVMTLCopySurface d {};
+                        d.is_buffer = true;
+                        d.gpu_va = resolveBufferGpuVa(destinationBuffer, destinationOffset) +
+                                   static_cast<uint64_t>(z) * static_cast<uint64_t>(destinationBytesPerImage);
+                        d.row_stride_bytes = static_cast<uint32_t>(destinationBytesPerRow);
+                        d.image_stride_bytes = static_cast<uint32_t>(destinationBytesPerImage);
+                        d.aspect = s.aspect;
+
+                        nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
+                    }
+                    if (ok) {
+                        _lastEngine = NVMTLBlitLastEngine::Copy;
+                    }
                 }
-                const uint32_t srcLvl = static_cast<uint32_t>(sourceLevel + srcTex.ticBaseLevel);
-                const uint32_t srcBaseSlice = static_cast<uint32_t>(sourceSlice + srcTex.ticBaseSlice);
-                for (uint32_t z = 0u; z < totalSlices; ++z) {
-                    emitSubRectPointCopyPass(_nvDevice,
-                                             _cmdBuf,
-                                             srcTex,
-                                             srcLvl,
-                                             srcBaseSlice + z,
-                                             static_cast<uint32_t>(sourceOrigin.x),
-                                             static_cast<uint32_t>(sourceOrigin.y),
-                                             staging,
-                                             0u,
-                                             0u,
-                                             0u,
-                                             0u,
-                                             copyW,
-                                             copyH);
-                    NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                    nvmtl_emit_barrier(_nvDevice.hwInfo, cPb);
-
-                    NVMTLCopySurface s {};
-                    s.is_buffer = false;
-                    s.gpu_va = staging.textureGpuVa;
-                    s.layout = staging.hwLayout;
-                    s.aspect = toHwCopyAspect(options);
-
-                    NVMTLCopySurface d {};
-                    d.is_buffer = true;
-                    d.gpu_va = resolveBufferGpuVa(destinationBuffer, destinationOffset) +
-                               static_cast<uint64_t>(z) * static_cast<uint64_t>(destinationBytesPerImage);
-                    d.row_stride_bytes = static_cast<uint32_t>(destinationBytesPerRow);
-                    d.image_stride_bytes = static_cast<uint32_t>(destinationBytesPerImage);
-                    d.aspect = s.aspect;
-
-                    nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
-                }
-                _lastEngine = NVMTLBlitLastEngine::Copy;
-                return;
             }
+            if (!ok) {
+                [_cmdBuf markPushBufferError];
+            }
+            return;
         }
     }
 
@@ -10593,16 +10613,21 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     NVMTLTexture *dstTex = static_cast<NVMTLTexture *>(destinationTexture);
     [_cmdBuf invalidateRtSnapshotsForTexture:dstTex];
     if (_nvDevice.hwInfo->sm < 100u && (srcTex.isCompressedVram || dstTex.isCompressedVram) &&
-        srcTex.hwLayout && dstTex.hwLayout &&
-        srcTex.hwLayout->dim == NVMTL_TEX_DIM_2D && dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D &&
-        sourceSize.width > 0u && sourceSize.height > 0u) {
+        srcTex.hwLayout && dstTex.hwLayout && sourceSize.width > 0u && sourceSize.height > 0u) {
         const uint64_t srcLinearFmt = stripSrgbMtlFormat(static_cast<uint64_t>(srcTex.pixelFormat));
         const uint64_t dstLinearFmt = stripSrgbMtlFormat(static_cast<uint64_t>(dstTex.pixelFormat));
         NVMTLFormatInfo sfi {}, dfi {};
-        if (nvmtl_format_lookup_for_device(_nvDevice.hwInfo, srcLinearFmt, &sfi) &&
-            nvmtl_format_lookup_for_device(_nvDevice.hwInfo, dstLinearFmt, &dfi) &&
-            !sfi.is_depth && !sfi.is_stencil && !sfi.is_compressed &&
-            !dfi.is_depth && !dfi.is_stencil && !dfi.is_compressed) {
+        const bool haveSrc = nvmtl_format_lookup_for_device(_nvDevice.hwInfo, srcLinearFmt, &sfi);
+        const bool haveDst = nvmtl_format_lookup_for_device(_nvDevice.hwInfo, dstLinearFmt, &dfi);
+        const bool srcNeeds3dColor = srcTex.isCompressedVram && (!haveSrc || (!sfi.is_depth && !sfi.is_stencil));
+        const bool dstNeeds3dColor = dstTex.isCompressedVram && (!haveDst || (!dfi.is_depth && !dfi.is_stencil));
+        if (srcNeeds3dColor || dstNeeds3dColor) {
+            bool handled = false;
+            const bool canUse3d = haveSrc && haveDst &&
+                                  srcTex.hwLayout->dim == NVMTL_TEX_DIM_2D && dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D &&
+                                  srcTex.sampleCount <= 1u && dstTex.sampleCount <= 1u &&
+                                  !sfi.is_depth && !sfi.is_stencil && !sfi.is_compressed &&
+                                  !dfi.is_depth && !dfi.is_stencil && !dfi.is_compressed;
             const uint32_t copyW = static_cast<uint32_t>(sourceSize.width);
             const uint32_t copyH = static_cast<uint32_t>(sourceSize.height);
             const uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
@@ -10610,144 +10635,152 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
             const uint32_t dstLvl = static_cast<uint32_t>(destinationLevel + dstTex.ticBaseLevel);
             const uint32_t srcBaseSlice = static_cast<uint32_t>(sourceSlice + srcTex.ticBaseSlice);
             const uint32_t dstBaseSlice = static_cast<uint32_t>(destinationSlice + dstTex.ticBaseSlice);
-            const bool overlappingSelf = (texturesAliasSameBacking(srcTex, dstTex) && srcLvl == dstLvl &&
-                                          srcBaseSlice < dstBaseSlice + totalSlices &&
-                                          dstBaseSlice < srcBaseSlice + totalSlices);
-            // Pull sub-rect IOSurface sources/destinations before 3D copy if needed.
-            if (srcTex.rootTexture.subRectShadowTex) {
-                NVMTLTexture *srcRoot = srcTex.rootTexture;
-                uint32_t curSeed = 0u;
-                if (subRectIOSurfaceNeedsPull(_cmdBuf, srcRoot, &curSeed)) {
-                    NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                    [self prepareForCopyOpOnPushBuf:pPb];
-                    emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, srcRoot, false);
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
-                    _lastEngine = NVMTLBlitLastEngine::Copy;
-                    markSubRectIOSurfaceSynced(_cmdBuf, srcRoot, curSeed);
+            if (canUse3d) {
+                const bool overlappingSelf = (texturesAliasSameBacking(srcTex, dstTex) && srcLvl == dstLvl &&
+                                              srcBaseSlice < dstBaseSlice + totalSlices &&
+                                              dstBaseSlice < srcBaseSlice + totalSlices);
+                // Pull sub-rect IOSurface sources/destinations before 3D copy if needed.
+                if (srcTex.rootTexture.subRectShadowTex) {
+                    NVMTLTexture *srcRoot = srcTex.rootTexture;
+                    uint32_t curSeed = 0u;
+                    if (subRectIOSurfaceNeedsPull(_cmdBuf, srcRoot, &curSeed)) {
+                        NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                        [self prepareForCopyOpOnPushBuf:pPb];
+                        emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, srcRoot, false);
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
+                        _lastEngine = NVMTLBlitLastEngine::Copy;
+                        markSubRectIOSurfaceSynced(_cmdBuf, srcRoot, curSeed);
+                    }
                 }
-            }
-            if (dstTex.rootTexture.subRectShadowTex) {
-                NVMTLTexture *dstRoot = dstTex.rootTexture;
-                const bool fullCover = (destinationOrigin.x == 0u && destinationOrigin.y == 0u &&
-                                        copyW >= dstTex.hwLayout->width && copyH >= dstTex.hwLayout->height);
-                uint32_t curSeed = 0u;
-                if (!fullCover && subRectIOSurfaceNeedsPull(_cmdBuf, dstRoot, &curSeed)) {
-                    NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                    [self prepareForCopyOpOnPushBuf:pPb];
-                    emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, dstRoot, false);
-                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
-                    _lastEngine = NVMTLBlitLastEngine::Copy;
-                    markSubRectIOSurfaceSynced(_cmdBuf, dstRoot, curSeed);
+                if (dstTex.rootTexture.subRectShadowTex) {
+                    NVMTLTexture *dstRoot = dstTex.rootTexture;
+                    const bool fullCover = (destinationOrigin.x == 0u && destinationOrigin.y == 0u &&
+                                            copyW >= dstTex.hwLayout->width && copyH >= dstTex.hwLayout->height);
+                    uint32_t curSeed = 0u;
+                    if (!fullCover && subRectIOSurfaceNeedsPull(_cmdBuf, dstRoot, &curSeed)) {
+                        NVMTLPushBuf *pPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                        [self prepareForCopyOpOnPushBuf:pPb];
+                        emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pPb, dstRoot, false);
+                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pPb);
+                        _lastEngine = NVMTLBlitLastEngine::Copy;
+                        markSubRectIOSurfaceSynced(_cmdBuf, dstRoot, curSeed);
+                    }
                 }
-            }
-            if (_lastEngine == NVMTLBlitLastEngine::Copy) {
-                NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
-                nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
-                nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, syncPb, 0u, NVMTL_STAGE_BIT_FRAGMENT);
-            } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-                nvmtl_emit_compute_barrier_scoped(
-                    _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], true, true, true, false);
-            }
+                if (_lastEngine == NVMTLBlitLastEngine::Copy) {
+                    NVMTLPushBuf *syncPb = [_cmdBuf ensurePushSpaceDwords:32u];
+                    nvmtl_emit_copy_barrier(_nvDevice.hwInfo, syncPb);
+                } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
+                    nvmtl_emit_compute_barrier_scoped(
+                        _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], true, true, true, false);
+                }
 
-            bool handled = false;
-            if (srcLinearFmt == dstLinearFmt && dfi.rt_format != 0u && !overlappingSelf) {
-                handled = true;
-                for (uint32_t z = 0u; z < totalSlices && handled; ++z) {
-                    handled = emitSubRectPointCopyPass(_nvDevice,
-                                                       _cmdBuf,
-                                                       srcTex,
-                                                       srcLvl,
-                                                       srcBaseSlice + z,
-                                                       static_cast<uint32_t>(sourceOrigin.x),
-                                                       static_cast<uint32_t>(sourceOrigin.y),
-                                                       dstTex,
-                                                       dstLvl,
-                                                       dstBaseSlice + z,
-                                                       static_cast<uint32_t>(destinationOrigin.x),
-                                                       static_cast<uint32_t>(destinationOrigin.y),
-                                                       copyW,
-                                                       copyH);
-                }
-                if (handled) {
-                    nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
-                    _lastEngine = NVMTLBlitLastEngine::Graphics;
-                }
-            } else {
-                // Overlapping self-copy or cross-format same-bpp copy: stage through uncompressed VRAM.
-                NVMTLTexture *stSrc = srcTex.isCompressedVram
-                                          ? allocUncompressedStaging2D(_nvDevice, _cmdBuf, srcLinearFmt, copyW, copyH)
-                                          : nil;
-                NVMTLTexture *stDst = dstTex.isCompressedVram
-                                          ? allocUncompressedStaging2D(_nvDevice, _cmdBuf, dstLinearFmt, copyW, copyH)
-                                          : nil;
-                if ((!srcTex.isCompressedVram || stSrc) && (!dstTex.isCompressedVram || stDst)) {
+                if (srcLinearFmt == dstLinearFmt && dfi.rt_format != 0u && !overlappingSelf) {
                     handled = true;
-                    const bool reverseSlices = (overlappingSelf && srcBaseSlice < dstBaseSlice);
-                    for (uint32_t zi = 0u; zi < totalSlices && handled; ++zi) {
-                        const uint32_t z = reverseSlices ? (totalSlices - 1u - zi) : zi;
-                        if (stSrc) {
-                            handled = emitSubRectPointCopyPass(_nvDevice,
-                                                               _cmdBuf,
-                                                               srcTex,
-                                                               srcLvl,
-                                                               srcBaseSlice + z,
-                                                               static_cast<uint32_t>(sourceOrigin.x),
-                                                               static_cast<uint32_t>(sourceOrigin.y),
-                                                               stSrc,
-                                                               0u,
-                                                               0u,
-                                                               0u,
-                                                               0u,
-                                                               copyW,
-                                                               copyH);
-                            if (!handled) {
-                                break;
+                    for (uint32_t z = 0u; z < totalSlices && handled; ++z) {
+                        handled = emitSubRectPointCopyPass(_nvDevice,
+                                                           _cmdBuf,
+                                                           srcTex,
+                                                           srcLvl,
+                                                           srcBaseSlice + z,
+                                                           static_cast<uint32_t>(sourceOrigin.x),
+                                                           static_cast<uint32_t>(sourceOrigin.y),
+                                                           dstTex,
+                                                           dstLvl,
+                                                           dstBaseSlice + z,
+                                                           static_cast<uint32_t>(destinationOrigin.x),
+                                                           static_cast<uint32_t>(destinationOrigin.y),
+                                                           copyW,
+                                                           copyH);
+                    }
+                    if (handled) {
+                        nvmtl_emit_render_to_copy_barrier(
+                            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], false);
+                        _lastEngine = NVMTLBlitLastEngine::Graphics;
+                    }
+                } else {
+                    // Overlapping self-copy or cross-format same-bpp copy: stage through distinct uncompressed VRAM.
+                    NVMTLTexture *stSrc = srcTex.isCompressedVram
+                                              ? allocUncompressedStaging2D(_nvDevice, _cmdBuf, srcLinearFmt, copyW, copyH)
+                                              : nil;
+                    NVMTLTexture *stDst =
+                        dstTex.isCompressedVram
+                            ? allocUncompressedStaging2D(_nvDevice, _cmdBuf, dstLinearFmt, copyW, copyH, stSrc)
+                            : nil;
+                    if ((!srcTex.isCompressedVram || stSrc) && (!dstTex.isCompressedVram || stDst)) {
+                        handled = true;
+                        const bool reverseSlices = (overlappingSelf && srcBaseSlice < dstBaseSlice);
+                        for (uint32_t zi = 0u; zi < totalSlices && handled; ++zi) {
+                            const uint32_t z = reverseSlices ? (totalSlices - 1u - zi) : zi;
+                            if (stSrc) {
+                                handled = emitSubRectPointCopyPass(_nvDevice,
+                                                                   _cmdBuf,
+                                                                   srcTex,
+                                                                   srcLvl,
+                                                                   srcBaseSlice + z,
+                                                                   static_cast<uint32_t>(sourceOrigin.x),
+                                                                   static_cast<uint32_t>(sourceOrigin.y),
+                                                                   stSrc,
+                                                                   0u,
+                                                                   0u,
+                                                                   0u,
+                                                                   0u,
+                                                                   copyW,
+                                                                   copyH);
+                                if (!handled) {
+                                    break;
+                                }
+                                nvmtl_emit_render_to_copy_barrier(
+                                    _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], false);
                             }
-                            nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+                            NVMTLCopySurface s {};
+                            s.is_buffer = false;
+                            s.gpu_va = stSrc ? stSrc.textureGpuVa : srcTex.textureGpuVa;
+                            s.layout = stSrc ? stSrc.hwLayout : srcTex.hwLayout;
+                            s.mip_level = stSrc ? 0u : srcLvl;
+                            s.slice = stSrc ? 0u : (srcBaseSlice + z);
+                            s.x = stSrc ? 0u : static_cast<uint32_t>(sourceOrigin.x);
+                            s.y = stSrc ? 0u : static_cast<uint32_t>(sourceOrigin.y);
+                            s.aspect = toHwCopyAspect(options);
+
+                            NVMTLCopySurface d {};
+                            d.is_buffer = false;
+                            d.gpu_va = stDst ? stDst.textureGpuVa : dstTex.textureGpuVa;
+                            d.layout = stDst ? stDst.hwLayout : dstTex.hwLayout;
+                            d.mip_level = stDst ? 0u : dstLvl;
+                            d.slice = stDst ? 0u : (dstBaseSlice + z);
+                            d.x = stDst ? 0u : static_cast<uint32_t>(destinationOrigin.x);
+                            d.y = stDst ? 0u : static_cast<uint32_t>(destinationOrigin.y);
+                            d.aspect = s.aspect;
+
+                            NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
+                            nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
+                            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
+                            if (stDst) {
+                                handled = emitSubRectPointCopyPass(_nvDevice,
+                                                                   _cmdBuf,
+                                                                   stDst,
+                                                                   0u,
+                                                                   0u,
+                                                                   0u,
+                                                                   0u,
+                                                                   dstTex,
+                                                                   dstLvl,
+                                                                   dstBaseSlice + z,
+                                                                   static_cast<uint32_t>(destinationOrigin.x),
+                                                                   static_cast<uint32_t>(destinationOrigin.y),
+                                                                   copyW,
+                                                                   copyH);
+                                if (!handled) {
+                                    break;
+                                }
+                                nvmtl_emit_render_to_copy_barrier(
+                                    _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], false);
+                            }
                         }
-                        NVMTLCopySurface s {};
-                        s.is_buffer = false;
-                        s.gpu_va = stSrc ? stSrc.textureGpuVa : srcTex.textureGpuVa;
-                        s.layout = stSrc ? stSrc.hwLayout : srcTex.hwLayout;
-                        s.mip_level = stSrc ? 0u : srcLvl;
-                        s.slice = stSrc ? 0u : (srcBaseSlice + z);
-                        s.x = stSrc ? 0u : static_cast<uint32_t>(sourceOrigin.x);
-                        s.y = stSrc ? 0u : static_cast<uint32_t>(sourceOrigin.y);
-                        s.aspect = toHwCopyAspect(options);
-
-                        NVMTLCopySurface d {};
-                        d.is_buffer = false;
-                        d.gpu_va = stDst ? stDst.textureGpuVa : dstTex.textureGpuVa;
-                        d.layout = stDst ? stDst.hwLayout : dstTex.hwLayout;
-                        d.mip_level = stDst ? 0u : dstLvl;
-                        d.slice = stDst ? 0u : (dstBaseSlice + z);
-                        d.x = stDst ? 0u : static_cast<uint32_t>(destinationOrigin.x);
-                        d.y = stDst ? 0u : static_cast<uint32_t>(destinationOrigin.y);
-                        d.aspect = s.aspect;
-
-                        NVMTLPushBuf *cPb = [_cmdBuf ensurePushSpaceDwords:96u];
-                        nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, copyW, copyH, 1u);
-                        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, cPb);
-                        if (stDst) {
-                            nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, cPb, 0u, NVMTL_STAGE_BIT_FRAGMENT);
-                            handled = emitSubRectPointCopyPass(_nvDevice,
-                                                               _cmdBuf,
-                                                               stDst,
-                                                               0u,
-                                                               0u,
-                                                               0u,
-                                                               0u,
-                                                               dstTex,
-                                                               dstLvl,
-                                                               dstBaseSlice + z,
-                                                               static_cast<uint32_t>(destinationOrigin.x),
-                                                               static_cast<uint32_t>(destinationOrigin.y),
-                                                               copyW,
-                                                               copyH);
-                            nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+                        if (handled) {
+                            _lastEngine = stDst ? NVMTLBlitLastEngine::Graphics : NVMTLBlitLastEngine::Copy;
                         }
                     }
-                    _lastEngine = stDst ? NVMTLBlitLastEngine::Graphics : NVMTLBlitLastEngine::Copy;
                 }
             }
             if (handled) {
@@ -10757,7 +10790,8 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                     nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
                     emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, wbPb, dstRoot, true);
                     nvmtl_emit_copy_barrier(_nvDevice.hwInfo, wbPb);
-                    markSubRectIOSurfaceSynced(_cmdBuf, dstRoot, dstRoot.surfaceRef ? IOSurfaceGetSeed(dstRoot.surfaceRef) : 0u);
+                    markSubRectIOSurfaceSynced(
+                        _cmdBuf, dstRoot, dstRoot.surfaceRef ? IOSurfaceGetSeed(dstRoot.surfaceRef) : 0u);
                 } else if (dstTex.rootTexture.surfaceRef) {
                     [_cmdBuf invalidateSubRectBackingForRoot:dstTex.rootTexture];
                 }
@@ -10780,15 +10814,19 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                                               false,
                                               xrFlags);
                         }
-                        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+                        nvmtl_emit_render_to_copy_barrier(
+                            _nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u], false);
                         dstTex.rootTexture.xrShadowValid = YES;
                         _lastEngine = NVMTLBlitLastEngine::Graphics;
                     } else {
                         dstTex.rootTexture.xrShadowValid = NO;
                     }
                 }
-                return;
+            } else {
+                // Never fall through to raw Copy Engine on SM < 100 compressed color.
+                [_cmdBuf markPushBufferError];
             }
+            return;
         }
     }
     {

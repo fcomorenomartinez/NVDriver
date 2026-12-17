@@ -320,7 +320,8 @@ struct NVMTLGpuSlabAlloc {
                                                          width:(uint32_t)width
                                                         height:(uint32_t)height
                                                    sampleCount:(uint32_t)sampleCount
-                                                   textureType:(MTLTextureType)textureType NS_RETURNS_RETAINED;
+                                                   textureType:(MTLTextureType)textureType
+                                              needRenderTarget:(BOOL)needRenderTarget NS_RETURNS_RETAINED;
 - (nullable NVMTLTexture *)acquireExactCopyStagingTextureWithFormat:(MTLPixelFormat)format
                                                               width:(uint32_t)width
                                                              height:(uint32_t)height
@@ -1341,6 +1342,10 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (nullable NVMTLTexture *)acquireCopyStagingTextureForSource:(NVMTLTexture *)srcTex
                                                         width:(uint32_t)width
                                                        height:(uint32_t)height;
+- (nullable NVMTLTexture *)acquireRenderCopyStagingTextureWithFormat:(MTLPixelFormat)format
+                                                               width:(uint32_t)width
+                                                              height:(uint32_t)height
+                                                           excluding:(nullable NVMTLTexture *)excluded;
 - (nullable NVMTLTexture *)acquireExactCopyStagingTextureForSource:(NVMTLTexture *)srcTex
                                                              width:(uint32_t)width
                                                             height:(uint32_t)height

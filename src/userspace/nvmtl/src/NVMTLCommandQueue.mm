@@ -1246,7 +1246,8 @@ static inline bool nvmtlIsXrPixelFormatQueue(MTLPixelFormat fmt) {
                                                                  width:width
                                                                 height:effH
                                                            sampleCount:sc
-                                                           textureType:ttype];
+                                                           textureType:ttype
+                                                      needRenderTarget:NO];
     if (!tex) {
         // Bucket 2D staging dimensions to 64px multiples so smooth window resize hits the pool.
         const uint32_t allocW = (ttype == MTLTextureType2D) ? ((width + 63u) & ~63u) : width;
@@ -1263,6 +1264,52 @@ static inline bool nvmtlIsXrPixelFormatQueue(MTLPixelFormat fmt) {
         desc.storageMode = MTLStorageModePrivate;
         // PixelFormatView guarantees uncompressed block-linear VRAM so Copy Engine never touches CBC metadata.
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> raw = [_nvDevice newTextureWithDescriptor:desc];
+        if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
+            return nil;
+        }
+        tex = static_cast<NVMTLTexture *>(raw);
+    }
+    if (!_copyStagingTexs) {
+        _copyStagingTexs = [[NSMutableArray alloc] initWithCapacity:2];
+    }
+    [_copyStagingTexs addObject:tex];
+    [self trackResource:tex access:kNVMTLResAccessReadWrite];
+    return tex;
+}
+
+- (nullable NVMTLTexture *)acquireRenderCopyStagingTextureWithFormat:(MTLPixelFormat)format
+                                                               width:(uint32_t)width
+                                                              height:(uint32_t)height
+                                                           excluding:(nullable NVMTLTexture *)excluded {
+    if (!_nvDevice || width == 0u || height == 0u) {
+        return nil;
+    }
+    const uint64_t maxW = static_cast<uint64_t>(width) * 2ull;
+    const uint64_t maxH = static_cast<uint64_t>(height) * 2ull;
+    for (NVMTLTexture *cand in _copyStagingTexs) {
+        if (cand != excluded && cand.pixelFormat == format && cand.sampleCount == 1u &&
+            cand.textureType == MTLTextureType2D && cand.mipmapLevelCount == 1u && !cand.isCompressedVram &&
+            (cand.usage & MTLTextureUsageRenderTarget) != 0u &&
+            cand.width >= width && cand.height >= height && cand.width <= maxW && cand.height <= maxH) {
+            [self flushPendingRenderBarrierIfNeeded];
+            return cand;
+        }
+    }
+    NVMTLTexture *tex = [_nvDevice acquireCopyStagingTextureWithFormat:format
+                                                                 width:width
+                                                                height:height
+                                                           sampleCount:1u
+                                                           textureType:MTLTextureType2D
+                                                      needRenderTarget:YES];
+    if (!tex) {
+        const uint32_t allocW = (width + 63u) & ~63u;
+        const uint32_t allocH = (height + 63u) & ~63u;
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:allocW height:allocH mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        // PixelFormatView guarantees canUseCompressedVramTexture() returns NO (uncompressed block-linear VRAM).
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
         id<MTLTexture> raw = [_nvDevice newTextureWithDescriptor:desc];
         if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
             return nil;

@@ -1205,6 +1205,27 @@ extern "C" Class _Nullable gNVMTLCbClass = Nil;
     if (!nvmtl_device_info_from_desc(&airDesc, chip.c_str(), &_hwInfo))
         return nil;
 
+    // Clear-only ZCULL remains opt-in (NVMTL_ZCULL=1) until verified across concurrent post-reboot channels.
+    if (const char *zcEnv = getenv("NVMTL_ZCULL"); zcEnv != nullptr && zcEnv[0] == '1' &&
+        _acceleratorPort != IO_OBJECT_NULL) {
+        CFTypeRef zcVal = copyIORegProperty(_acceleratorPort, CFSTR("NVZcullInfo"));
+        if (zcVal) {
+            if (CFGetTypeID(zcVal) == CFDataGetTypeID() &&
+                CFDataGetLength(static_cast<CFDataRef>(zcVal)) >= static_cast<CFIndex>(10u * sizeof(uint32_t))) {
+                uint32_t words[10] {};
+                memcpy(words, CFDataGetBytePtr(static_cast<CFDataRef>(zcVal)), sizeof(words));
+                if (words[2] > 0u && words[3] > 0u && words[7] >= 1u && words[7] <= 16u &&
+                    words[8] > 0u && words[9] > 0u) {
+                    memcpy(_hwInfo.zcull_info, words, sizeof(words));
+                    _hwInfo.zcull_info[10] = 0u;
+                    _hwInfo.zcull_info[11] = 0u;
+                    _hwInfo.has_zcull_info = true;
+                }
+            }
+            CFRelease(zcVal);
+        }
+    }
+
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
         // MTLIOAccelDevice::lazyInitialize zeroes _segmentByteThreshold; set a real working-set
@@ -3095,7 +3116,8 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
                                                          width:(uint32_t)width
                                                         height:(uint32_t)height
                                                    sampleCount:(uint32_t)sampleCount
-                                                   textureType:(MTLTextureType)textureType {
+                                                   textureType:(MTLTextureType)textureType
+                                              needRenderTarget:(BOOL)needRenderTarget {
     std::vector<NVMTLTexture *> evicted;
     NVMTLTexture *found = nil;
     {
@@ -3111,6 +3133,7 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
             NVMTLTexture *tex = _freeCopyStagingTexs[i];
             if (tex.pixelFormat == format && tex.sampleCount == sampleCount && tex.textureType == textureType &&
                 tex.mipmapLevelCount == 1u && !tex.isCompressedVram &&
+                (!needRenderTarget || (tex.usage & MTLTextureUsageRenderTarget) != 0u) &&
                 tex.width >= width && tex.height >= height && tex.width <= maxW && tex.height <= maxH) {
                 const uint64_t area = static_cast<uint64_t>(tex.width) * static_cast<uint64_t>(tex.height);
                 if (area < bestArea) {

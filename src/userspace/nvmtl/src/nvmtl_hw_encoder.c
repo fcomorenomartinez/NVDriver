@@ -42,6 +42,7 @@
 #include "nv_push_cl906f.h"
 #include "nv_push_clc86f.h"
 #include "nv_push_cl9097.h"
+#include "nv_push_cl9297.h"
 #include "nv_push_cla097.h"
 #include "nv_push_cl90b5.h"
 #include "nv_push_cl90c0.h"
@@ -73,6 +74,27 @@
 #ifndef SUBC_NVCBC0
 #define SUBC_NVCBC0 SUBC_NV90C0
 #endif
+#ifndef SUBC_NV9297
+#define SUBC_NV9297 SUBC_NV9097
+#endif
+
+static bool nvmtl_pipe_format_to_zcull_format(enum pipe_format pf, uint32_t *out_fmt) {
+    switch (pf) {
+    case PIPE_FORMAT_Z32_FLOAT:
+    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+        *out_fmt = NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_ZF32_1;
+        return true;
+    case PIPE_FORMAT_Z16_UNORM:
+    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+    case PIPE_FORMAT_Z24X8_UNORM:
+    case PIPE_FORMAT_X8Z24_UNORM:
+    case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+        *out_fmt = NV9097_SET_ZCULL_DIR_FORMAT_ZFORMAT_FP;
+        return true;
+    default:
+        return false;
+    }
+}
 
 #define NVMTL_CLS_TURING_3D 0xc597u
 #define NVMTL_CLS_AMPERE_B_3D 0xc797u
@@ -1097,6 +1119,93 @@ bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, 
         }
     } else {
         P_IMMD(&p, NV9097, SET_ZT_SELECT, 0u);
+    }
+
+    if (dev->has_zcull_info) {
+        push_end(pb, &p);
+        if (!push_begin(pb, 64u, &p)) {
+            return false;
+        }
+        uint32_t zcull_zfmt = 0u;
+        const uint32_t zc_w = ds->clear_width ? ds->clear_width : rp->render_width;
+        const uint32_t zc_h = ds->clear_height ? ds->clear_height : rp->render_height;
+        bool emit_zcull = (ds->has_depth && !ds->has_stencil && ds->layout && ds->gpu_va != 0u &&
+                           ds->depth_load_action == NVMTL_LOAD_CLEAR && layer_count == 1u && rp->sample_count <= 1u &&
+                           zc_w > 0u && zc_h > 0u &&
+                           nvmtl_pipe_format_to_zcull_format((enum pipe_format)ds->layout->pipe_format, &zcull_zfmt));
+        struct nil_zcull zc;
+        memset(&zc, 0, sizeof(zc));
+        if (emit_zcull) {
+            struct nv_zcull_device_info zdev;
+            memcpy(&zdev, dev->zcull_info, sizeof(zdev));
+            zc = nil_zcull_new(&zdev, 0u, 0u, zc_w, zc_h);
+            if (zc.aliquot_count == 0u || zc.subregion_count == 0u || zc.subregion_count > 16u) {
+                emit_zcull = false;
+            }
+        }
+        if (emit_zcull) {
+            P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0u);
+            P_MTHD(&p, NV9097, SET_ZCULL_REGION_LOCATION);
+            P_NV9097_SET_ZCULL_REGION_LOCATION(&p, {.start_aliquot = 0u, .aliquot_count = zc.aliquot_count});
+            P_NV9097_SET_ZCULL_REGION_ALIQUOTS(&p, zc.aliquot_count);
+
+            // Clear-only single-pass ZCULL: never LOAD/STORE backing storage.
+            P_MTHD(&p, NV9097, SET_ZCULL_STORAGE_A);
+            P_NV9097_SET_ZCULL_STORAGE_A(&p, 0u);
+            P_NV9097_SET_ZCULL_STORAGE_B(&p, 0u);
+            P_NV9097_SET_ZCULL_STORAGE_C(&p, 0u);
+            P_NV9097_SET_ZCULL_STORAGE_D(&p, 0u);
+
+            P_IMMD(&p, NV9097, SET_ZCULL_REGION_FORMAT, TYPE_Z_4X4);
+
+            P_MTHD(&p, NV9097, SET_ZCULL_REGION_SIZE_A);
+            P_NV9097_SET_ZCULL_REGION_SIZE_A(&p, zc.width);
+            P_NV9097_SET_ZCULL_REGION_SIZE_B(&p, zc.height);
+            P_NV9097_SET_ZCULL_REGION_SIZE_C(&p, 1u);
+            P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_C(&p, 0u);
+
+            P_MTHD(&p, NV9097, SET_ZCULL_REGION_PIXEL_OFFSET_A);
+            P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_A(&p, zc.x);
+            P_NV9097_SET_ZCULL_REGION_PIXEL_OFFSET_B(&p, zc.y);
+
+            P_IMMD(&p,
+                   NV9297,
+                   SET_ZCULL_SUBREGION,
+                   {.enable = true, .normalized_aliquots = zc.normalized_aliquots});
+
+            P_IMMD(&p,
+                   NV9097,
+                   SET_ZCULL_CRITERION,
+                   {.sfunc = SFUNC_NEVER, .no_invalidate = false, .force_match = false, .sref = 0u, .smask = 0u});
+
+            P_IMMD(&p, NV9097, SET_ZCULL_DIR_FORMAT, {.zdir = ZDIR_LESS, .zformat = zcull_zfmt});
+
+            P_0INC(&p, NV9297, SET_ZCULL_SUBREGION_ALLOCATION);
+            for (uint32_t i = 0u; i < zc.subregion_count; ++i) {
+                nv_push_val(&p, NV9297_SET_ZCULL_SUBREGION_ALLOCATION, zc.subregions[i]);
+            }
+
+            P_IMMD(&p, NV9297, ASSIGN_ZCULL_SUBREGIONS, zc.subregion_algorithm);
+            P_IMMD(&p, NV9297, SET_ZCULL_SUBREGION_REPORT_TYPE, {.enable = true, .type = TYPE_DEPTH_TEST});
+
+            P_IMMD(&p, NV9097, SET_Z_CLEAR_VALUE, float_bits(ds->clear_depth));
+            P_IMMD(&p,
+                   NV9097,
+                   CLEAR_ZCULL_REGION,
+                   {
+                       .z_enable = true,
+                       .stencil_enable = false,
+                       .use_clear_rect = false,
+                       .use_rt_array_index = false,
+                       .make_conservative = true,
+                   });
+        } else {
+            P_IMMD(&p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3fu);
+        }
+        push_end(pb, &p);
+        if (!push_begin(pb, 24u, &p)) {
+            return false;
+        }
     }
 
     bool any_clear = false;

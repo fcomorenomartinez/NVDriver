@@ -204,6 +204,8 @@ typedef struct NVMTLDeviceInfo {
     uint64_t vram_bytes;
     char chip_name[64];
     uint64_t nv_dev_raw[40];
+    bool has_zcull_info;
+    uint32_t zcull_info[12]; // Matches struct nv_zcull_device_info layout (first 10 words from GSP-RM)
 } NVMTLDeviceInfo;
 
 #define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
