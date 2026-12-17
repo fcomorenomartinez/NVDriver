@@ -5,6 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
+#include <kern/clock.h>
 #include <string.h>
 #include <sys/proc.h>
 #include <IOKit/IOLib.h>
@@ -120,7 +121,22 @@ void NVDADisplayFramebuffer::stopControllers() {
     _panel.publishHandler(this);
 }
 
+void NVDADisplayFramebuffer::hpdHoldTrampoline(thread_call_param_t p0, thread_call_param_t) {
+    auto *fb = static_cast<NVDADisplayFramebuffer *>(p0);
+    if (!fb->_stopping) {
+        refreshDisplays(fb->_adapter, 0, nullptr, "hpdhold");
+    }
+    fb->release();
+}
+
 void NVDADisplayFramebuffer::stop(IOService *provider) {
+    if (_hpdCall != nullptr) {
+        if (thread_call_cancel(_hpdCall)) {
+            release();
+        }
+        thread_call_free(_hpdCall);
+        _hpdCall = nullptr;
+    }
     stopControllers();
     super::stop(provider);
     fFrameBuffer = nullptr;
@@ -168,6 +184,50 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
         return;
+    }
+    // NV-037: an HDMI sink can drop HPD for ~2 s while it re-handshakes after the first modeset.
+    // Reporting that as an unplug makes WindowServer rebuild every display twice. Hold the
+    // disconnect briefly; if the same sink returns, replay its mode on this head only.
+    bool replayAfterHold = false;
+    // NV-039: only right after this head was retimed; a later unplug is reported at once.
+    bool recentRetime = false;
+    if (const uint64_t at = _head.lastRetimeAt()) {
+        uint64_t window = 0;
+        clock_interval_to_absolutetime_interval(kHpdHoldWindowMs, kMillisecondScale, &window);
+        recentRetime = mach_absolute_time() - at < window;
+    }
+    if (notifyListeners && !snap->connected && _topology.connected() && !_panel.internal() &&
+        _topology.signalFormat() == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS && (_hpdHeld || recentRetime)) {
+        if (!_hpdHeld) {
+            if (_hpdCall == nullptr) {
+                _hpdCall = thread_call_allocate(hpdHoldTrampoline, this);
+            }
+            if (_hpdCall != nullptr) {
+                _hpdHeld = true;
+                clock_interval_to_deadline(kHpdHoldMs, kMillisecondScale, &_hpdUntil);
+                retain();
+                if (thread_call_enter_delayed(_hpdCall, _hpdUntil)) {
+                    release();
+                }
+                IOLog("NV037 h=%u hpd hold dpy=%x src=%s\n", _headIndex, (unsigned)_topology.displayHandle(), source);
+                IOFree(snap, sizeof(*snap));
+                return;
+            }
+        } else if (mach_absolute_time() < _hpdUntil) {
+            IOFree(snap, sizeof(*snap));
+            return;
+        } else {
+            _hpdHeld = false;
+            IOLog("NV037 h=%u hpd hold expired, applying unplug\n", _headIndex);
+        }
+    } else if (_hpdHeld && snap->connected) {
+        _hpdHeld = false;
+        if (_hpdCall != nullptr && thread_call_cancel(_hpdCall)) {
+            release();
+        }
+        replayAfterHold = snap->displayHandle == _topology.displayHandle();
+        IOLog("NV037 h=%u hpd back dpy=%x replay=%d\n", _headIndex, (unsigned)snap->displayHandle,
+              (int)replayAfterHold);
     }
     uint32_t brightness = 0;
     const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
@@ -248,6 +308,11 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         if (callback.proc) {
             callback.proc(callback.target, callback.ref);
         }
+    }
+    if (replayAfterHold) {
+        _head.forceFullModeset();
+        const IOReturn rc = replayHead();
+        IOLog("NV037 h=%u hpd replay rc=%x\n", _headIndex, rc);
     }
 }
 
