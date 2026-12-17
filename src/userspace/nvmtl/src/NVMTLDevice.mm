@@ -270,6 +270,57 @@ static void nvmtl_webkit_install(BOOL hasHwVp9) {
     });
 }
 
+// Work around a macOS 26 (Tahoe) QuartzCore partial-backdrop capture bug when a
+// CABackdropLayer uses a fractional scale (e.g. Dock scale=0.5 on 1x displays or
+// scale=0.25 on 2x displays). CA::OGL::capture_backdrop rounds odd dirty-rect edges
+// outward to floor(x*scale)/scale and ceil(x*scale)/scale (e.g. 539 -> 538) when
+// updating the persistent backdrop cache without expanding the preceding framebuffer
+// redraw, so the bilinear copy blends 1 px of stale foreground icon outside the update
+// rect into the blur pyramid and stamps persistent vertical streaks across the glass.
+// Setting CA_BACKDROP_SCALE (debug value index 3, reciprocal integer divisor) to 1
+// keeps backdrop captures 1:1 while preserving partial backdrop caching, idle/dirty
+// bounds, and the half-resolution blur pyramid.
+static bool nvmtl_try_set_ca_backdrop_scale_unity() {
+    void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+                      RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    if (!qc) {
+        return false;
+    }
+    constexpr uint32_t kCADebugValueBackdropScale = 3u;
+    auto getVal = reinterpret_cast<float (*)(uint32_t)>(dlsym(qc, "CAGetDebugValueFloat"));
+    auto setVal = reinterpret_cast<void (*)(uint32_t, float)>(dlsym(qc, "CASetDebugValueFloat"));
+    if (!getVal || !setVal) {
+        return true;
+    }
+    if (getVal(kCADebugValueBackdropScale) == 0.0f) {
+        setVal(kCADebugValueBackdropScale, 1.0f);
+    }
+    return true;
+}
+
+static void nvmtl_windowserver_configure_backdrop_scale() {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "WindowServer") != 0) {
+        return;
+    }
+    const char *env = getenv("NVMTL_BACKDROP_SCALE_WORKAROUND");
+    if (env && strcmp(env, "0") == 0) {
+        return;
+    }
+    const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (os.majorVersion != 26) {
+        return;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!nvmtl_try_set_ca_backdrop_scale_unity()) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                (void)nvmtl_try_set_ca_backdrop_scale_unity();
+            });
+        }
+    });
+}
+
 static constexpr uint32_t kTicPoolCapacity = 61440u;
 static constexpr uint32_t kTscPoolCapacity = 3840u;
 static constexpr size_t kZeroPageOffset = 0x00000000u;
@@ -1365,6 +1416,7 @@ extern "C" Class _Nullable gNVMTLCbClass = Nil;
         _statusPageBuffer = statusBuf;
         _statusPage = statusBuf.statusPagePtr;
     }
+    nvmtl_windowserver_configure_backdrop_scale();
     return self;
 }
 
