@@ -931,6 +931,203 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         return used;
     };
 
+    auto scan_root_cbuf_same_pixel_tex_mask = [](nir_shader *s, uint64_t out_mask[2]) {
+        out_mask[0] = 0ull;
+        out_mask[1] = 0ull;
+        if (!s || s->info.stage != MESA_SHADER_FRAGMENT) {
+            return;
+        }
+        auto trace_root_tex_slot = [](auto &&self, nir_def *def, uint32_t *out_slot, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            if (nir_def_instr(def)->type == nir_instr_type_alu) {
+                nir_alu_instr *alu = nir_def_as_alu(def);
+                switch (alu->op) {
+                case nir_op_mov:
+                case nir_op_u2u32:
+                case nir_op_u2u64:
+                    return alu->src[0].swizzle[0] == 0u && self(self, alu->src[0].src.ssa, out_slot, depth + 1u);
+                case nir_op_iand:
+                    for (unsigned i = 0u; i < 2u; ++i) {
+                        if (nir_src_is_const(alu->src[i].src)) {
+                            const uint64_t mask = nir_src_as_uint(alu->src[i].src);
+                            if ((mask & NV_TEXTURE_HANDLE_TIC_MASK) == NV_TEXTURE_HANDLE_TIC_MASK) {
+                                const unsigned other = 1u - i;
+                                return alu->src[other].swizzle[0] == 0u &&
+                                       self(self, alu->src[other].src.ssa, out_slot, depth + 1u);
+                            }
+                        }
+                    }
+                    return false;
+                default:
+                    return false;
+                }
+            }
+            if (nir_def_instr(def)->type != nir_instr_type_intrinsic) {
+                return false;
+            }
+            nir_intrinsic_instr *intrin = nir_def_as_intrinsic(def);
+            if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                intrin->intrinsic != nir_intrinsic_ldcx_nv &&
+                intrin->intrinsic != nir_intrinsic_load_ubo) {
+                return false;
+            }
+            if (!nir_src_is_const(intrin->src[0]) || nir_src_as_uint(intrin->src[0]) != NV_ROOT_CBUF_INDEX ||
+                !nir_src_is_const(intrin->src[1])) {
+                return false;
+            }
+            const uint64_t off64 = nir_src_as_uint(intrin->src[1]) +
+                                   static_cast<uint64_t>(nir_intrinsic_has_base(intrin) ? nir_intrinsic_base(intrin) : 0);
+            if (off64 < NV_ROOT_CBUF_TEXTURES_OFFSET || ((off64 - NV_ROOT_CBUF_TEXTURES_OFFSET) & 3ull) != 0ull) {
+                return false;
+            }
+            const uint64_t slot = (off64 - NV_ROOT_CBUF_TEXTURES_OFFSET) >> 2;
+            if (slot >= NV_ROOT_CBUF_MAX_TEXTURES) {
+                return false;
+            }
+            *out_slot = static_cast<uint32_t>(slot);
+            return true;
+        };
+        auto is_frag_coord_float_comp = [](auto &&self, nir_def *def, unsigned comp, unsigned want_comp, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            const nir_scalar sc = nir_scalar_resolved(def, comp);
+            if (nir_scalar_is_alu(sc)) {
+                nir_alu_instr *alu = nir_def_as_alu(sc.def);
+                switch (alu->op) {
+                case nir_op_mov:
+                case nir_op_ftrunc:
+                case nir_op_ffloor:
+                case nir_op_f2f32: {
+                    const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                    return self(self, src.def, src.comp, want_comp, depth + 1u);
+                }
+                default:
+                    return false;
+                }
+            }
+            if (nir_def_instr(sc.def)->type != nir_instr_type_intrinsic) {
+                return false;
+            }
+            nir_intrinsic_instr *intrin = nir_def_as_intrinsic(sc.def);
+            if (intrin->intrinsic == nir_intrinsic_load_frag_coord) {
+                return sc.comp == want_comp;
+            }
+            if (intrin->intrinsic == nir_intrinsic_load_deref) {
+                nir_deref_instr *d = nir_src_as_deref(intrin->src[0]);
+                return d && d->deref_type == nir_deref_type_var && d->var &&
+                       d->var->data.mode == nir_var_shader_in &&
+                       d->var->data.location == VARYING_SLOT_POS &&
+                       (sc.comp + d->var->data.location_frac) == want_comp;
+            }
+            if (intrin->intrinsic == nir_intrinsic_load_input ||
+                intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
+                return nir_intrinsic_has_io_semantics(intrin) &&
+                       nir_intrinsic_io_semantics(intrin).location == VARYING_SLOT_POS &&
+                       (sc.comp + (nir_intrinsic_has_component(intrin) ? nir_intrinsic_component(intrin) : 0u)) == want_comp;
+            }
+            return false;
+        };
+        auto is_frag_coord_int_comp = [&](auto &&self, nir_def *def, unsigned comp, unsigned want_comp, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            const nir_scalar sc = nir_scalar_resolved(def, comp);
+            if (!nir_scalar_is_alu(sc)) {
+                return false;
+            }
+            nir_alu_instr *alu = nir_def_as_alu(sc.def);
+            switch (alu->op) {
+            case nir_op_mov:
+            case nir_op_u2u32:
+            case nir_op_i2i32:
+            case nir_op_u2u64:
+            case nir_op_i2i64: {
+                const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                return self(self, src.def, src.comp, want_comp, depth + 1u);
+            }
+            case nir_op_f2u32:
+            case nir_op_f2i32: {
+                const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                return is_frag_coord_float_comp(is_frag_coord_float_comp, src.def, src.comp, want_comp, depth + 1u);
+            }
+            default:
+                return false;
+            }
+        };
+
+        uint64_t seen_same[2] = {0ull, 0ull};
+        uint64_t disq[2] = {0ull, 0ull};
+        nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_call) {
+                        return;
+                    }
+                    if (instr->type == nir_instr_type_tex) {
+                        nir_tex_instr *tex = nir_instr_as_tex(instr);
+                        if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+                            tex->op == nir_texop_texture_samples || tex->op == nir_texop_samples_identical ||
+                            tex->op == nir_texop_lod) {
+                            continue;
+                        }
+                        const int h_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+                        uint32_t slot = 0u;
+                        if (h_idx < 0 || !trace_root_tex_slot(trace_root_tex_slot, tex->src[h_idx].src.ssa, &slot, 0u)) {
+                            return;
+                        }
+                        bool ok = (tex->op == nir_texop_txf &&
+                                   tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                                   !tex->is_array &&
+                                   !tex->is_shadow);
+                        bool has_coord = false;
+                        for (unsigned si = 0u; si < tex->num_srcs && ok; ++si) {
+                            const nir_tex_src &ts = tex->src[si];
+                            if (ts.src_type == nir_tex_src_texture_handle) {
+                                continue;
+                            } else if (ts.src_type == nir_tex_src_coord) {
+                                has_coord = true;
+                                nir_def *cd = ts.src.ssa;
+                                ok = (cd->num_components == 2u &&
+                                      is_frag_coord_int_comp(is_frag_coord_int_comp, cd, 0u, 0u, 0u) &&
+                                      is_frag_coord_int_comp(is_frag_coord_int_comp, cd, 1u, 1u, 0u));
+                            } else if (ts.src_type == nir_tex_src_lod) {
+                                ok = (nir_src_is_const(ts.src) && nir_src_as_uint(ts.src) == 0u);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if (ok && has_coord) {
+                            seen_same[slot >> 6] |= (1ull << (slot & 63u));
+                        } else {
+                            disq[slot >> 6] |= (1ull << (slot & 63u));
+                        }
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                        const char *iname = nir_intrinsic_infos[intrin->intrinsic].name;
+                        if (iname && std::strstr(iname, "image") &&
+                            !std::strstr(iname, "size") &&
+                            !std::strstr(iname, "samples") &&
+                            !std::strstr(iname, "levels")) {
+                            uint32_t slot = 0u;
+                            if (std::strncmp(iname, "bindless_image_", 15) == 0 &&
+                                nir_intrinsic_infos[intrin->intrinsic].num_srcs > 0 &&
+                                trace_root_tex_slot(trace_root_tex_slot, intrin->src[0].ssa, &slot, 0u)) {
+                                disq[slot >> 6] |= (1ull << (slot & 63u));
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_mask[0] = seen_same[0] & ~disq[0];
+        out_mask[1] = seen_same[1] & ~disq[1];
+    };
+
     // Conservatively include every candidate that reaches NAK, including a register-pressure retry.
     bool requires_matrix = false;
     auto compile_candidate = [&](nir_shader *cand,
@@ -941,9 +1138,14 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  uint16_t *out_smem_scratch,
                                  uint32_t *out_root_buf_used = nullptr,
                                  uint32_t *stack_accesses = nullptr,
-                                 bool split_stack = false) -> struct nak_shader_bin * {
+                                 bool split_stack = false,
+                                 uint64_t *out_same_pixel_tex_mask = nullptr) -> struct nak_shader_bin * {
         if (out_root_buf_used) {
             *out_root_buf_used = 0xffffffffu;
+        }
+        if (out_same_pixel_tex_mask) {
+            out_same_pixel_tex_mask[0] = 0ull;
+            out_same_pixel_tex_mask[1] = 0ull;
         }
         if (stack_accesses) {
             *stack_accesses = 0u;
@@ -1152,6 +1354,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (out_root_buf_used) {
             *out_root_buf_used = scan_root_cbuf_used_bufs(cand);
         }
+        if (out_same_pixel_tex_mask) {
+            scan_root_cbuf_same_pixel_tex_mask(cand, out_same_pixel_tex_mask);
+        }
 
         if (cand->info.stage == MESA_SHADER_FRAGMENT) {
             bool has_live_fb_fetch = false;
@@ -1255,6 +1460,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
     uint32_t root_buf_used_mask = 0xffffffffu;
+    uint64_t same_pixel_tex_mask[2] = {0ull, 0ull};
     uint32_t stack_accesses = 0u;
     nvair::FixedCbufReads reads {};
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
@@ -1265,7 +1471,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                    &nir_dump,
                                                    &smem_scratch_per_thread,
                                                    &root_buf_used_mask,
-                                                   &stack_accesses);
+                                                   &stack_accesses,
+                                                   false,
+                                                   same_pixel_tex_mask);
     ralloc_free(nir);
 
     // Multi-generation occupancy, spill, and L1I cost model:
@@ -1322,9 +1530,18 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
             uint16_t alt_smem_scratch = 0u;
             uint32_t alt_root_buf_used = 0xffffffffu;
+            uint64_t alt_same_pixel_tex_mask[2] = {0ull, 0ull};
             nvair::FixedCbufReads alt_reads {};
-            struct nak_shader_bin *alt_bin =
-                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch, &alt_root_buf_used);
+            struct nak_shader_bin *alt_bin = compile_candidate(cand,
+                                                               tiers[ti],
+                                                               alt_reads,
+                                                               false,
+                                                               nullptr,
+                                                               &alt_smem_scratch,
+                                                               &alt_root_buf_used,
+                                                               nullptr,
+                                                               false,
+                                                               alt_same_pixel_tex_mask);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
@@ -1363,6 +1580,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 reads = alt_reads;
                 smem_scratch_per_thread = alt_smem_scratch;
                 root_buf_used_mask = alt_root_buf_used;
+                same_pixel_tex_mask[0] = alt_same_pixel_tex_mask[0];
+                same_pixel_tex_mask[1] = alt_same_pixel_tex_mask[1];
             } else {
                 nak_shader_bin_destroy(alt_bin);
             }
@@ -1403,6 +1622,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 uint32_t split_accesses = 0u;
                 uint16_t split_frame = 0u;
                 uint32_t split_root_buf_used = 0xffffffffu;
+                uint64_t split_same_pixel_tex_mask[2] = {0ull, 0ull};
                 nvair::FixedCbufReads split_reads {};
                 nak_shader_bin *alt = compile_candidate(split_cand,
                                                         primary_pol,
@@ -1412,7 +1632,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                         &split_frame,
                                                         &split_root_buf_used,
                                                         &split_accesses,
-                                                        true);
+                                                        true,
+                                                        split_same_pixel_tex_mask);
                 const bool accept_split =
                     alt && split_frame && alt->info.slm_size == 0u &&
                     alt->info.num_spills_to_mem <= bin->info.num_spills_to_mem &&
@@ -1426,6 +1647,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                     reads = split_reads;
                     smem_scratch_per_thread = split_frame;
                     root_buf_used_mask = split_root_buf_used;
+                    same_pixel_tex_mask[0] = split_same_pixel_tex_mask[0];
+                    same_pixel_tex_mask[1] = split_same_pixel_tex_mask[1];
                     prefer_unsplit_single_warp = block_limited;
 #ifdef DEBUG
                     if (opts && opts->dump_nir) {
@@ -1548,6 +1771,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
     }
     refl.hw_cbuf_only_bits = only_bits;
+    refl.same_pixel_tex_mask[0] = same_pixel_tex_mask[0];
+    refl.same_pixel_tex_mask[1] = same_pixel_tex_mask[1];
     h->pub.reflection = refl;
 
     const bool store_disk_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache;

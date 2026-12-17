@@ -39,11 +39,8 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kLegacyCacheFormatVersion = 37u;
-static constexpr uint32_t kPreMatrixCacheVersion = 42u;
-static constexpr uint32_t kMatrixCacheVersion = 43u;
-static constexpr uint32_t kCacheFormatVersion = 44u;
-static constexpr uint32_t kDiskCacheVersion = 109u;
+static constexpr uint32_t kCacheFormatVersion = 45u;
+static constexpr uint32_t kDiskCacheVersion = 110u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -290,7 +287,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     out_rec.num_control_barriers = hdr.num_control_barriers;
     out_rec.max_warps_per_sm = hdr.max_warps_per_sm;
     out_rec.num_instrs = hdr.num_instrs;
-    out_rec.matrix_usage = hdr.version < kMatrixCacheVersion ? NVAIR_MATRIX_UNKNOWN : hdr.matrix_usage;
+    out_rec.matrix_usage = hdr.matrix_usage;
     out_rec.num_static_cycles = hdr.num_static_cycles;
     out_rec.slm_size = hdr.slm_size;
     out_rec.crs_size = hdr.crs_size;
@@ -314,13 +311,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     std::memcpy(out_rec.sph, hdr.sph, sizeof(out_rec.sph));
     std::memcpy(out_rec.gs_sph, hdr.gs_sph, sizeof(out_rec.gs_sph));
     out_rec.reflection = hdr.reflection;
-    // Earlier records used the limit field for a specialization hint and padding.
-    if (hdr.version < kCacheFormatVersion)
-        out_rec.reflection.max_threads_per_threadgroup = 0;
-    out_rec.prefer_unsplit_single_warp = hdr.version >= kCacheFormatVersion && hdr.prefer_unsplit_single_warp;
-    if (hdr.version == kLegacyCacheFormatVersion) {
-        out_rec.reflection.can_pair_threadgroups = 0;
-    }
+    out_rec.prefer_unsplit_single_warp = hdr.prefer_unsplit_single_warp != 0;
 }
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
@@ -551,8 +542,8 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     if (std::memcmp(hdr.key, key, 32) != 0) {
         return false;
     }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+    if (hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN ||
+        hdr.reflection.max_threads_per_threadgroup > 1024u ||
         hdr.code_size == 0 ||
         hdr.code_size > (64u * 1024u * 1024u) ||
         hdr.rodata_size > (64u * 1024u * 1024u) ||
@@ -669,17 +660,14 @@ bool cache_deserialize_record(
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kCacheMagic || (hdr.version != kCacheFormatVersion &&
-                                     hdr.version != kMatrixCacheVersion &&
-                                     hdr.version != kPreMatrixCacheVersion &&
-                                     hdr.version != kLegacyCacheFormatVersion)) {
+    if (hdr.magic != kCacheMagic || hdr.version != kCacheFormatVersion) {
         return false;
     }
     if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {
         return false;
     }
-    if ((hdr.version >= kMatrixCacheVersion && hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN) ||
-        (hdr.version >= kCacheFormatVersion && hdr.reflection.max_threads_per_threadgroup > 1024u) ||
+    if (hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN ||
+        hdr.reflection.max_threads_per_threadgroup > 1024u ||
         hdr.code_size == 0 ||
         hdr.code_size > (64u * 1024u * 1024u) ||
         hdr.rodata_size > (64u * 1024u * 1024u) ||
@@ -915,7 +903,7 @@ extern "C" uint8_t nvair_blob_matrix_usage(const void *data, size_t size) {
     uint32_t magic, version;
     std::memcpy(&magic, bytes + offsetof(nvair::DiskHeader, magic), sizeof(magic));
     std::memcpy(&version, bytes + offsetof(nvair::DiskHeader, version), sizeof(version));
-    if (magic != nvair::kCacheMagic || (version != nvair::kCacheFormatVersion && version != nvair::kMatrixCacheVersion))
+    if (magic != nvair::kCacheMagic || version != nvair::kCacheFormatVersion)
         return NVAIR_MATRIX_UNKNOWN;
     return bytes[offsetof(nvair::DiskHeader, matrix_usage)];
 }

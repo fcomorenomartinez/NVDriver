@@ -1069,6 +1069,7 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) const uint64_t *meshWriteTexMask;
 @property(nonatomic, readonly) const uint64_t *vsReadTexMask;
 @property(nonatomic, readonly) const uint64_t *fsReadTexMask;
+@property(nonatomic, readonly) const uint64_t *fsSamePixelTexMask;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
 @property(nonatomic, readonly) BOOL hasStorageWrites;
@@ -1200,6 +1201,82 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                                                           MTLPipelineOption options,
                                                                           NVMTLRenderPipelineState *_Nullable pso);
 
+struct NVMTLRtSnapRect {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+};
+
+static constexpr uint32_t kNVMTLRtSnapMaxRects = 8u;
+
+static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
+                                           uint32_t *count,
+                                           bool *fullDirty,
+                                           uint32_t x0,
+                                           uint32_t y0,
+                                           uint32_t x1,
+                                           uint32_t y1,
+                                           uint32_t rtW,
+                                           uint32_t rtH) {
+    if (!rects || !count || !fullDirty || *fullDirty || rtW == 0u || rtH == 0u) {
+        return;
+    }
+    if (x1 > rtW) {
+        x1 = rtW;
+    }
+    if (y1 > rtH) {
+        y1 = rtH;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const uint64_t fullArea = static_cast<uint64_t>(rtW) * static_cast<uint64_t>(rtH);
+    const uint64_t newArea = static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+    if (newArea * 2ull >= fullArea) {
+        *fullDirty = true;
+        *count = 0u;
+        return;
+    }
+    uint32_t n = *count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        NVMTLRtSnapRect &r = rects[i];
+        if (x0 <= r.x1 && x1 >= r.x0 && y0 <= r.y1 && y1 >= r.y0) {
+            if (r.x0 < x0) x0 = r.x0;
+            if (r.y0 < y0) y0 = r.y0;
+            if (r.x1 > x1) x1 = r.x1;
+            if (r.y1 > y1) y1 = r.y1;
+            r = rects[n - 1u];
+            --n;
+            i = UINT32_MAX; // re-check merged rect against remaining entries
+        }
+    }
+    if (n < kNVMTLRtSnapMaxRects) {
+        rects[n++] = {x0, y0, x1, y1};
+    } else {
+        uint32_t bx0 = x0, by0 = y0, bx1 = x1, by1 = y1;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (rects[i].x0 < bx0) bx0 = rects[i].x0;
+            if (rects[i].y0 < by0) by0 = rects[i].y0;
+            if (rects[i].x1 > bx1) bx1 = rects[i].x1;
+            if (rects[i].y1 > by1) by1 = rects[i].y1;
+        }
+        rects[0] = {bx0, by0, bx1, by1};
+        n = 1u;
+    }
+    uint64_t totalArea = 0ull;
+    for (uint32_t i = 0u; i < n; ++i) {
+        totalArea += static_cast<uint64_t>(rects[i].x1 - rects[i].x0) *
+                     static_cast<uint64_t>(rects[i].y1 - rects[i].y0);
+    }
+    if (totalArea * 2ull >= fullArea) {
+        *fullDirty = true;
+        *count = 0u;
+        return;
+    }
+    *count = n;
+}
+
 @interface NVMTLCommandQueue : MTLIOAccelCommandQueue
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) BOOL isAsyncCopyQueue;
@@ -1260,6 +1337,42 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
                                                          mipLevels:(uint32_t)mipLevels
                                                   needStorageWrite:(BOOL)needStorageWrite;
 - (void)releaseExactCopyStagingTexture:(nullable NVMTLTexture *)tex;
+- (BOOL)hasCachedRtSnapshots;
+- (nullable NVMTLTexture *)checkoutCachedRtSnapshotForEffective:(NVMTLTexture *)eff
+                                                          level:(uint32_t)lvl
+                                                          slice:(uint32_t)slice
+                                                          width:(uint32_t)w
+                                                         height:(uint32_t)h
+                                                      mipLevels:(uint32_t)mips
+                                               needStorageWrite:(BOOL)needStorageWrite
+                                                 outHasFullBase:(bool *)outHasFullBase
+                                                   outFullDirty:(bool *)outFullDirty
+                                                  outDirtyRects:(NVMTLRtSnapRect *)outRects
+                                                  outDirtyCount:(uint32_t *)outCount;
+- (void)returnCachedRtSnapshot:(NVMTLTexture *)snap
+                  forEffective:(NVMTLTexture *)eff
+                        attach:(nullable NVMTLTexture *)att
+                         level:(uint32_t)lvl
+                         slice:(uint32_t)slice
+                           rtW:(uint32_t)rtW
+                           rtH:(uint32_t)rtH
+                     mipLevels:(uint32_t)mips
+                   hasFullBase:(BOOL)hasFullBase
+                     fullDirty:(BOOL)fullDirty
+                    dirtyRects:(const NVMTLRtSnapRect *)rects
+                    dirtyCount:(uint32_t)count
+                      wroteAny:(BOOL)wroteAny;
+- (void)noteRtWriteForEffective:(NVMTLTexture *)eff
+                         attach:(nullable NVMTLTexture *)att
+                          level:(uint32_t)lvl
+                          slice:(uint32_t)slice
+                            rtW:(uint32_t)rtW
+                            rtH:(uint32_t)rtH
+                      fullDirty:(BOOL)fullDirty
+                     dirtyRects:(const NVMTLRtSnapRect *)rects
+                     dirtyCount:(uint32_t)count;
+- (void)invalidateRtSnapshotsForTexture:(nullable NVMTLTexture *)tex;
+- (void)invalidateAllRtSnapshots;
 - (void)deferFreeTicSlot:(uint32_t)slot;
 - (void)keepSampler:(nullable id<MTLSamplerState>)sampler;
 - (void)deferFreeTscSlot:(uint32_t)slot;
@@ -1305,6 +1418,9 @@ MTLRenderPipelineReflection *_Nullable NVMTLBuildRenderPipelineReflection(NVMTLD
 @interface NVMTLRenderCommandEncoder : MTLIOAccelRenderCommandEncoder
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor;
+- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
+                                    descriptor:(MTLRenderPassDescriptor *)descriptor
+                               hadEntryBarrier:(BOOL)hadEntryBarrier;
 - (nullable instancetype)initDetachedWithDevice:(NVMTLDevice *)device
                                     renderWidth:(uint32_t)renderWidth
                                    renderHeight:(uint32_t)renderHeight

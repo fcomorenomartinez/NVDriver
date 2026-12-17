@@ -341,6 +341,10 @@ typedef struct NVAirReflection {
     uint16_t max_threads_per_threadgroup;
     uint8_t hw_cbuf_only_bits;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
+    // Fragment-stage bitmask of root texture slots whose only texel reads in the shader
+    // are 2D non-array txf fetches at exact int2/uint2(frag_pos.xy) LOD 0 (no offset or
+    // untraceable handle reads), allowing barrier-synchronized in-place RT self-sampling.
+    uint64_t same_pixel_tex_mask[2];
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {

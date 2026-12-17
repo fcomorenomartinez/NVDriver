@@ -486,6 +486,41 @@ struct NVMTLTrackedResSlot {
 static constexpr uint32_t kNVMTLTrackedResCacheSize = 256u;
 static std::atomic<uint64_t> gNextBusyCbId {1ull};
 
+struct NVMTLCbRtSnapEntry {
+    __strong NVMTLTexture *snap = nil;
+    uint64_t effVa = 0ull;
+    uint64_t rootVa = 0ull;
+    uint32_t surfId = 0u;
+    uint32_t lvl = 0u;
+    uint32_t slice = 0u;
+    uint32_t rtW = 0u;
+    uint32_t rtH = 0u;
+    uint32_t snapW = 0u;
+    uint32_t snapH = 0u;
+    uint32_t mips = 1u;
+    uint32_t pixelFormat = 0u;
+    uint64_t sizeBytes = 0ull;
+    uint64_t lastUseTick = 0ull;
+    bool hasFullBase = false;
+    bool fullDirty = true;
+    bool inUse = false;
+    uint32_t dirtyCount = 0u;
+    NVMTLRtSnapRect dirtyRects[kNVMTLRtSnapMaxRects] {};
+};
+
+static inline bool nvmtlRtSnapMatchesTex(const NVMTLCbRtSnapEntry &e, NVMTLTexture *tex) {
+    if (!tex) {
+        return false;
+    }
+    const uint64_t tva = tex.textureGpuVa;
+    NVMTLTexture *root = tex.rootTexture;
+    const uint64_t rva = root.textureGpuVa;
+    const uint32_t sid = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+    return (tva != 0ull && (tva == e.effVa || tva == e.rootVa)) ||
+           (rva != 0ull && (rva == e.rootVa || rva == e.effVa)) ||
+           (sid != 0u && sid == e.surfId);
+}
+
 struct NVMTLSubRectPullEntry {
     uint64_t backingKey;
     const void *rootPtr;
@@ -546,6 +581,8 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     NSMutableArray<NVMTLBuffer *> *_transientSlabs;
     NSMutableArray<NVMTLTexture *> *_copyStagingTexs;
     NSMutableArray<NVMTLTexture *> *_freeExactStagingTexs;
+    std::vector<NVMTLCbRtSnapEntry> _rtSnapEntries;
+    uint64_t _rtSnapTick;
     uint8_t *_curSlabCpu;
     uint64_t _curSlabGpu;
     size_t _curSlabCap;
@@ -897,6 +934,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     NSMutableArray<NVMTLBuffer *> *slabs = nil;
     NSMutableArray<NVMTLTexture *> *copyStages = nil;
     NSMutableArray<NVMTLTexture *> *freeExactStages = nil;
+    std::vector<NVMTLCbRtSnapEntry> rtSnapEntries;
     std::vector<NVMTLPendingPacket> packets;
     std::vector<uint32_t> tics;
     std::vector<uint32_t> tscs;
@@ -925,6 +963,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         _copyStagingTexs = nil;
         freeExactStages = _freeExactStagingTexs;
         _freeExactStagingTexs = nil;
+        rtSnapEntries.swap(_rtSnapEntries);
         tics.swap(_deferredFreeTicSlots);
         tscs.swap(_deferredFreeTscSlots);
         retained = _retainedObjects;
@@ -1003,6 +1042,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     resSets = nil;
     [freeExactStages removeAllObjects];
     freeExactStages = nil;
+    rtSnapEntries.clear();
     if (dev) {
         if (slabs.count > 0u) {
             [dev recycleTransientSlabs:slabs];
@@ -1119,6 +1159,19 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         }
     }
 
+    // Reclaim an invalidated (fullDirty) idle cached snapshot of identical shape before pooling/allocating.
+    for (size_t i = _rtSnapEntries.size(); i > 0u; --i) {
+        const NVMTLCbRtSnapEntry &e = _rtSnapEntries[i - 1u];
+        if (!e.inUse && e.fullDirty && e.snap && e.snap.pixelFormat == fmt && e.snap.sampleCount == 1u &&
+            e.snap.textureType == ttype && e.snapW == width && e.snapH == effH && e.mips == mipLevels &&
+            (!needStorageWrite || (e.snap.usage & MTLTextureUsageShaderWrite) != 0u)) {
+            NVMTLTexture *cand = e.snap;
+            _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
+            [self trackResource:cand access:kNVMTLResAccessReadWrite];
+            return cand;
+        }
+    }
+
     NVMTLTexture *tex = [_nvDevice acquireExactCopyStagingTextureWithFormat:fmt
                                                                       width:width
                                                                      height:effH
@@ -1163,6 +1216,217 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         return;
     }
     [_freeExactStagingTexs addObject:tex];
+}
+
+- (BOOL)hasCachedRtSnapshots {
+    return !_rtSnapEntries.empty() ? YES : NO;
+}
+
+- (nullable NVMTLTexture *)checkoutCachedRtSnapshotForEffective:(NVMTLTexture *)eff
+                                                          level:(uint32_t)lvl
+                                                          slice:(uint32_t)slice
+                                                          width:(uint32_t)w
+                                                         height:(uint32_t)h
+                                                      mipLevels:(uint32_t)mips
+                                               needStorageWrite:(BOOL)needStorageWrite
+                                                 outHasFullBase:(bool *)outHasFullBase
+                                                   outFullDirty:(bool *)outFullDirty
+                                                  outDirtyRects:(NVMTLRtSnapRect *)outRects
+                                                  outDirtyCount:(uint32_t *)outCount {
+    if (!eff || eff.textureGpuVa == 0ull || _rtSnapEntries.empty()) {
+        return nil;
+    }
+    const uint64_t effVa = eff.textureGpuVa;
+    const uint32_t fmt = static_cast<uint32_t>(eff.pixelFormat);
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+        if (!e.inUse && e.snap && e.effVa == effVa && e.lvl == lvl && e.slice == slice &&
+            e.rtW == w && e.rtH == h && e.snapW == w && e.snapH == h &&
+            e.mips == mips && e.pixelFormat == fmt &&
+            (!needStorageWrite || (e.snap.usage & MTLTextureUsageShaderWrite) != 0u)) {
+            e.inUse = true;
+            e.lastUseTick = ++_rtSnapTick;
+            if (outHasFullBase) *outHasFullBase = e.hasFullBase;
+            if (outFullDirty) *outFullDirty = e.fullDirty;
+            if (outRects && outCount) {
+                const uint32_t n = std::min<uint32_t>(e.dirtyCount, kNVMTLRtSnapMaxRects);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    outRects[i] = e.dirtyRects[i];
+                }
+                *outCount = n;
+            }
+            [self trackResource:e.snap access:kNVMTLResAccessReadWrite];
+            return e.snap;
+        }
+    }
+    return nil;
+}
+
+- (void)returnCachedRtSnapshot:(NVMTLTexture *)snap
+                  forEffective:(NVMTLTexture *)eff
+                        attach:(nullable NVMTLTexture *)att
+                         level:(uint32_t)lvl
+                         slice:(uint32_t)slice
+                           rtW:(uint32_t)rtW
+                           rtH:(uint32_t)rtH
+                     mipLevels:(uint32_t)mips
+                   hasFullBase:(BOOL)hasFullBase
+                     fullDirty:(BOOL)fullDirty
+                    dirtyRects:(const NVMTLRtSnapRect *)rects
+                    dirtyCount:(uint32_t)count
+                      wroteAny:(BOOL)wroteAny {
+    if (!snap) {
+        return;
+    }
+    static constexpr size_t kMaxCachedSnaps = 4u;
+    static constexpr uint64_t kMaxCachedSnapBytes = 48ull * 1024ull * 1024ull;
+    const uint32_t safeCount = (rects && !fullDirty) ? std::min<uint32_t>(count, kNVMTLRtSnapMaxRects) : 0u;
+    if (wroteAny && (eff || att)) {
+        for (NVMTLCbRtSnapEntry &o : _rtSnapEntries) {
+            if (o.snap == snap) {
+                continue;
+            }
+            if (nvmtlRtSnapMatchesTex(o, eff) || nvmtlRtSnapMatchesTex(o, att)) {
+                o.fullDirty = true;
+                o.dirtyCount = 0u;
+            }
+        }
+    }
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+        if (e.snap == snap) {
+            e.inUse = false;
+            e.lastUseTick = ++_rtSnapTick;
+            e.hasFullBase = hasFullBase ? true : false;
+            e.fullDirty = (!hasFullBase || fullDirty) ? true : false;
+            e.dirtyCount = e.fullDirty ? 0u : safeCount;
+            for (uint32_t i = 0u; i < e.dirtyCount; ++i) {
+                e.dirtyRects[i] = rects[i];
+            }
+            return;
+        }
+    }
+    const uint64_t effVa = eff ? eff.textureGpuVa : 0ull;
+    const uint64_t snapBytes = snap.hwLayout ? snap.hwLayout->size_bytes : 0ull;
+    if (!eff || effVa == 0ull || !hasFullBase || mips != 1u || snap.width != rtW || snap.height != rtH ||
+        snapBytes == 0ull || snapBytes > kMaxCachedSnapBytes) {
+        [self releaseExactCopyStagingTexture:snap];
+        return;
+    }
+    const uint32_t fmt = static_cast<uint32_t>(eff.pixelFormat);
+    for (size_t i = _rtSnapEntries.size(); i > 0u; --i) {
+        const NVMTLCbRtSnapEntry &e = _rtSnapEntries[i - 1u];
+        if (!e.inUse && e.effVa == effVa && e.lvl == lvl && e.slice == slice &&
+            e.snapW == rtW && e.snapH == rtH && e.mips == mips && e.pixelFormat == fmt) {
+            NVMTLTexture *oldSnap = e.snap;
+            _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
+            [self releaseExactCopyStagingTexture:oldSnap];
+        }
+    }
+    auto totalBytes = [&]() -> uint64_t {
+        uint64_t s = 0ull;
+        for (const NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+            s += e.sizeBytes;
+        }
+        return s;
+    };
+    while (_rtSnapEntries.size() >= kMaxCachedSnaps || totalBytes() + snapBytes > kMaxCachedSnapBytes) {
+        size_t victim = SIZE_MAX;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0u; i < _rtSnapEntries.size(); ++i) {
+            if (!_rtSnapEntries[i].inUse && _rtSnapEntries[i].lastUseTick < oldest) {
+                oldest = _rtSnapEntries[i].lastUseTick;
+                victim = i;
+            }
+        }
+        if (victim == SIZE_MAX) {
+            [self releaseExactCopyStagingTexture:snap];
+            return;
+        }
+        NVMTLTexture *oldSnap = _rtSnapEntries[victim].snap;
+        _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(victim));
+        [self releaseExactCopyStagingTexture:oldSnap];
+    }
+    NVMTLTexture *root = (att ? att : eff).rootTexture;
+    NVMTLCbRtSnapEntry ne {};
+    ne.snap = snap;
+    ne.effVa = effVa;
+    ne.rootVa = root.textureGpuVa;
+    ne.surfId = root.surfaceRef ? IOSurfaceGetID(root.surfaceRef) : 0u;
+    ne.lvl = lvl;
+    ne.slice = slice;
+    ne.rtW = rtW;
+    ne.rtH = rtH;
+    ne.snapW = static_cast<uint32_t>(snap.width);
+    ne.snapH = static_cast<uint32_t>(snap.height);
+    ne.mips = mips;
+    ne.pixelFormat = fmt;
+    ne.sizeBytes = snapBytes;
+    ne.lastUseTick = ++_rtSnapTick;
+    ne.hasFullBase = true;
+    ne.fullDirty = fullDirty ? true : false;
+    ne.inUse = false;
+    ne.dirtyCount = ne.fullDirty ? 0u : safeCount;
+    for (uint32_t i = 0u; i < ne.dirtyCount; ++i) {
+        ne.dirtyRects[i] = rects[i];
+    }
+    _rtSnapEntries.push_back(std::move(ne));
+}
+
+- (void)noteRtWriteForEffective:(NVMTLTexture *)eff
+                         attach:(nullable NVMTLTexture *)att
+                          level:(uint32_t)lvl
+                          slice:(uint32_t)slice
+                            rtW:(uint32_t)rtW
+                            rtH:(uint32_t)rtH
+                      fullDirty:(BOOL)fullDirty
+                     dirtyRects:(const NVMTLRtSnapRect *)rects
+                     dirtyCount:(uint32_t)count {
+    if (_rtSnapEntries.empty() || (!eff && !att)) {
+        return;
+    }
+    const uint64_t effVa = eff ? eff.textureGpuVa : 0ull;
+    const uint32_t fmt = eff ? static_cast<uint32_t>(eff.pixelFormat) : 0u;
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+        if (e.fullDirty) {
+            continue;
+        }
+        if (eff && effVa != 0ull && e.effVa == effVa && e.lvl == lvl && e.slice == slice &&
+            e.rtW == rtW && e.rtH == rtH && e.snapW == rtW && e.snapH == rtH &&
+            e.mips == 1u && e.pixelFormat == fmt) {
+            if (fullDirty || !rects) {
+                e.fullDirty = true;
+                e.dirtyCount = 0u;
+            } else {
+                const uint32_t n = std::min<uint32_t>(count, kNVMTLRtSnapMaxRects);
+                for (uint32_t i = 0u; i < n; ++i) {
+                    nvmtlRtSnapAddDirtyRect(e.dirtyRects, &e.dirtyCount, &e.fullDirty,
+                                            rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1,
+                                            e.rtW, e.rtH);
+                }
+            }
+        } else if (nvmtlRtSnapMatchesTex(e, eff) || nvmtlRtSnapMatchesTex(e, att)) {
+            e.fullDirty = true;
+            e.dirtyCount = 0u;
+        }
+    }
+}
+
+- (void)invalidateRtSnapshotsForTexture:(nullable NVMTLTexture *)tex {
+    if (_rtSnapEntries.empty() || !tex) {
+        return;
+    }
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+        if (!e.fullDirty && nvmtlRtSnapMatchesTex(e, tex)) {
+            e.fullDirty = true;
+            e.dirtyCount = 0u;
+        }
+    }
+}
+
+- (void)invalidateAllRtSnapshots {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
+        e.fullDirty = true;
+        e.dirtyCount = 0u;
+    }
 }
 
 - (void)didCompleteWithStartTime:(unsigned long long)startTime
@@ -1957,6 +2221,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
+    const BOOL hadEntryBarrier = _hasEncodedWork ? YES : NO;
     if (_hasEncodedWork) {
         NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
         if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
@@ -1972,7 +2237,8 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     _usedGraphicsEngine = YES;
     _lastEncoderKind = NVMTLEncoderKind::Render;
     NVMTLRenderCommandEncoder *enc = [[NVMTLRenderCommandEncoder alloc] initWithCommandBuffer:self
-                                                                                   descriptor:renderPassDescriptor];
+                                                                                   descriptor:renderPassDescriptor
+                                                                              hadEntryBarrier:hadEntryBarrier];
     if (enc && [self respondsToSelector:@selector(setCurrentCommandEncoder:)]) {
         [self setCurrentCommandEncoder:enc];
     }
@@ -2012,6 +2278,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     [self prepareTransitionToComputeWithDispatchType:dispatchType];
+    [self invalidateAllRtSnapshots];
     _hasEncodedWork = YES;
     _needEndOfSegmentFlush = YES;
     _lastComputeWasConcurrent = (dispatchType == MTLDispatchTypeConcurrent);
@@ -2029,6 +2296,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     (MTLComputePassDescriptor *)computePassDescriptor {
     const MTLDispatchType dt = computePassDescriptor ? computePassDescriptor.dispatchType : MTLDispatchTypeSerial;
     [self prepareTransitionToComputeWithDispatchType:dt];
+    [self invalidateAllRtSnapshots];
     _hasEncodedWork = YES;
     _needEndOfSegmentFlush = YES;
     _lastComputeWasConcurrent = (dt == MTLDispatchTypeConcurrent);
@@ -2083,6 +2351,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
     _computeHazardState.resetAll();
+    [self invalidateAllRtSnapshots];
     _hasEncodedWork = YES;
     _needEndOfSegmentFlush = YES;
     _lastComputeWasConcurrent = NO;
@@ -2120,6 +2389,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     _computeHazardState.resetAll();
+    [self invalidateAllRtSnapshots];
     [super encodeWaitForEvent:event value:value];
 }
 
@@ -2127,6 +2397,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     [self flushPendingGpfifoToStorage];
     [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     _computeHazardState.resetAll();
+    [self invalidateAllRtSnapshots];
     [super encodeWaitForEvent:event value:value timeout:timeout];
 }
 

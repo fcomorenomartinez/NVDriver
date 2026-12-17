@@ -1982,6 +1982,7 @@ struct NVMTLMeshVariantEntry {
     uint64_t _meshWriteTexMask[2];
     uint64_t _vsReadTexMask[2];
     uint64_t _fsReadTexMask[2];
+    uint64_t _fsSamePixelTexMask[2];
     uint32_t _maxSlmBytesPerLane;
     uint32_t _maxCrsBytesPerWarp;
     uint64_t _icbTemplateGpuVa;
@@ -2077,6 +2078,9 @@ struct NVMTLMeshVariantEntry {
 }
 - (const uint64_t *)fsReadTexMask {
     return _fsReadTexMask;
+}
+- (const uint64_t *)fsSamePixelTexMask {
+    return _fsSamePixelTexMask;
 }
 - (BOOL)isMeshPipeline {
     return _isMeshPipeline;
@@ -2544,6 +2548,10 @@ struct NVMTLMeshVariantEntry {
         _fsWriteBufMask = computeWriteBufMask(fs->reflection);
         computeWriteTexMask(fs->reflection, _fsWriteTexMask);
         computeReadTexMask(fs->reflection, _fsReadTexMask);
+        if (!reflectionHasIndirectArgBuf(fs->reflection)) {
+            _fsSamePixelTexMask[0] = fs->reflection.same_pixel_tex_mask[0];
+            _fsSamePixelTexMask[1] = fs->reflection.same_pixel_tex_mask[1];
+        }
         if (reflectionHasStorageWrites(fs->reflection)) {
             _hasStorageWrites = YES;
         }
@@ -2989,6 +2997,10 @@ struct NVMTLMeshVariantEntry {
         _fsWriteBufMask = computeWriteBufMask(fs->reflection);
         computeWriteTexMask(fs->reflection, _fsWriteTexMask);
         computeReadTexMask(fs->reflection, _fsReadTexMask);
+        if (!reflectionHasIndirectArgBuf(fs->reflection)) {
+            _fsSamePixelTexMask[0] = fs->reflection.same_pixel_tex_mask[0];
+            _fsSamePixelTexMask[1] = fs->reflection.same_pixel_tex_mask[1];
+        }
         if (reflectionHasStorageWrites(fs->reflection)) {
             _hasStorageWrites = YES;
         }

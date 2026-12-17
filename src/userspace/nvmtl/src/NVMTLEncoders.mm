@@ -1743,13 +1743,15 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     uint64_t _vsSnapOverrideMask[2];
     NVMTLTexture *_rtSnapTex[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapFromCmdBuf[NVMTL_MAX_COLOR_TARGETS];
+    bool _rtSnapFromCmdBufCache[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapValid[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapHasFullBase[NVMTL_MAX_COLOR_TARGETS];
     bool _rtSnapFullDirty[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _rtSnapDirtyX0[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _rtSnapDirtyY0[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _rtSnapDirtyX1[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _rtSnapDirtyY1[NVMTL_MAX_COLOR_TARGETS];
+    uint32_t _rtSnapDirtyCount[NVMTL_MAX_COLOR_TARGETS];
+    NVMTLRtSnapRect _rtSnapDirtyRects[NVMTL_MAX_COLOR_TARGETS][kNVMTLRtSnapMaxRects];
+    uint8_t _rtSnapWroteMask;
+    bool _flushed3dToL2;
+    bool _flushedForCompute;
     bool _rtSnapMipsCopied[NVMTL_MAX_COLOR_TARGETS];
     uint32_t _rtSnapViewTic[NVMTL_MAX_COLOR_TARGETS];
     MTLPixelFormat _rtSnapViewFmt[NVMTL_MAX_COLOR_TARGETS];
@@ -1957,13 +1959,15 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     _fsSnapOverrideMask[1] = 0ull;
     _vsSnapOverrideMask[0] = 0ull;
     _vsSnapOverrideMask[1] = 0ull;
+    memset(_rtSnapFromCmdBuf, 0, sizeof(_rtSnapFromCmdBuf));
+    memset(_rtSnapFromCmdBufCache, 0, sizeof(_rtSnapFromCmdBufCache));
     memset(_rtSnapValid, 0, sizeof(_rtSnapValid));
     memset(_rtSnapHasFullBase, 0, sizeof(_rtSnapHasFullBase));
     memset(_rtSnapFullDirty, 1, sizeof(_rtSnapFullDirty));
-    memset(_rtSnapDirtyX0, 0, sizeof(_rtSnapDirtyX0));
-    memset(_rtSnapDirtyY0, 0, sizeof(_rtSnapDirtyY0));
-    memset(_rtSnapDirtyX1, 0, sizeof(_rtSnapDirtyX1));
-    memset(_rtSnapDirtyY1, 0, sizeof(_rtSnapDirtyY1));
+    memset(_rtSnapDirtyCount, 0, sizeof(_rtSnapDirtyCount));
+    _rtSnapWroteMask = 0u;
+    _flushed3dToL2 = false;
+    _flushedForCompute = false;
     memset(_rtSnapMipsCopied, 0, sizeof(_rtSnapMipsCopied));
     memset(_rtSnapViewTic, 0, sizeof(_rtSnapViewTic));
     _fragAliasesLinearShadowMask[0] = 0ull;
@@ -2187,6 +2191,12 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor {
+    return [self initWithCommandBuffer:commandBuffer descriptor:descriptor hadEntryBarrier:NO];
+}
+
+- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
+                                    descriptor:(MTLRenderPassDescriptor *)descriptor
+                               hadEntryBarrier:(BOOL)hadEntryBarrier {
     if (!commandBuffer || !descriptor) {
         return nil;
     }
@@ -2268,6 +2278,28 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     _colorSnapDirtyMask = clearedColorMask;
     _colorShadowDirtyMask = clearedColorMask;
     _colorBarrierDirtyMask = clearedColorMask;
+    bool hasShadowAttach = false;
+    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        if ((_colorAttachMask & (1u << i)) == 0u) {
+            continue;
+        }
+        const bool isShadow = (_colorAttachEffectiveTex[i] != _colorAttachTex[i]);
+        if (isShadow) {
+            hasShadowAttach = true;
+            [_cmdBuf invalidateRtSnapshotsForTexture:_colorAttachEffectiveTex[i]];
+        }
+        if (rp.color[i].enabled && rp.color[i].load_action == NVMTL_LOAD_LOAD && !isShadow) {
+            _rtSnapFullDirty[i] = false;
+            _rtSnapDirtyCount[i] = 0u;
+        } else {
+            _rtSnapFullDirty[i] = true;
+            _rtSnapDirtyCount[i] = 0u;
+            _rtSnapWroteMask |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    const bool cleanEntry = (hadEntryBarrier && clearedColorMask == 0u && !hasShadowAttach);
+    _flushed3dToL2 = cleanEntry;
+    _flushedForCompute = cleanEntry;
     return self;
 }
 
@@ -2524,7 +2556,37 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     }
     NVMTLTexture *snap = nil;
     bool fromCmdBuf = false;
-    if (slices == 1u && !_isDetached && _cmdBuf) {
+    bool fromCmdBufCache = false;
+    bool cachedHasFullBase = false;
+    bool cachedFullDirty = true;
+    NVMTLRtSnapRect cachedRects[kNVMTLRtSnapMaxRects] {};
+    uint32_t cachedCount = 0u;
+    const NVMTLTextureLayout *effLay = eff.hwLayout;
+    const bool isLinearShadow = (eff != _colorAttachTex[c] && !isXrPixelFormat(_colorAttachTex[c].pixelFormat));
+    const uint32_t effLvl = isLinearShadow ? 0u : _colorAttachLevel[c];
+    const uint32_t effSlice = isLinearShadow ? 0u : _colorAttachSlice[c];
+    const uint32_t rtW = effLay ? std::max<uint32_t>(1u, effLay->width >> effLvl) : 0u;
+    const uint32_t rtH = effLay ? std::max<uint32_t>(1u, effLay->height >> effLvl) : 0u;
+    if (slices == 1u && mipLevels == 1u && !_isDetached && _cmdBuf && effLay && !effLay->is_linear &&
+        !eff.isCompressedVram && eff == _colorAttachTex[c] && w == rtW && h == rtH &&
+        eff.rootTexture.buffer == nil && !eff.rootTexture.isAliasable) {
+        snap = [_cmdBuf checkoutCachedRtSnapshotForEffective:eff
+                                                       level:effLvl
+                                                       slice:effSlice
+                                                       width:w
+                                                      height:h
+                                                   mipLevels:mipLevels
+                                            needStorageWrite:needStorageWrite
+                                              outHasFullBase:&cachedHasFullBase
+                                                outFullDirty:&cachedFullDirty
+                                               outDirtyRects:cachedRects
+                                               outDirtyCount:&cachedCount];
+        if (snap) {
+            fromCmdBuf = true;
+            fromCmdBufCache = true;
+        }
+    }
+    if (!snap && slices == 1u && !_isDetached && _cmdBuf) {
         snap = [_cmdBuf acquireExactCopyStagingTextureForSource:eff
                                                           width:w
                                                          height:h
@@ -2557,13 +2619,27 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     }
     _rtSnapTex[c] = snap;
     _rtSnapFromCmdBuf[c] = fromCmdBuf;
-    _rtSnapValid[c] = false;
-    _rtSnapHasFullBase[c] = false;
-    _rtSnapFullDirty[c] = true;
-    _rtSnapDirtyX0[c] = 0u;
-    _rtSnapDirtyY0[c] = 0u;
-    _rtSnapDirtyX1[c] = 0u;
-    _rtSnapDirtyY1[c] = 0u;
+    _rtSnapFromCmdBufCache[c] = fromCmdBufCache;
+    if (fromCmdBufCache && cachedHasFullBase) {
+        // Merge prior-encoder dirty state with any writes already recorded in this encoder.
+        _rtSnapHasFullBase[c] = true;
+        if (cachedFullDirty) {
+            _rtSnapFullDirty[c] = true;
+            _rtSnapDirtyCount[c] = 0u;
+        } else {
+            for (uint32_t ri = 0u; ri < cachedCount; ++ri) {
+                nvmtlRtSnapAddDirtyRect(_rtSnapDirtyRects[c], &_rtSnapDirtyCount[c], &_rtSnapFullDirty[c],
+                                        cachedRects[ri].x0, cachedRects[ri].y0,
+                                        cachedRects[ri].x1, cachedRects[ri].y1, rtW, rtH);
+            }
+        }
+        _rtSnapValid[c] = (!_rtSnapFullDirty[c] && _rtSnapDirtyCount[c] == 0u);
+    } else {
+        _rtSnapValid[c] = false;
+        _rtSnapHasFullBase[c] = false;
+        _rtSnapFullDirty[c] = true;
+        _rtSnapDirtyCount[c] = 0u;
+    }
     _rtSnapMipsCopied[c] = false;
     _rtSnapViewTic[c] = 0u;
     return snap;
@@ -2813,6 +2889,33 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     return tic;
 }
 
+static inline bool nvmtlAllowDirectSamePixelSelfSample() {
+    static bool enabled = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = std::getenv("NVMTL_DIRECT_SAME_PIXEL_SELF_SAMPLE");
+        if (env && env[0] == '0' && env[1] == '\0') {
+            enabled = false;
+        }
+    });
+    return enabled;
+}
+
+static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b) {
+    if (a == b) {
+        return true;
+    }
+    if ((a == MTLPixelFormatBGRA8Unorm && b == MTLPixelFormatBGRA8Unorm_sRGB) ||
+        (a == MTLPixelFormatBGRA8Unorm_sRGB && b == MTLPixelFormatBGRA8Unorm)) {
+        return true;
+    }
+    if ((a == MTLPixelFormatRGBA8Unorm && b == MTLPixelFormatRGBA8Unorm_sRGB) ||
+        (a == MTLPixelFormatRGBA8Unorm_sRGB && b == MTLPixelFormatRGBA8Unorm)) {
+        return true;
+    }
+    return false;
+}
+
 - (BOOL)prepareWritableRtSelfSampleSnapshotsIsMesh:(BOOL)isMesh {
     const uint64_t anyAlias = _fragAliasesRtMask[0] | _fragAliasesRtMask[1] |
                               (isMesh ? 0ull : (_vertAliasesRtMask[0] | _vertAliasesRtMask[1]));
@@ -2828,7 +2931,7 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     uint32_t wantSnapW[NVMTL_MAX_COLOR_TARGETS] {};
     uint32_t wantSnapH[NVMTL_MAX_COLOR_TARGETS] {};
     NVMTLTexture *wantSnapSrc[NVMTL_MAX_COLOR_TARGETS] {};
-    auto needsSelfSnap = [&](uint32_t c, id texObj) -> bool {
+    auto needsSelfSnap = [&](uint32_t c, id texObj, bool allowSamePixelDirect) -> bool {
         if (!hwPipe || !hwPipe->rasterization_enabled || c >= NVMTL_MAX_COLOR_TARGETS ||
             c >= hwPipe->color_count || hwPipe->blend[c].write_mask == 0u ||
             !_colorAttachTex[c] || !_colorAttachEffectiveTex[c] ||
@@ -2897,6 +3000,20 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
             if (rtSlice >= sBaseSlice + sSlices || sBaseSlice >= rtSlice + rtLayers) {
                 return false;
             }
+            if (allowSamePixelDirect && !isLinearShadow && eff == _colorAttachTex[c] && !eff.isCompressedVram &&
+                eff.sampleCount == 1u && eff.textureType == MTLTextureType2D &&
+                nvTex.textureType == MTLTextureType2D && !eff.hwLayout->is_linear && nvTex.hwLayout &&
+                !nvTex.hwLayout->is_linear && nvTex.textureGpuVa != 0u && nvTex.textureGpuVa == eff.textureGpuVa &&
+                nvTex.rootTexture.subRectShadowTex == nil && _colorAttachRoot[c].subRectShadowTex == nil &&
+                nvmtlSameColorTexelFormat(nvTex.pixelFormat, eff.pixelFormat) && rtLayers == 1u && sW == rtW &&
+                sH == rtH && sBaseLvl == rtLvl && sLvls == 1u && sBaseSlice == rtSlice && sSlices == 1u) {
+                // Fragment shader only fetches this exact texel via 2D txf(frag_pos.xy, 0);
+                // skip the RT snapshot copy and rely on the render-stage barrier below.
+                if (_isDetached || !_flushed3dToL2) {
+                    _colorBarrierDirtyMask |= static_cast<uint8_t>(1u << c);
+                }
+                return false;
+            }
         }
         const uint32_t availMips = eff.hwLayout->mip_levels ? eff.hwLayout->mip_levels : 1u;
         const uint32_t cappedLvls = std::min<uint32_t>(sLvls, availMips);
@@ -2915,6 +3032,8 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     uint32_t dstStages = 0u;
 
     const uint64_t *fsReadMask = _pipeline ? _pipeline.fsReadTexMask : nullptr;
+    const uint64_t *fsSamePixelMask =
+        (_pipeline && nvmtlAllowDirectSamePixelSelfSample()) ? _pipeline.fsSamePixelTexMask : nullptr;
     const uint64_t *vsReadMask = _pipeline ? _pipeline.vsReadTexMask : nullptr;
     for (uint32_t w = 0u; w < 2u; ++w) {
         uint64_t fm = _fragAliasesRtMask[w] & (fsReadMask ? fsReadMask[w] : ~0ull);
@@ -2923,7 +3042,8 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
             fm &= fm - 1ull;
             const uint32_t idx = (w << 6) | bit;
             const uint8_t c = _fsAliasRtAttach[idx];
-            if (needsSelfSnap(c, _fsTexObjs[idx])) {
+            const bool allowDirect = fsSamePixelMask && ((fsSamePixelMask[w] & (1ull << bit)) != 0ull);
+            if (needsSelfSnap(c, _fsTexObjs[idx], allowDirect)) {
                 wantFsMask[w] |= (1ull << bit);
                 snapAttachMask |= static_cast<uint8_t>(1u << c);
                 dstStages |= NVMTL_STAGE_BIT_FRAGMENT;
@@ -2936,7 +3056,7 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
                 vm &= vm - 1ull;
                 const uint32_t idx = (w << 6) | bit;
                 const uint8_t c = _vsAliasRtAttach[idx];
-                if (needsSelfSnap(c, _vsTexObjs[idx])) {
+                if (needsSelfSnap(c, _vsTexObjs[idx], false)) {
                     wantVsMask[w] |= (1ull << bit);
                     snapAttachMask |= static_cast<uint8_t>(1u << c);
                     dstStages |= NVMTL_STAGE_BIT_VERTEX;
@@ -3000,70 +3120,92 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         const uint32_t snapH = wantSnapH[c] ? wantSnapH[c] : rtH;
         NVMTLTexture *fullSrc = (wantSnapSrc[c] && (snapW > rtW || snapH > rtH)) ? wantSnapSrc[c] : eff;
         const uint32_t snapMips = (fullSrc != eff) ? 1u : (wantSnapMips[c] ? wantSnapMips[c] : 1u);
+        const bool isFastComputeFmt =
+            (eff.pixelFormat == MTLPixelFormatBGRA8Unorm || eff.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+             eff.pixelFormat == MTLPixelFormatRGBA8Unorm || eff.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
+             eff.pixelFormat == MTLPixelFormatRGBA16Float);
+        const bool preferComputeFull =
+            !eff.isCompressedVram && fullSrc == eff && !effLay->is_linear && snapMips == 1u && rtLayers == 1u &&
+            !_isDetached && _cmdBuf && isFastComputeFmt &&
+            (static_cast<uint64_t>(snapW) * static_cast<uint64_t>(snapH) >= 262144ull);
         const bool useCompute = eff.isCompressedVram ? true : false;
         NVMTLTexture *snap = [self ensureRtSelfSampleSnapshotForAttach:c
                                                                  width:snapW
                                                                 height:snapH
                                                                 slices:rtLayers
                                                              mipLevels:snapMips
-                                                      needStorageWrite:useCompute ? YES : NO];
+                                                      needStorageWrite:(useCompute || preferComputeFull) ? YES : NO];
         if (!snap || !snap.hwLayout || snap.textureGpuVa == 0u) {
             continue;
         }
-        if (!_rtSnapValid[c] || (_colorSnapDirtyMask & (1u << c)) != 0u) {
+        const bool dirty = (!_rtSnapValid[c] || _rtSnapFullDirty[c] || _rtSnapDirtyCount[c] > 0u ||
+                            (_colorSnapDirtyMask & (1u << c)) != 0u);
+        if (dirty) {
             const bool needFull =
-                (!_rtSnapHasFullBase[c] || _rtSnapFullDirty[c] || snapMips > 1u || useCompute);
+                (!_rtSnapHasFullBase[c] || _rtSnapFullDirty[c] || snapMips > 1u || useCompute || (fullSrc != eff));
             if (!needFull) {
-                const uint32_t dx0 = std::min<uint32_t>(_rtSnapDirtyX0[c], rtW);
-                const uint32_t dy0 = std::min<uint32_t>(_rtSnapDirtyY0[c], rtH);
-                const uint32_t dx1 = std::min<uint32_t>(_rtSnapDirtyX1[c], rtW);
-                const uint32_t dy1 = std::min<uint32_t>(_rtSnapDirtyY1[c], rtH);
-                if (dx0 < dx1 && dy0 < dy1) {
-                    if (!emittedBarrier) {
+                if (_rtSnapDirtyCount[c] > 0u) {
+                    if (!emittedBarrier &&
+                        (_isDetached || !_flushed3dToL2 || (_colorBarrierDirtyMask & (1u << c)) != 0u)) {
                         nvmtl_emit_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u]);
                         emittedBarrier = true;
+                        _flushed3dToL2 = true;
+                        _flushedForCompute = true;
                     }
-                    NVMTLCopySurface s {};
-                    s.is_buffer = false;
-                    s.gpu_va = eff.textureGpuVa;
-                    s.layout = effLay;
-                    s.mip_level = effLvl;
-                    s.slice = effSlice;
-                    s.x = dx0;
-                    s.y = dy0;
-                    s.aspect = NVMTL_COPY_ASPECT_ALL;
+                    for (uint32_t ri = 0u; ri < _rtSnapDirtyCount[c]; ++ri) {
+                        const uint32_t dx0 = std::min<uint32_t>(_rtSnapDirtyRects[c][ri].x0, rtW);
+                        const uint32_t dy0 = std::min<uint32_t>(_rtSnapDirtyRects[c][ri].y0, rtH);
+                        const uint32_t dx1 = std::min<uint32_t>(_rtSnapDirtyRects[c][ri].x1, rtW);
+                        const uint32_t dy1 = std::min<uint32_t>(_rtSnapDirtyRects[c][ri].y1, rtH);
+                        if (dx0 >= dx1 || dy0 >= dy1) {
+                            continue;
+                        }
+                        NVMTLCopySurface s {};
+                        s.is_buffer = false;
+                        s.gpu_va = eff.textureGpuVa;
+                        s.layout = effLay;
+                        s.mip_level = effLvl;
+                        s.slice = effSlice;
+                        s.x = dx0;
+                        s.y = dy0;
+                        s.aspect = NVMTL_COPY_ASPECT_ALL;
 
-                    NVMTLCopySurface d {};
-                    d.is_buffer = false;
-                    d.gpu_va = snap.textureGpuVa;
-                    d.layout = snap.hwLayout;
-                    d.mip_level = 0u;
-                    d.slice = 0u;
-                    d.x = dx0;
-                    d.y = dy0;
-                    d.aspect = NVMTL_COPY_ASPECT_ALL;
+                        NVMTLCopySurface d {};
+                        d.is_buffer = false;
+                        d.gpu_va = snap.textureGpuVa;
+                        d.layout = snap.hwLayout;
+                        d.mip_level = 0u;
+                        d.slice = 0u;
+                        d.x = dx0;
+                        d.y = dy0;
+                        d.aspect = NVMTL_COPY_ASPECT_ALL;
 
-                    NVMTLPushBuf *cPb = [self pushBufEnsureDwords:(static_cast<size_t>(rtLayers) * 40u + 32u)];
-                    nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, dx1 - dx0, dy1 - dy0, rtLayers);
-                    didCeCopy = true;
-                    copiedMask |= static_cast<uint8_t>(1u << c);
+                        NVMTLPushBuf *cPb = [self pushBufEnsureDwords:(static_cast<size_t>(rtLayers) * 40u + 32u)];
+                        nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, dx1 - dx0, dy1 - dy0, rtLayers);
+                        didCeCopy = true;
+                        copiedMask |= static_cast<uint8_t>(1u << c);
+                    }
                 } else {
                     _colorSnapDirtyMask &= static_cast<uint8_t>(~(1u << c));
                 }
                 _rtSnapValid[c] = true;
-                _rtSnapDirtyX0[c] = UINT32_MAX;
-                _rtSnapDirtyY0[c] = UINT32_MAX;
-                _rtSnapDirtyX1[c] = 0u;
-                _rtSnapDirtyY1[c] = 0u;
+                _rtSnapDirtyCount[c] = 0u;
                 continue;
             }
-            if (!emittedBarrier) {
+            const bool tryCompute = useCompute || (preferComputeFull && !snap.hwLayout->is_linear &&
+                                                   (snap.usage & MTLTextureUsageShaderWrite) != 0u);
+            if (!emittedBarrier &&
+                (_isDetached || (tryCompute ? !_flushedForCompute : !_flushed3dToL2) ||
+                 (_colorBarrierDirtyMask & (1u << c)) != 0u)) {
                 nvmtl_emit_barrier(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u]);
                 emittedBarrier = true;
+                _flushed3dToL2 = true;
+                _flushedForCompute = true;
             }
             const uint32_t copyMips = snapMips;
-            bool ok = true;
-            if (useCompute) {
+            bool ok = false;
+            if (tryCompute) {
+                ok = true;
                 for (uint32_t m = 0u; m < copyMips && ok; ++m) {
                     const uint32_t mw = std::max<uint32_t>(1u, rtW >> m);
                     const uint32_t mh = std::max<uint32_t>(1u, rtH >> m);
@@ -3082,8 +3224,11 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
                 }
                 if (ok) {
                     didComputeCopy = true;
+                    _flushedForCompute = false;
+                    _flushed3dToL2 = false;
                 }
-            } else {
+            }
+            if (!ok && !useCompute) {
                 const NVMTLTextureLayout *fullSrcLay = fullSrc.hwLayout ? fullSrc.hwLayout : effLay;
                 const uint32_t fullSrcLvl = (fullSrc != eff) ? 0u : effLvl;
                 const uint32_t fullSrcSlice = (fullSrc != eff) ? 0u : effSlice;
@@ -3110,15 +3255,13 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
                     nvmtl_emit_copy_texture(_nvDevice.hwInfo, cPb, &s, &d, mw, mh, rtLayers);
                 }
                 didCeCopy = true;
+                ok = true;
             }
             if (ok) {
                 _rtSnapValid[c] = true;
                 _rtSnapHasFullBase[c] = true;
                 _rtSnapFullDirty[c] = false;
-                _rtSnapDirtyX0[c] = UINT32_MAX;
-                _rtSnapDirtyY0[c] = UINT32_MAX;
-                _rtSnapDirtyX1[c] = 0u;
-                _rtSnapDirtyY1[c] = 0u;
+                _rtSnapDirtyCount[c] = 0u;
                 if (copyMips >= snapMips) {
                     _rtSnapMipsCopied[c] = true;
                 }
@@ -3136,6 +3279,10 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
             nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, syncPb, true, true, true, false);
         }
         nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, syncPb, 0u, dstStages);
+        _flushed3dToL2 = true;
+        if (didComputeCopy && !didCeCopy) {
+            _flushedForCompute = true;
+        }
         _colorSnapDirtyMask &= static_cast<uint8_t>(~copiedMask);
         _colorBarrierDirtyMask &= static_cast<uint8_t>(~copiedMask);
     }
@@ -3590,6 +3737,9 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         if (needBarrierMask != 0u) {
             nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, pb, NVMTL_STAGE_BIT_FRAGMENT, dstStages);
             _colorBarrierDirtyMask &= static_cast<uint8_t>(~needBarrierMask);
+            if (_colorBarrierDirtyMask == 0u) {
+                _flushed3dToL2 = true;
+            }
         }
     }
     if (__builtin_expect(_canonicalRasterDirty, 0)) {
@@ -3747,6 +3897,8 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     const uint8_t allColorBits = static_cast<uint8_t>(_colorAttachMask);
     _colorShadowDirtyMask |= allColorBits;
     _colorBarrierDirtyMask |= allColorBits;
+    _flushed3dToL2 = false;
+    _flushedForCompute = false;
     if (allColorBits == 0u) {
         return;
     }
@@ -3756,6 +3908,10 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         ((_pipeline.fsWriteTexMask[0] | _pipeline.fsWriteTexMask[1] | _pipeline.vsWriteTexMask[0] |
           _pipeline.vsWriteTexMask[1] | _pipeline.objWriteTexMask[0] | _pipeline.objWriteTexMask[1] |
           _pipeline.meshWriteTexMask[0] | _pipeline.meshWriteTexMask[1]) != 0ull);
+    if (hasTexWrite && !_isDetached && _cmdBuf) {
+        [_cmdBuf invalidateAllRtSnapshots];
+    }
+    const bool trackCbCache = (!_isDetached && _cmdBuf && [_cmdBuf hasCachedRtSnapshots]) ? true : false;
     const bool singleScissor = (_scissorValidMask == 1u) && !hasTexWrite;
     const uint32_t sx0 = _scissors[0].x;
     const uint32_t sy0 = _scissors[0].y;
@@ -3774,29 +3930,33 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         const uint8_t bit = static_cast<uint8_t>(1u << c);
         if (hasTexWrite || !hwPipe) {
             _colorSnapDirtyMask |= bit;
+            _rtSnapWroteMask |= bit;
             _rtSnapValid[c] = false;
             _rtSnapFullDirty[c] = true;
+            _rtSnapDirtyCount[c] = 0u;
             continue;
         }
         if (!hwPipe->rasterization_enabled || c >= hwPipe->color_count || hwPipe->blend[c].write_mask == 0u) {
             continue;
         }
         _colorSnapDirtyMask |= bit;
+        _rtSnapWroteMask |= bit;
         _rtSnapValid[c] = false;
+        if (!_rtSnapTex[c] && !trackCbCache) {
+            continue;
+        }
         if (!singleScissor) {
             _rtSnapFullDirty[c] = true;
-        } else if (!_rtSnapFullDirty[c] && sx0 < sx1 && sy0 < sy1) {
-            if (_rtSnapDirtyX0[c] >= _rtSnapDirtyX1[c] || _rtSnapDirtyY0[c] >= _rtSnapDirtyY1[c]) {
-                _rtSnapDirtyX0[c] = sx0;
-                _rtSnapDirtyY0[c] = sy0;
-                _rtSnapDirtyX1[c] = sx1;
-                _rtSnapDirtyY1[c] = sy1;
-            } else {
-                if (sx0 < _rtSnapDirtyX0[c]) _rtSnapDirtyX0[c] = sx0;
-                if (sy0 < _rtSnapDirtyY0[c]) _rtSnapDirtyY0[c] = sy0;
-                if (sx1 > _rtSnapDirtyX1[c]) _rtSnapDirtyX1[c] = sx1;
-                if (sy1 > _rtSnapDirtyY1[c]) _rtSnapDirtyY1[c] = sy1;
-            }
+            _rtSnapDirtyCount[c] = 0u;
+        } else if (!_rtSnapFullDirty[c]) {
+            NVMTLTexture *eff = _colorAttachEffectiveTex[c];
+            const NVMTLTextureLayout *el = eff ? eff.hwLayout : nullptr;
+            const bool isLinSh = (eff != _colorAttachTex[c] && !isXrPixelFormat(_colorAttachTex[c].pixelFormat));
+            const uint32_t lvl = isLinSh ? 0u : _colorAttachLevel[c];
+            const uint32_t rtW = el ? std::max<uint32_t>(1u, el->width >> lvl) : UINT32_MAX;
+            const uint32_t rtH = el ? std::max<uint32_t>(1u, el->height >> lvl) : UINT32_MAX;
+            nvmtlRtSnapAddDirtyRect(_rtSnapDirtyRects[c], &_rtSnapDirtyCount[c], &_rtSnapFullDirty[c],
+                                    sx0, sy0, sx1, sy1, rtW, rtH);
         }
     }
 }
@@ -3982,6 +4142,9 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         if (needBarrierMask != 0u) {
             nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, pb, NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_FRAGMENT);
             _colorBarrierDirtyMask &= static_cast<uint8_t>(~needBarrierMask);
+            if (_colorBarrierDirtyMask == 0u) {
+                _flushed3dToL2 = true;
+            }
         }
     }
     if (hwPipe != _emittedHwPipe) {
@@ -6681,8 +6844,15 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
     _colorSnapDirtyMask |= allColorBits;
     _colorShadowDirtyMask |= allColorBits;
     _colorBarrierDirtyMask |= allColorBits;
+    _rtSnapWroteMask |= allColorBits;
+    _flushed3dToL2 = false;
+    _flushedForCompute = false;
     memset(_rtSnapValid, 0, sizeof(_rtSnapValid));
     memset(_rtSnapFullDirty, 1, sizeof(_rtSnapFullDirty));
+    memset(_rtSnapDirtyCount, 0, sizeof(_rtSnapDirtyCount));
+    if (!_isDetached && _cmdBuf) {
+        [_cmdBuf invalidateAllRtSnapshots];
+    }
     if (!inheritPipe || switchedToNoHwCbufPipe) {
         _emittedHwPipe = nullptr;
         _vsStreamDirtyMask = 0x7fffffffu;
@@ -6860,17 +7030,25 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
                    afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before {
     const bool hasImgScope = ((scope & (MTLBarrierScopeRenderTargets | MTLBarrierScopeTextures)) != 0u);
-    if (hasImgScope) {
+    const uint32_t hwAfter = toHwRenderStageMask(after);
+    const bool flushesFrag = (hwAfter == 0u || (hwAfter & NVMTL_STAGE_BIT_FRAGMENT) != 0u);
+    if (hasImgScope && _colorShadowDirtyMask != 0u) {
         [self flushActiveRenderShadowsForBarrier];
+        _flushed3dToL2 = false;
     }
-    nvmtl_emit_render_stage_barrier(
-        _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], toHwRenderStageMask(after), toHwRenderStageMask(before));
-    if (hasImgScope) {
-        _colorSnapDirtyMask = 0u;
+    if (!(!_isDetached && _flushed3dToL2 && !_hasDrawnAny && _colorBarrierDirtyMask == 0u &&
+          _colorShadowDirtyMask == 0u)) {
+        nvmtl_emit_render_stage_barrier(
+            _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], hwAfter, toHwRenderStageMask(before));
+        if (flushesFrag) {
+            _flushed3dToL2 = true;
+        }
+    }
+    if (hasImgScope && flushesFrag) {
+        // Preserve _rtSnapDirtyRects/_rtSnapFullDirty/_rtSnapValid: a barrier only flushes
+        // prior writes to L2 without modifying additional RT pixels.
         _colorShadowDirtyMask = 0u;
         _colorBarrierDirtyMask = 0u;
-        memset(_rtSnapValid, 0, sizeof(_rtSnapValid));
-        memset(_rtSnapFullDirty, 1, sizeof(_rtSnapFullDirty));
     }
 }
 
@@ -6883,25 +7061,25 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
             [self trackRes:resources[i]];
         }
     }
-    [self flushActiveRenderShadowsForBarrier];
+    if (_colorShadowDirtyMask != 0u) {
+        [self flushActiveRenderShadowsForBarrier];
+    }
     nvmtl_emit_render_stage_barrier(
         _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], toHwRenderStageMask(after), toHwRenderStageMask(before));
-    _colorSnapDirtyMask = 0u;
+    _flushed3dToL2 = true;
     _colorShadowDirtyMask = 0u;
     _colorBarrierDirtyMask = 0u;
-    memset(_rtSnapValid, 0, sizeof(_rtSnapValid));
-    memset(_rtSnapFullDirty, 1, sizeof(_rtSnapFullDirty));
 }
 
 - (void)textureBarrier {
-    [self flushActiveRenderShadowsForBarrier];
+    if (_colorShadowDirtyMask != 0u) {
+        [self flushActiveRenderShadowsForBarrier];
+    }
     nvmtl_emit_render_stage_barrier(
         _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], NVMTL_STAGE_BIT_FRAGMENT, NVMTL_STAGE_BIT_FRAGMENT);
-    _colorSnapDirtyMask = 0u;
+    _flushed3dToL2 = true;
     _colorShadowDirtyMask = 0u;
     _colorBarrierDirtyMask = 0u;
-    memset(_rtSnapValid, 0, sizeof(_rtSnapValid));
-    memset(_rtSnapFullDirty, 1, sizeof(_rtSnapFullDirty));
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
@@ -6952,24 +7130,88 @@ static inline bool layoutsShareMip0BlTiling(const NVMTLTextureLayout *a, const N
         }
     }
     _endSampleOps.clear();
+    for (const NVMTLResolveOp &op : _resolveOps) {
+        [_cmdBuf invalidateRtSnapshotsForTexture:op.dstTex];
+    }
     if (!_resolveOps.empty()) {
         executeResolveOps(_nvDevice, _cmdBuf, _resolveOps, _colorStoreActions, _depthStoreAction);
         _resolveOps.clear();
+    }
+    for (const NVMTLShadowWritebackOp &op : _shadowOps) {
+        [_cmdBuf invalidateRtSnapshotsForTexture:op.dstTex];
+        [_cmdBuf invalidateRtSnapshotsForTexture:op.shadowTex];
     }
     if (!_shadowOps.empty()) {
         executeShadowWritebackOps(_nvDevice, _cmdBuf, _shadowOps, _colorStoreActions);
         _shadowOps.clear();
     }
     [super endEncoding];
+    const uint32_t rtLayers = _rpLayerCount ? _rpLayerCount : 1u;
     for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+        NVMTLTexture *att = _colorAttachTex[i];
+        NVMTLTexture *eff = _colorAttachEffectiveTex[i];
+        const bool isLinSh = (eff && att && eff != att && !isXrPixelFormat(att.pixelFormat));
+        const uint32_t effLvl = isLinSh ? 0u : _colorAttachLevel[i];
+        const uint32_t effSlice = isLinSh ? 0u : _colorAttachSlice[i];
+        const NVMTLTextureLayout *el = eff ? eff.hwLayout : nullptr;
+        const uint32_t rtW = el ? std::max<uint32_t>(1u, el->width >> effLvl) : 0u;
+        const uint32_t rtH = el ? std::max<uint32_t>(1u, el->height >> effLvl) : 0u;
+        const bool wrote = ((_rtSnapWroteMask & (1u << i)) != 0u);
+        const bool dontCareStore = (_colorStoreActions[i] == MTLStoreActionDontCare);
+        if (_rtSnapTex[i] && _rtSnapFromCmdBuf[i] && !_isDetached && _cmdBuf) {
+            const bool canCache =
+                _rtSnapFromCmdBufCache[i] ||
+                (eff && att && eff == att && rtLayers == 1u && el && !el->is_linear &&
+                 !eff.isCompressedVram && eff.rootTexture.buffer == nil && !eff.rootTexture.isAliasable &&
+                 _rtSnapHasFullBase[i] && _rtSnapTex[i].mipmapLevelCount == 1u &&
+                 _rtSnapTex[i].width == rtW && _rtSnapTex[i].height == rtH && !dontCareStore);
+            if (canCache) {
+                [_cmdBuf returnCachedRtSnapshot:_rtSnapTex[i]
+                                   forEffective:eff
+                                         attach:att
+                                          level:effLvl
+                                          slice:effSlice
+                                            rtW:rtW
+                                            rtH:rtH
+                                      mipLevels:static_cast<uint32_t>(_rtSnapTex[i].mipmapLevelCount)
+                                    hasFullBase:(_rtSnapHasFullBase[i] && !dontCareStore) ? YES : NO
+                                      fullDirty:(_rtSnapFullDirty[i] || dontCareStore) ? YES : NO
+                                     dirtyRects:_rtSnapDirtyRects[i]
+                                     dirtyCount:_rtSnapDirtyCount[i]
+                                       wroteAny:wrote ? YES : NO];
+            } else {
+                [_cmdBuf releaseExactCopyStagingTexture:_rtSnapTex[i]];
+                if ((wrote || dontCareStore) && [_cmdBuf hasCachedRtSnapshots]) {
+                    [_cmdBuf noteRtWriteForEffective:eff
+                                              attach:att
+                                               level:effLvl
+                                               slice:effSlice
+                                                 rtW:rtW
+                                                 rtH:rtH
+                                           fullDirty:(_rtSnapFullDirty[i] || dontCareStore) ? YES : NO
+                                          dirtyRects:_rtSnapDirtyRects[i]
+                                          dirtyCount:_rtSnapDirtyCount[i]];
+                }
+            }
+        } else if ((_colorAttachMask & (1u << i)) != 0u && (wrote || dontCareStore) && !_isDetached && _cmdBuf &&
+                   [_cmdBuf hasCachedRtSnapshots]) {
+            [_cmdBuf noteRtWriteForEffective:eff
+                                      attach:att
+                                       level:effLvl
+                                       slice:effSlice
+                                         rtW:rtW
+                                         rtH:rtH
+                                   fullDirty:(_rtSnapFullDirty[i] || dontCareStore) ? YES : NO
+                                  dirtyRects:_rtSnapDirtyRects[i]
+                                  dirtyCount:_rtSnapDirtyCount[i]];
+        }
         _colorAttachTex[i] = nil;
         _colorAttachEffectiveTex[i] = nil;
-        if (_rtSnapTex[i] && _rtSnapFromCmdBuf[i] && !_isDetached && _cmdBuf) {
-            [_cmdBuf releaseExactCopyStagingTexture:_rtSnapTex[i]];
-        }
         _rtSnapTex[i] = nil;
         _rtSnapFromCmdBuf[i] = false;
+        _rtSnapFromCmdBufCache[i] = false;
         _rtSnapValid[i] = false;
+        _rtSnapDirtyCount[i] = 0u;
         _rtSnapMipsCopied[i] = false;
         _rtSnapViewTic[i] = 0u;
     }
@@ -9729,6 +9971,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     [_cmdBuf trackResource:sourceBuffer access:kNVMTLResAccessRead];
     [_cmdBuf trackResource:destinationTexture access:kNVMTLResAccessWrite];
     NVMTLTexture *dstTex = static_cast<NVMTLTexture *>(destinationTexture);
+    [_cmdBuf invalidateRtSnapshotsForTexture:dstTex];
     // RG8Unorm_sRGB (31) is backed by 4B/px R8G8B8A8_SRGB; stage caller's 2B/px buffer via RG8Unorm.
     if (static_cast<uint64_t>(dstTex.pixelFormat) == 31u && dstTex.hwLayout &&
         dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D && sourceSize.width > 0u && sourceSize.height > 0u) {
@@ -10245,6 +10488,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     [_cmdBuf trackResource:destinationTexture access:kNVMTLResAccessWrite];
     NVMTLTexture *srcTex = static_cast<NVMTLTexture *>(sourceTexture);
     NVMTLTexture *dstTex = static_cast<NVMTLTexture *>(destinationTexture);
+    [_cmdBuf invalidateRtSnapshotsForTexture:dstTex];
     if (_nvDevice.hwInfo->sm < 100u && (srcTex.isCompressedVram || dstTex.isCompressedVram) &&
         srcTex.hwLayout && dstTex.hwLayout &&
         srcTex.hwLayout->dim == NVMTL_TEX_DIM_2D && dstTex.hwLayout->dim == NVMTL_TEX_DIM_2D &&
@@ -10747,6 +10991,9 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     texture = static_cast<id<MTLTexture>>(nvmtlUnwrapProxy(texture));
     [_cmdBuf markUsedGraphicsEngine];
     [_cmdBuf trackResource:texture access:kNVMTLResAccessReadWrite];
+    if ([texture isKindOfClass:[NVMTLTexture class]]) {
+        [_cmdBuf invalidateRtSnapshotsForTexture:static_cast<NVMTLTexture *>(texture)];
+    }
     if (!texture || ![texture isKindOfClass:[NVMTLTexture class]]) {
         nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
         return;
