@@ -2218,10 +2218,136 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
     std::unordered_set<nir_def *> active;
     bool progress = false;
 
+    auto decompose_const_offset = [](nir_def *addr, int32_t base_imm, int64_t &out_off) -> nir_def * {
+        int64_t acc = static_cast<int64_t>(base_imm);
+        nir_def *cur = addr;
+        for (int depth = 0; depth < 8 && cur; ++depth) {
+            nir_instr *parent = nir_def_instr(cur);
+            if (!parent || parent->type != nir_instr_type_alu) {
+                break;
+            }
+            nir_alu_instr *alu = nir_instr_as_alu(parent);
+            if (alu->op != nir_op_iadd || cur->bit_size != 64u || cur->num_components != 1u) {
+                break;
+            }
+            if (nir_src_is_const(alu->src[1].src) && alu->src[0].src.ssa->num_components == 1u &&
+                alu->src[0].swizzle[0] == 0u) {
+                acc = static_cast<int64_t>(static_cast<uint64_t>(acc) +
+                                           static_cast<uint64_t>(nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0])));
+                cur = alu->src[0].src.ssa;
+            } else if (nir_src_is_const(alu->src[0].src) && alu->src[1].src.ssa->num_components == 1u &&
+                       alu->src[1].swizzle[0] == 0u) {
+                acc = static_cast<int64_t>(static_cast<uint64_t>(acc) +
+                                           static_cast<uint64_t>(nir_src_comp_as_uint(alu->src[0].src, alu->src[0].swizzle[0])));
+                cur = alu->src[1].src.ssa;
+            } else {
+                break;
+            }
+        }
+        out_off = acc;
+        return cur;
+    };
+
+    struct SlotInfo {
+        nir_def *buf_base = nullptr;
+        nir_def *size64 = nullptr;
+    };
+    struct PredKey {
+        uint8_t is_root;
+        uint32_t slot;
+        nir_def *base;
+        int64_t const_off;
+        uint32_t access_bytes;
+        bool operator==(const PredKey &o) const {
+            return is_root == o.is_root && slot == o.slot && base == o.base &&
+                   const_off == o.const_off && access_bytes == o.access_bytes;
+        }
+    };
+    struct PredKeyHash {
+        size_t operator()(const PredKey &k) const {
+            size_t h = std::hash<const void *> {}(k.base);
+            h ^= std::hash<int64_t> {}(k.const_off) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            h ^= std::hash<uint64_t> {}((static_cast<uint64_t>(k.is_root) << 40) |
+                                        (static_cast<uint64_t>(k.slot) << 16) | k.access_bytes) +
+                 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct LimitKey {
+        uint32_t slot;
+        uint32_t access_bytes;
+        bool operator==(const LimitKey &o) const { return slot == o.slot && access_bytes == o.access_bytes; }
+    };
+    struct LimitKeyHash {
+        size_t operator()(const LimitKey &k) const {
+            return std::hash<uint64_t> {}((static_cast<uint64_t>(k.slot) << 32) | k.access_bytes);
+        }
+    };
+    struct BaseOffKey {
+        uint32_t slot;
+        nir_def *base;
+        bool operator==(const BaseOffKey &o) const { return slot == o.slot && base == o.base; }
+    };
+    struct BaseOffKeyHash {
+        size_t operator()(const BaseOffKey &k) const {
+            size_t h = std::hash<const void *> {}(k.base);
+            return h ^ (std::hash<uint32_t> {}(k.slot) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+        }
+    };
+
     nir_foreach_function_impl(impl, nir) {
         nir_builder b = nir_builder_create(impl);
+        nir_builder entry_b = nir_builder_at(nir_before_impl(impl));
+        std::unordered_map<uint32_t, SlotInfo> slot_cache;
+        std::unordered_map<LimitKey, std::pair<nir_def *, nir_def *>, LimitKeyHash> limit_cache;
+        std::unordered_map<PredKey, nir_def *, PredKeyHash> block_preds;
+        std::unordered_map<BaseOffKey, nir_def *, BaseOffKeyHash> block_base_offs;
         bool impl_progress = false;
+
+        auto get_slot_info = [&](uint32_t slot) -> SlotInfo {
+            auto it = slot_cache.find(slot);
+            if (it != slot_cache.end()) {
+                return it->second;
+            }
+            _nir_ldc_nv_indices base_idx {};
+            base_idx.align_mul = 8u;
+            base_idx.access = ACCESS_CAN_REORDER;
+            nir_def *buf_base = _nir_build_ldc_nv(
+                &entry_b, 1u, 64u,
+                nir_imm_int(&entry_b, NV_ROOT_CBUF_INDEX),
+                nir_imm_int(&entry_b, static_cast<int>(NV_ROOT_CBUF_BUFFERS_OFFSET + slot * 8u)),
+                base_idx);
+
+            _nir_ldc_nv_indices size_idx {};
+            size_idx.align_mul = 4u;
+            size_idx.access = ACCESS_CAN_REORDER;
+            nir_def *buf_size32 = _nir_build_ldc_nv(
+                &entry_b, 1u, 32u,
+                nir_imm_int(&entry_b, NV_ROOT_CBUF_INDEX),
+                nir_imm_int(&entry_b, static_cast<int>(NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + slot * 4u)),
+                size_idx);
+
+            SlotInfo info {buf_base, nir_u2u64(&entry_b, buf_size32)};
+            slot_cache.emplace(slot, info);
+            return info;
+        };
+
+        auto get_limit_info = [&](uint32_t slot, uint32_t access_bytes, const SlotInfo &si) -> std::pair<nir_def *, nir_def *> {
+            const LimitKey lk {slot, access_bytes};
+            auto it = limit_cache.find(lk);
+            if (it != limit_cache.end()) {
+                return it->second;
+            }
+            nir_def *size_ok = nir_uge_imm(&entry_b, si.size64, access_bytes);
+            nir_def *limit = nir_iadd_imm(&entry_b, si.size64, -static_cast<int64_t>(access_bytes));
+            auto pair = std::make_pair(size_ok, limit);
+            limit_cache.emplace(lk, pair);
+            return pair;
+        };
+
         nir_foreach_block(block, impl) {
+            block_preds.clear();
+            block_base_offs.clear();
             nir_foreach_instr_safe(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) {
                     continue;
@@ -2250,50 +2376,65 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir) {
                 RootBufTrace origin = trace_root_buf_origin(addr, memo, active, 0, &saw_cycle);
 
                 b.cursor = nir_before_instr(instr);
-                nir_def *eff_addr = base_imm ? nir_iadd_imm(&b, addr, base_imm) : addr;
+                bool has_uaddr = false;
+                nir_def *uaddr = nullptr;
                 if (is_nv) {
-                    nir_def *uaddr = intr->src[1].ssa;
+                    uaddr = intr->src[1].ssa;
                     if (uaddr && (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 0u)) {
-                        eff_addr = nir_iadd(&b, eff_addr, nir_u2u64(&b, uaddr));
+                        has_uaddr = true;
                         origin = {RootBufOrigin::None, 0u};
                     }
                 }
 
+                int64_t const_off = 0;
+                nir_def *canon_base = has_uaddr ? nullptr : decompose_const_offset(addr, base_imm, const_off);
                 nir_def *in_bounds = nullptr;
-                if (origin.kind == RootBufOrigin::Single) {
-                    _nir_ldc_nv_indices base_idx {};
-                    base_idx.align_mul = 8u;
-                    base_idx.access = ACCESS_CAN_REORDER;
-                    nir_def *buf_base = _nir_build_ldc_nv(
-                        &b, 1u, 64u,
-                        nir_imm_int(&b, NV_ROOT_CBUF_INDEX),
-                        nir_imm_int(&b, static_cast<int>(NV_ROOT_CBUF_BUFFERS_OFFSET + origin.slot * 8u)),
-                        base_idx);
-
-                    _nir_ldc_nv_indices size_idx {};
-                    size_idx.align_mul = 4u;
-                    size_idx.access = ACCESS_CAN_REORDER;
-                    nir_def *buf_size32 = _nir_build_ldc_nv(
-                        &b, 1u, 32u,
-                        nir_imm_int(&b, NV_ROOT_CBUF_INDEX),
-                        nir_imm_int(&b, static_cast<int>(NV_ROOT_CBUF_BUFFER_SIZES_OFFSET + origin.slot * 4u)),
-                        size_idx);
-
-                    nir_def *size64 = nir_u2u64(&b, buf_size32);
-                    nir_def *off64 = nir_isub(&b, eff_addr, buf_base);
-                    if (access_bytes == 1u) {
-                        in_bounds = nir_ult(&b, off64, size64);
-                    } else {
-                        nir_def *limit = nir_iadd_imm(&b, size64, -static_cast<int64_t>(access_bytes));
-                        in_bounds = nir_iand(&b, nir_uge_imm(&b, size64, access_bytes), nir_uge(&b, limit, off64));
+                const PredKey pkey {static_cast<uint8_t>(origin.kind == RootBufOrigin::Single ? 1u : 0u),
+                                    origin.kind == RootBufOrigin::Single ? origin.slot : 0u,
+                                    canon_base,
+                                    const_off,
+                                    access_bytes};
+                if (!has_uaddr) {
+                    auto pit = block_preds.find(pkey);
+                    if (pit != block_preds.end()) {
+                        in_bounds = pit->second;
                     }
-                } else {
-                    // Non-root pointers (e.g. argument buffers or device pointers loaded from memory):
-                    // reject null/low-page and negative sign-extended offsets off null while preserving
-                    // the full user GPUVA range across Turing/Ampere/Ada/Blackwell.
-                    in_bounds = nir_iand(&b,
-                                         nir_uge_imm(&b, eff_addr, 0x10000ull),
-                                         nir_ult_imm(&b, eff_addr, 0xffff000000000000ull));
+                }
+
+                if (!in_bounds) {
+                    if (origin.kind == RootBufOrigin::Single) {
+                        const SlotInfo si = get_slot_info(origin.slot);
+                        const BaseOffKey bok {origin.slot, canon_base};
+                        nir_def *base_off64 = nullptr;
+                        auto bit = block_base_offs.find(bok);
+                        if (bit != block_base_offs.end()) {
+                            base_off64 = bit->second;
+                        } else {
+                            base_off64 = nir_isub(&b, canon_base, si.buf_base);
+                            block_base_offs.emplace(bok, base_off64);
+                        }
+                        nir_def *off64 = (const_off != 0) ? nir_iadd_imm(&b, base_off64, const_off) : base_off64;
+                        if (access_bytes == 1u) {
+                            in_bounds = nir_ult(&b, off64, si.size64);
+                        } else {
+                            const auto [size_ok, limit] = get_limit_info(origin.slot, access_bytes, si);
+                            in_bounds = nir_iand(&b, size_ok, nir_uge(&b, limit, off64));
+                        }
+                    } else {
+                        // Non-root pointers (e.g. argument buffers or device pointers loaded from memory):
+                        // reject null/low-page and negative sign-extended offsets off null while preserving
+                        // the full user GPUVA range across Turing/Ampere/Ada/Blackwell.
+                        nir_def *eff_addr = base_imm ? nir_iadd_imm(&b, addr, base_imm) : addr;
+                        if (has_uaddr) {
+                            eff_addr = nir_iadd(&b, eff_addr, nir_u2u64(&b, uaddr));
+                        }
+                        in_bounds = nir_iand(&b,
+                                             nir_uge_imm(&b, eff_addr, 0x10000ull),
+                                             nir_ult_imm(&b, eff_addr, 0xffff000000000000ull));
+                    }
+                    if (!has_uaddr) {
+                        block_preds.emplace(pkey, in_bounds);
+                    }
                 }
 
                 if (is_nv) {

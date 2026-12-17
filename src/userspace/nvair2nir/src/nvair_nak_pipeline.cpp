@@ -1442,6 +1442,42 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
 
         if (cand->info.stage == MESA_SHADER_FRAGMENT && compiler->dev.sm >= 73u) {
+            // Vectorize naturally-aligned 32/64-bit fragment global loads before converting them to
+            // predicated load_global_nv (which blocks nak_postprocess_nir's late vectorization pass).
+            nir_load_store_vectorize_options vec_opts {};
+            vec_opts.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_ssbo);
+            vec_opts.callback = [](unsigned align_mul,
+                                   unsigned align_offset,
+                                   unsigned bit_size,
+                                   unsigned num_components,
+                                   int64_t hole_size,
+                                   nir_intrinsic_instr *low,
+                                   nir_intrinsic_instr *high,
+                                   void *cb_data) -> bool {
+                (void)cb_data;
+                if (hole_size > 0 || !low || !high || low->intrinsic != high->intrinsic) {
+                    return false;
+                }
+                if (low->intrinsic != nir_intrinsic_load_global &&
+                    low->intrinsic != nir_intrinsic_load_global_constant) {
+                    return false;
+                }
+                if (bit_size != 32u && bit_size != 64u) {
+                    return false;
+                }
+                if (num_components > 4u || !util_is_power_of_two_nonzero(num_components)) {
+                    return false;
+                }
+                const unsigned byte_load = num_components * (bit_size / 8u);
+                if (byte_load > 16u || !util_is_power_of_two_nonzero(byte_load)) {
+                    return false;
+                }
+                const unsigned combined_align = nir_combined_align(align_mul, align_offset);
+                return combined_align >= 4u && byte_load <= combined_align;
+            };
+            if (nir_opt_load_store_vectorize(cand, &vec_opts)) {
+                nir_opt_dce(cand);
+            }
             nvair_opt_bounds_check_frag_global_loads(cand);
         }
 

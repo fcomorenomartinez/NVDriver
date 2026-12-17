@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __APPLE__
@@ -32,6 +33,8 @@
 #include <process.h>
 #include <sys/stat.h>
 #else
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -40,7 +43,7 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kCacheFormatVersion = 45u;
-static constexpr uint32_t kDiskCacheVersion = 110u;
+static constexpr uint32_t kDiskCacheVersion = 111u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -522,10 +525,128 @@ void compute_compile_cache_key(uint8_t sm,
     sha256_final(ctx, out_key);
 }
 
+static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
+#if defined(_WIN32)
+    (void)cache_dir;
+#else
+    if (!cache_dir || !cache_dir[0]) {
+        return;
+    }
+    static auto *s_mu = new std::mutex();
+    static auto *s_seen = new std::unordered_set<std::string>();
+    std::string dir(cache_dir);
+    {
+        std::lock_guard<std::mutex> lock(*s_mu);
+        if (!s_seen->insert(dir).second) {
+            return;
+        }
+    }
+    if (::access(dir.c_str(), R_OK | W_OK | X_OK) != 0) {
+        return;
+    }
+    const std::string marker = dir + "/.cache_version";
+    auto read_marker = [](const std::string &path) -> uint32_t {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            return 0u;
+        }
+        char buf[32] {};
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1u);
+        ::close(fd);
+        if (n <= 0) {
+            return 0u;
+        }
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(buf, &end, 10);
+        return (end != buf && v <= UINT32_MAX) ? static_cast<uint32_t>(v) : 0u;
+    };
+    if (read_marker(marker) >= kDiskCacheVersion) {
+        return;
+    }
+    try {
+        // Capture only value-owned directory string; touch no globals so exit() cannot race destructors.
+        std::thread([dir, marker]() {
+            DIR *dp = ::opendir(dir.c_str());
+            if (!dp) {
+                return;
+            }
+            struct dirent *ent = nullptr;
+            while ((ent = ::readdir(dp)) != nullptr) {
+                const char *name = ent->d_name;
+                if (!name || name[0] == '.') {
+                    continue;
+                }
+                const size_t len = std::strlen(name);
+                if (len <= 7u || std::memcmp(name + len - 7u, ".nvsass", 7u) != 0) {
+                    continue;
+                }
+                const std::string full = dir + "/" + name;
+#if defined(DT_REG) && defined(DT_UNKNOWN)
+                if (ent->d_type != DT_REG) {
+                    if (ent->d_type != DT_UNKNOWN) {
+                        continue;
+                    }
+                    struct stat st {};
+                    if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                        continue;
+                    }
+                }
+#else
+                struct stat st {};
+                if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+#endif
+                const int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) {
+                    continue;
+                }
+                uint32_t hdr[2] {};
+                const ssize_t n = ::read(fd, hdr, sizeof(hdr));
+                ::close(fd);
+                // Strictly '<' so an older running driver never deletes a newer driver's cached shaders.
+                if (n == static_cast<ssize_t>(sizeof(hdr)) && hdr[0] == kCacheMagic && hdr[1] < kDiskCacheVersion) {
+                    ::unlink(full.c_str());
+                }
+            }
+            ::closedir(dp);
+
+            // Re-check marker so we never downgrade a marker written concurrently by a newer driver.
+            const int rfd = ::open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (rfd >= 0) {
+                char buf[32] {};
+                const ssize_t n = ::read(rfd, buf, sizeof(buf) - 1u);
+                ::close(rfd);
+                if (n > 0) {
+                    char *end = nullptr;
+                    const unsigned long v = std::strtoul(buf, &end, 10);
+                    if (end != buf && v >= kDiskCacheVersion) {
+                        return;
+                    }
+                }
+            }
+            const std::string tmp = marker + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+            const int wfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (wfd >= 0) {
+                char out[32] {};
+                const int olen = std::snprintf(out, sizeof(out), "%u\n", kDiskCacheVersion);
+                const bool ok = (olen > 0 && ::write(wfd, out, static_cast<size_t>(olen)) == olen);
+                ::close(wfd);
+                if (!ok || ::rename(tmp.c_str(), marker.c_str()) != 0) {
+                    ::unlink(tmp.c_str());
+                }
+            }
+        }).detach();
+    } catch (...) {
+    }
+#endif
+}
+
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec) {
     if (!cache_dir || !cache_dir[0]) {
         return false;
     }
+    maybe_prune_obsolete_cache_async(cache_dir);
     const std::string path = std::string(cache_dir) + "/" + hex_key(key) + ".nvsass";
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -573,6 +694,7 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
         return false;
     }
     make_dir_if_needed(cache_dir);
+    maybe_prune_obsolete_cache_async(cache_dir);
 
     const std::string base = std::string(cache_dir) + "/" + hex_key(key);
     const std::string final_path = base + ".nvsass";
