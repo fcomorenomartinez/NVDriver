@@ -230,7 +230,8 @@ typedef struct NVRMDisplayLutUpdate {
     uint32_t entryCount;
     uint32_t bitWidth;
     uint8_t enabled;
-    uint8_t reserved[3];
+    uint8_t isFp16;
+    uint8_t reserved[2];
 } NVRMDisplayLutUpdate;
 
 typedef struct NVRMDisplayLayerFlip {
@@ -340,6 +341,10 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_alloc(NVRMOpenAdapter *adapter,
 NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1);
 
 // Offline means synchronous preemption succeeded but the replacement is unavailable.
 // Any other failure leaves the previous channel's access unresolved.
