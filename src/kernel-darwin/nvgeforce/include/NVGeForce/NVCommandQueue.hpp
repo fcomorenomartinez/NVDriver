@@ -68,7 +68,7 @@ class NVSegmentResourceList : public IOAccelSegmentResourceList {
     typedef IOAccelSegmentResourceList super;
 
 private:
-    static constexpr uint32_t kInlineGroups = 64U;
+    static constexpr uint32_t kInlineGroups = 16U;
     static constexpr uint32_t kSlotsPerGroup = 6U;
     uint8_t _inlineWriteBits[kInlineGroups] {};
     uint8_t *_dynWriteBits = nullptr;
@@ -344,6 +344,7 @@ private:
     uint32_t _cbTsTag = 0;
     bool _cbNeedStartTimestamp = false;
     bool _needPostWaitCacheInval = false;
+    bool _needPostWaitSysmemInval = false;
     int32_t _lastQueueStampIdx = -1;
     uint32_t _lastQueueStampVal = 0;
 

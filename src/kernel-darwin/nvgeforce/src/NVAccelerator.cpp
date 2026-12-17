@@ -459,6 +459,8 @@ bool NVAccelerator::start(IOService *provider) {
         _statusPage->version = kNVStatusPageVersion;
         _statusPage->channelResetGen = 0U;
         _statusPage->ptimerSeq = 0U;
+        _statusPage->flags = kNVStatusPageFlagHasFallbackInfo;
+        _statusPage->reserved0 = 0U;
     } else {
         OSSafeReleaseNULL(_statusPageMem);
         _statusPage = nullptr;
@@ -856,6 +858,12 @@ void NVAccelerator::wakeAllChannels() {
     __atomic_fetch_add(&_channelWaitEpoch, 1ULL, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&_totalChannelWaiters, __ATOMIC_SEQ_CST) != 0U) {
         thread_wakeup(&_channelWaitEpoch);
+    }
+}
+
+void NVAccelerator::markFallbackChannelActive() {
+    if (_statusPage != nullptr) {
+        __atomic_fetch_or(&_statusPage->flags, kNVStatusPageFlagFallbackChannelActive, __ATOMIC_RELEASE);
     }
 }
 
@@ -2561,6 +2569,7 @@ bool NVAccelerator::parkVramHandle(NVRMMemoryHandle *rmMem,
         (!scanout && rmDesc.sizeBytes <= kVramSubAllocMaxBytes) ||
         rmDesc.sizeBytes > maxEntryBytes ||
         rmDesc.sizeBytes > maxTotalBytes ||
+        ((rmDesc.flags & NVRM_MEM_FLAG_COMPRESSED) != 0 && _gpuInfo.smVersion < 100U) ||
         __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return false;
     }
@@ -3825,6 +3834,12 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVBar1Length", static_cast<uint64_t>(_gpuInfo.bar1Length), 64);
     setProperty("NVBar1WcRingCap", static_cast<uint64_t>(_gpuInfo.bar1WcBudgetBytes), 64);
     setProperty("NVCompressionSupported", (_gpuInfo.compressionSupported != 0) ? kOSBooleanTrue : kOSBooleanFalse);
+    if (_gpuInfo.zcullInfoValid != 0) {
+        if (OSData *zcData = OSData::withBytes(_gpuInfo.zcullInfo, sizeof(_gpuInfo.zcullInfo))) {
+            setProperty("NVZcullInfo", zcData);
+            zcData->release();
+        }
+    }
     {
         NVScopedLock properties(_propertyLock);
         publishResetGenerationLocked();
@@ -4153,7 +4168,8 @@ IOAccelStatistics2 *NVAccelerator::newStatistics() {
 IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccelerator(this); }
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
-    if (_rmAdapter != nullptr &&
+    if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE) &&
+        _rmAdapter != nullptr &&
         nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr)) {
         return 0xC0U;
     }

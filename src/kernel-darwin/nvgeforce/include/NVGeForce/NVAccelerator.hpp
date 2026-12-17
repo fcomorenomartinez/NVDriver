@@ -35,6 +35,8 @@ struct NVPagingTexBlitDesc;
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350U;
 static constexpr uint32_t kNVStatusPageVersion = 1U;
+static constexpr uint32_t kNVStatusPageFlagHasFallbackInfo = (1U << 0);
+static constexpr uint32_t kNVStatusPageFlagFallbackChannelActive = (1U << 1);
 
 class NVScopedLock {
 public:
@@ -78,8 +80,10 @@ struct NVSharedStatusPage {
     uint32_t vramPressureTier;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
+    uint32_t flags;
+    uint32_t reserved0;
 };
-static_assert(sizeof(NVSharedStatusPage) == 40U, "NVSharedStatusPage must be 40 bytes");
+static_assert(sizeof(NVSharedStatusPage) == 48U, "NVSharedStatusPage must be 48 bytes");
 
 class NVStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(NVStatistics);
@@ -407,6 +411,8 @@ public:
     uint64_t getTsPoolBaseGpuVa() const { return _tsPoolGpuVa; }
     uint8_t *getTsPoolCpuPtr() const;
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }
+    bool isPmQuiesced() const { return __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE); }
+    void markFallbackChannelActive();
     uint32_t getStampOffset(int stampIndex) const;
     void *getStampCpuPtr() const;
     uint64_t getStampGpuVa(int stampIndex) const;

@@ -374,6 +374,12 @@ void rmResumePerfBoost(NVRMOpenAdapter *adapter) {
     }
 }
 
+static constexpr uint32_t kPerfBoostDurationSec = 5U;
+static constexpr uint32_t kPerfBoostIdleMs = kPerfBoostDurationSec * 1000U;
+static constexpr uint64_t kPerfBoostIdleNs = static_cast<uint64_t>(kPerfBoostDurationSec) * 1000000000ULL;
+static constexpr uint64_t kPerfBoostIdleClearNs = kPerfBoostIdleNs - 200000000ULL;
+static constexpr uint64_t kPerfBoostRefreshNs = 1500000000ULL;
+
 static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_param_t param1) {
     (void)param1;
     auto *adapter = static_cast<NVRMOpenAdapter *>(param0);
@@ -382,7 +388,7 @@ static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_para
     }
     __atomic_add_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_ACQ_REL);
     bool needRearm = false;
-    uint32_t rearmMs = 15000U;
+    uint32_t rearmMs = kPerfBoostIdleMs;
     if (__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         uint64_t abstime = 0;
@@ -390,12 +396,13 @@ static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_para
         clock_get_uptime(&abstime);
         absolutetime_to_nanoseconds(abstime, &nowNs);
         const uint64_t lastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
-        if (nowNs >= lastNs && (nowNs - lastNs) >= 14800000000ULL) {
+        if (nowNs >= lastNs && (nowNs - lastNs) >= kPerfBoostIdleClearNs) {
             rmSetRatedTdpFloor(adapter, false);
         } else if (__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
             const uint64_t elapsedNs = (nowNs >= lastNs) ? (nowNs - lastNs) : 0ULL;
-            const uint64_t remMs = (elapsedNs < 15000000000ULL) ? ((15000000000ULL - elapsedNs) / 1000000ULL + 50ULL) : 500ULL;
-            rearmMs = static_cast<uint32_t>((remMs > 15000ULL) ? 15000ULL : remMs);
+            const uint64_t remMs =
+                (elapsedNs < kPerfBoostIdleNs) ? ((kPerfBoostIdleNs - elapsedNs) / 1000000ULL + 50ULL) : 500ULL;
+            rearmMs = static_cast<uint32_t>((remMs > kPerfBoostIdleMs) ? kPerfBoostIdleMs : remMs);
             needRearm = true;
         }
     }
@@ -433,7 +440,7 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
                               DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA, _YES) |
                               DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA_PRIORITY, _HIGH) |
                               DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES);
-                boost.duration = 15U;
+                boost.duration = kPerfBoostDurationSec;
                 NV_STATUS st =
                     rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
                 if (st == NV_ERR_INVALID_ARGUMENT) {
@@ -455,7 +462,7 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
                     !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
                     !__atomic_exchange_n(&adapter->perfBoostIdlePending, true, __ATOMIC_ACQ_REL)) {
                     uint64_t deadline = 0;
-                    clock_interval_to_deadline(15000U, kMillisecondScale, &deadline);
+                    clock_interval_to_deadline(kPerfBoostIdleMs, kMillisecondScale, &deadline);
                     thread_call_enter_delayed(adapter->perfBoostIdleCall, deadline);
                 }
                 rmReleasePerfBoostEnter(adapter);
@@ -1261,6 +1268,39 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
         cbcInfo.Size > 0 &&
         cbcInfo.MaxCompbitLine > 0) {
         adapter->info.compressionSupported = 1U;
+    }
+
+    // Probe ZCULL geometry via GSP-RM (Turing+) for clear-only single-pass coarse-Z culling.
+    adapter->info.zcullInfoValid = 0;
+    adapter->info.zcullNoCtxswSupported = 0;
+    memset(adapter->info.zcullInfo, 0, sizeof(adapter->info.zcullInfo));
+    if (adapter->info.smVersion >= 75U) {
+        NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS zcull {};
+        if (rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, &zcull, sizeof(zcull)) == NV_OK &&
+            zcull.subregionCount >= 1U &&
+            zcull.subregionCount <= 16U &&
+            zcull.pixelSquaresByAliquots > 0U &&
+            zcull.aliquotTotal > 0U &&
+            zcull.subregionWidthAlignPixels > 0U &&
+            zcull.subregionHeightAlignPixels > 0U) {
+            adapter->info.zcullInfo[0] = zcull.widthAlignPixels;
+            adapter->info.zcullInfo[1] = zcull.heightAlignPixels;
+            adapter->info.zcullInfo[2] = zcull.pixelSquaresByAliquots;
+            adapter->info.zcullInfo[3] = zcull.aliquotTotal;
+            adapter->info.zcullInfo[4] = zcull.zcullRegionByteMultiplier;
+            adapter->info.zcullInfo[5] = zcull.zcullRegionHeaderSize;
+            adapter->info.zcullInfo[6] = zcull.zcullSubregionHeaderSize;
+            adapter->info.zcullInfo[7] = zcull.subregionCount;
+            adapter->info.zcullInfo[8] = zcull.subregionWidthAlignPixels;
+            adapter->info.zcullInfo[9] = zcull.subregionHeightAlignPixels;
+            adapter->info.zcullInfoValid = 1U;
+            NVRM_DBG("ZCULL info: aliquots=%u pxSq=%u subregions=%u align=%ux%u",
+                     zcull.aliquotTotal,
+                     zcull.pixelSquaresByAliquots,
+                     zcull.subregionCount,
+                     zcull.subregionWidthAlignPixels,
+                     zcull.subregionHeightAlignPixels);
+        }
     }
 
     // Query live GPU product name from GSP-RM across Turing through Blackwell.
@@ -2784,6 +2824,24 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
             return kIOReturnIOError;
         }
     }
+    if (ch->engineType == NVRM_ENGINE_GR && adapter->info.zcullInfoValid != 0) {
+        NV2080_CTRL_GR_CTXSW_ZCULL_MODE_PARAMS zm {};
+        zm.hChannel = ch->hChannel;
+        zm.hShareClient = hClient;
+        zm.hShareChannel = ch->hChannel;
+        zm.zcullMode = NV2080_CTRL_CTXSW_ZCULL_MODE_NO_CTXSW;
+        const NV_STATUS zst =
+            rmControl(hClient, adapter->rmSubDevice, NV2080_CTRL_CMD_GR_CTXSW_ZCULL_MODE, &zm, sizeof(zm));
+        static bool sZcullModeLogged = false;
+        if (zst == NV_OK) {
+            __atomic_store_n(&adapter->info.zcullNoCtxswSupported, 1U, __ATOMIC_RELEASE);
+            if (!__atomic_exchange_n(&sZcullModeLogged, true, __ATOMIC_RELAXED)) {
+                NVRM_LOG("bindChannelHwObjects: CTXSW_ZCULL_MODE_NO_CTXSW enabled");
+            }
+        } else if (!__atomic_exchange_n(&sZcullModeLogged, true, __ATOMIC_RELAXED)) {
+            NVRM_LOG("bindChannelHwObjects: CTXSW_ZCULL_MODE_NO_CTXSW unavailable (0x%x)", zst);
+        }
+    }
     return kIOReturnSuccess;
 }
 
@@ -3091,9 +3149,10 @@ void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, ui
             uint64_t nowNs = 0;
             clock_get_uptime(&abstime);
             absolutetime_to_nanoseconds(abstime, &nowNs);
-            const bool floorOff = !__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
+            const bool floorOff = !__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_RELAXED) &&
+                                  !__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
             uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
-            if ((floorOff || (nowNs - prevNs) >= 3000000000ULL) &&
+            if ((floorOff || (nowNs - prevNs) >= kPerfBoostRefreshNs) &&
                 rmTryAcquirePerfBoostEnter(adapter)) {
                 if (adapter->perfBoostCall != nullptr &&
                     __atomic_compare_exchange_n(

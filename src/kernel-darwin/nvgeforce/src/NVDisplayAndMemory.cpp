@@ -1358,10 +1358,12 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
     }
 
     if (commit && rc == kIOReturnSuccess) {
+        NVDisplayScanoutPin staleRetire[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
         {
             NVScopedLock guard(_flipLock);
             for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
                 if (layerUpdated[i]) {
+                    staleRetire[i] = _retirePins[i];
                     _retirePins[i] = _activePins[i];
                     _activePins[i] = newPins[i];
                 }
@@ -1369,6 +1371,9 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
             if (flipSeq != 0ULL) {
                 _activeTxnSeq = flipSeq;
             }
+        }
+        for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
+            releaseScanoutPin(staleRetire[i]);
         }
         if (outFlipSeq != nullptr) {
             *outFlipSeq = flipSeq;
@@ -1631,6 +1636,7 @@ NVChannel *NVTask::acquireFallbackChannel() {
     NVChannel *ch = _fallbackChannel;
     if (ch != nullptr) {
         ch->retain();
+        _accel->markFallbackChannelActive();
     }
     IOLockUnlock(_fallbackChLock);
     return ch;
@@ -1717,6 +1723,12 @@ bool NVResource::isGpuBackedBySysmem() const {
 }
 
 void NVResource::free() {
+    const uint8_t resType = accelResType(this);
+    if ((resType == 0x80U || resType == 0xC0U) && accelDevCacheSurface(this) != nullptr) {
+        NVGFX_LOG("NVResource::free: resource %p (type=0x%x) freed while IOSurfaceDeviceCache is still attached",
+                  this,
+                  resType);
+    }
     releaseSysPagingMappings();
     releaseBar1UserMapping();
     releaseStatusUserMapping();
@@ -1916,7 +1928,7 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
             return true;
         }
     }
-    if (!vidMem->getRmMemory()) {
+    if (!vidMem->getRmMemory() && !(_accel && _accel->isPmQuiesced())) {
         (void)vidMem->wire();
         if (!vidMem->getRmMemory() && _accel && !vidMem->isBar1CpuVisible()) {
             if (_accel->freeToPrepareMemory(vidMem)) {
@@ -3386,6 +3398,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     }
     if (vidMem != nullptr) {
         info.flags |= kNVResInfoFlagVram;
+        vidMem->lockMaps();
         if (vidMem->getRmMemory() != nullptr) {
             info.sizeBytes = vidMem->getLogicalSizeBytes();
             info.pteKind = vidMem->getPteKind();
@@ -3394,11 +3407,12 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
             }
         } else {
             info.sizeBytes = vidMem->getLength();
-            if ((_nvResFlags & kNVResFlagCompressed) != 0 && !_fallenBackToSysMem &&
-                _accel != nullptr && _accel->getGpuInfo().compressionSupported != 0) {
-                info.flags |= kNVResInfoFlagCompressed;
-            }
+            // Do not optimistically advertise compression before RM allocation succeeds;
+            // clear the request so a subsequent lazy wire() cannot flip compression on behind userspace.
+            vidMem->clearCompressionLocked();
+            _nvResFlags &= ~kNVResFlagCompressed;
         }
+        vidMem->unlockMaps();
     }
     if (_linearShadowInfo != nullptr) {
         info.flags |= kNVResInfoFlagBlockLinear;
@@ -4073,6 +4087,9 @@ bool NVVidMemory::allocPhysical() {
     }
     _rmMem = newRm;
     _rmMemDesc = newDesc;
+    if ((newDesc.flags & NVRM_MEM_FLAG_COMPRESSED) == 0) {
+        _nvResFlags &= ~kNVResFlagCompressed;
+    }
     _rmSubOffset = 0;
     _rmSubSize = 0;
     _vramSlabIdx = -1;

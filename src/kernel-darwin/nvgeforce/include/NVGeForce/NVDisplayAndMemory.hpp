@@ -549,6 +549,7 @@ public:
     bool isSubAllocated() const { return (_vramSlabIdx >= 0); }
     bool consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv);
     bool isCompressed() const { return (_rmMemDesc.flags & NVRM_MEM_FLAG_COMPRESSED) != 0; }
+    void clearCompressionLocked() { _nvResFlags &= ~kNVResFlagCompressed; }
     uint32_t getPteKind() const { return _rmMemDesc.pteKind; }
     uint64_t getPagingTag() const { return _pagingTag; }
     bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa);

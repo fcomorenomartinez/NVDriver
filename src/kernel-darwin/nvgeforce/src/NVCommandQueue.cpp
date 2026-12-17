@@ -66,10 +66,8 @@ bool NVSegmentResourceList::initWithSharedResourceList(IOAccelShared2 *shared,
         }
         bits = _dynWriteBits;
         resIds = _dynResIds;
-    } else {
-        memset(_inlineWriteBits, 0, numGroups);
-        memset(_inlineResIds, 0, static_cast<size_t>(numGroups) * kSlotsPerGroup * sizeof(uint32_t));
     }
+    // OSTypeAlloc + member initializers already zero _inlineWriteBits and _inlineResIds.
 
     const auto *hdrBytes = reinterpret_cast<const uint8_t *>(header);
     const uint32_t hdrGroups = *reinterpret_cast<const uint32_t *>(hdrBytes + 0x14U);
@@ -1000,8 +998,9 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
         }
     }
 
-    if (needSysmemRead || forceCacheInval) {
+    if (needSysmemRead) {
         // Turing through Ada/Hopper use L2_SYSMEM_INVALIDATE (0x0E); Blackwell (0xC96F+) uses L2_SYSMEM_NCOH_INVALIDATE (0x11).
+        // Pure-VRAM cross-channel waits only set forceCacheInval (SM L1/tex invalidation above) without L2 sysmem flush.
         const uint32_t invOp = (_chanInfo.clsGpfifo >= kClsGpfifoBlackwellA) ? kMemOpDOpL2SysmemNcohInvalidate
                                                                              : kMemOpDOpL2SysmemInvalidate;
         emitHostMemOp(pb, n, 0U, invOp);
@@ -2313,6 +2312,7 @@ void NVCommandQueue::free() {
     _cbTsSlot = -1;
     _cbTsTag = 0;
     _needPostWaitCacheInval = false;
+    _needPostWaitSysmemInval = false;
     _lastQueueStampIdx = -1;
     _lastQueueStampVal = 0;
     teardownChannel(_copyChannel, false);
@@ -2470,6 +2470,7 @@ void NVCommandQueue::commandQueueStop() {
     _cbTsTag = 0;
     _cbNeedStartTimestamp = false;
     _needPostWaitCacheInval = false;
+    _needPostWaitSysmemInval = false;
     _lastQueueStampIdx = -1;
     _lastQueueStampVal = 0;
     teardownChannel(_copyChannel, false);
@@ -2576,6 +2577,7 @@ void NVCommandQueue::processKernelCommand(const IOAccelKernelCommand *cmdStart, 
                 return;
             }
             _needPostWaitCacheInval |= wait;
+            _needPostWaitSysmemInval |= wait;
         }
     }
     super::processKernelCommand(cmdStart, cmdEnd);
@@ -2907,6 +2909,7 @@ IOReturn NVCommandQueue::syncResource(IOAccelSegmentResourceList *resourceList,
     channel->mergeEventExcluding(&syncEv, &_pendingBarrierEvent);
     if (hasForeignEventEntry(syncEv, channel->getStampIndex())) {
         _needPostWaitCacheInval = true;
+        _needPostWaitSysmemInval = true;
     }
     channel->writeEventBarrierCommand(nullptr, &_pendingBarrierEvent, &_pendingBarrier);
     _needSegmentPrologue = true;
@@ -2950,13 +2953,14 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                     (emitPro && _cbNeedStartTimestamp && _cbTsChannel == activeCh) ? _cbTsSlot : -1;
                 const uint32_t startTsTag = (startTsSlot >= 0) ? _cbTsTag : 0U;
                 const bool forceCacheInval = emitPro && _needPostWaitCacheInval;
+                const bool needSysmemRead = _segNeedSysmemRead || (emitPro && _needPostWaitSysmemInval);
                 // Fuse prologue + user GPFIFO into one _ringLock critical section; defer doorbell until epilogue.
                 bool emitted = false;
                 const IOReturn rc = activeCh->submitGpfifoWithPrologue(pkt->entries,
                                                                        count,
                                                                        emitPro,
                                                                        &_pendingBarrier,
-                                                                       _segNeedSysmemRead,
+                                                                       needSysmemRead,
                                                                        _segNeedInterSegWfi,
                                                                        forceCacheInval,
                                                                        startTsSlot,
@@ -2967,6 +2971,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                     _needSegmentPrologue = false;
                     _cbNeedStartTimestamp = false;
                     _needPostWaitCacheInval = false;
+                    _needPostWaitSysmemInval = false;
                     _pendingBarrier.count = 0;
                     if (_accel != nullptr && _accel->getEventMachine() != nullptr) {
                         _accel->getEventMachine()->initEvent(&_pendingBarrierEvent);
