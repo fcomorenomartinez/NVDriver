@@ -4737,16 +4737,19 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     for (uint32_t i = 0; i < req->layerCount; ++i) {
         const NVRMDisplayLayerFlip &in = req->layers[i];
         const uint32_t lIdx = in.layerIndex;
+        layerTouched[lIdx] = true;
         struct NvKmsKapiLayerRequestedConfig &lc = hc.layerRequestedConfig[lIdx];
         if (!in.enabled) {
             lc.config.surface = nullptr;
             lc.flags.surfaceChanged = NV_TRUE;
             applyLayerFmtAndCsc(
                 lc, head, lIdx, nullptr, false, false, nullptr, &nextCscActive[lIdx], &nextFmtSwapActive[lIdx]);
+            layerNextSurf[lIdx] = nullptr;
             continue;
         }
 
         NVRMDisplaySurfaceHandle *surf = in.surface;
+        layerNextSurf[lIdx] = surf;
         lc.config.surface = surf->surf;
         lc.config.compParams.compMode = in.blendMode == NVRM_DISPLAY_BLEND_PREMULT_ALPHA
                                             ? NVKMS_COMPOSITION_BLENDING_MODE_PREMULT_ALPHA
