@@ -238,6 +238,50 @@ static nir_mem_access_size_align sub4_global_access_size_align_cb(nir_intrinsic_
     return r;
 }
 
+static bool split_wide_global_nv_load(nir_builder *b, nir_intrinsic_instr *intr, void *) {
+    if (intr->intrinsic != nir_intrinsic_load_global_nv || intr->def.bit_size < 8u) {
+        return false;
+    }
+    const unsigned bytes = (intr->def.bit_size / 8u) * intr->def.num_components;
+    const uint32_t align_mul = nir_intrinsic_has_align_mul(intr) ? nir_intrinsic_align_mul(intr) : 1u;
+    const uint32_t align_off = nir_intrinsic_has_align_offset(intr) ? nir_intrinsic_align_offset(intr) : 0u;
+    const uint32_t eff_mul = (align_mul != 0u) ? align_mul : 1u;
+    const uint32_t eff_off = align_off % eff_mul;
+    const uint32_t align = nir_combined_align(eff_mul, eff_off);
+    if (bytes == 0u || bytes > NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t) ||
+        (bytes <= align && bytes <= 16u && util_is_power_of_two_nonzero(bytes))) {
+        return false;
+    }
+
+    b->cursor = nir_before_instr(&intr->instr);
+    const int base = nir_intrinsic_has_base(intr) ? nir_intrinsic_base(intr) : 0;
+    const auto access = nir_intrinsic_has_access(intr) ? nir_intrinsic_access(intr) : static_cast<gl_access_qualifier>(0);
+    nir_def *pieces[NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t)];
+    unsigned piece_count = 0u;
+    unsigned off = 0u;
+    while (off < bytes) {
+        const unsigned rem = bytes - off;
+        const uint32_t piece_align = nir_combined_align(eff_mul, (eff_off + off) % eff_mul);
+        unsigned chunk = std::min<unsigned>(std::min<unsigned>(16u, piece_align), 1u << (util_last_bit(rem) - 1u));
+        if (chunk == 0u) {
+            chunk = 1u;
+        }
+        const unsigned pcomps = (chunk >= 4u) ? (chunk / 4u) : 1u;
+        const unsigned pbits = (chunk >= 4u) ? 32u : (chunk * 8u);
+        _nir_load_global_nv_indices idx {};
+        idx.access = access;
+        idx.base = base + static_cast<int>(off);
+        idx.align_mul = chunk;
+        idx.align_offset = 0u;
+        pieces[piece_count++] =
+            _nir_build_load_global_nv(b, pcomps, pbits, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa, idx);
+        off += chunk;
+    }
+    nir_def_replace(
+        &intr->def, nir_extract_bits(b, pieces, piece_count, 0u, intr->def.num_components, intr->def.bit_size));
+    return true;
+}
+
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data) {
     const bool has_task = cb_data ? *static_cast<const bool *>(cb_data) : false;
     b->cursor = nir_before_instr(&intrin->instr);
@@ -1480,6 +1524,12 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
             nvair_opt_bounds_check_frag_global_loads(cand);
         }
+
+        // Upstream nak_postprocess_nir's nir_lower_mem_access_bit_sizes does not cover
+        // load_global_nv; split any wide, unaligned, or non-power-of-two predicated global
+        // loads before entering NAK (while preserving each load's bounds predicate and letting
+        // nir_lower_bit_size legalize any sub-32-bit unpacks).
+        nir_shader_intrinsics_pass(cand, split_wide_global_nv_load, nir_metadata_control_flow, nullptr);
 
         struct nak_shader_bin *out_bin =
             nak_compile_shader(cand,
