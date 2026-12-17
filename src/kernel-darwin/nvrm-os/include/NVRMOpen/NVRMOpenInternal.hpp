@@ -696,6 +696,7 @@ struct NVRMOpenAdapter {
     NvHandle rmRusd;
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
+    IOLock *perfBoostLock;
     NVRMGpuTelemetry rmLiveTelemetryCache;
     IOLock *backlightLock;
     bool backlightBusy;

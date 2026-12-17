@@ -250,14 +250,28 @@ static NV_STATUS rmControl(NvHandle hClient, NvHandle hObject, NvV32 cmd, void *
     return ops.params.control.status;
 }
 
-static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
-    if (adapter == nullptr || adapter->rmClient == 0 || adapter->rmSubDevice == 0) {
-        return;
+static constexpr uint32_t kPerfBoostDurationSec = 5U;
+static constexpr uint32_t kPerfBoostIdleMs = kPerfBoostDurationSec * 1000U;
+static constexpr uint64_t kPerfBoostIdleNs = static_cast<uint64_t>(kPerfBoostDurationSec) * 1000000000ULL;
+static constexpr uint64_t kPerfBoostIdleClearNs = kPerfBoostIdleNs - 200000000ULL;
+static constexpr uint64_t kPerfBoostRefreshNs = 1500000000ULL;
+
+static bool rmSetRatedTdpFloor(NVRMOpenAdapter *adapter,
+                               bool enable,
+                               bool checkIdle = false,
+                               bool *outStillBusy = nullptr) {
+    if (outStillBusy != nullptr) {
+        *outStillBusy = false;
     }
+    if (adapter == nullptr || adapter->rmClient == 0 || adapter->rmSubDevice == 0) {
+        return false;
+    }
+    NVScopedLock guard(adapter->perfBoostLock);
     if (enable) {
         if (__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
-            return;
+            __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+            return false;
         }
         NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS tdp {};
         tdp.client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL;
@@ -273,18 +287,35 @@ static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
         if (st == NV_OK) {
             const uint32_t vpTag = (tdp.vPstateType == NV2080_CTRL_PERF_VPSTATE_RATED_TDP) ? 2U : 1U;
             __atomic_store_n(&adapter->ratedTdpVpstate, vpTag, __ATOMIC_RELEASE);
-            __atomic_store_n(&adapter->ratedTdpFloorActive, true, __ATOMIC_RELEASE);
-        } else if (st == NV_ERR_NOT_SUPPORTED ||
-                   st == NV_ERR_INSUFFICIENT_PERMISSIONS ||
-                   st == NV_ERR_OBJECT_NOT_FOUND ||
-                   st == NV_ERR_INVALID_ARGUMENT) {
+            __atomic_store_n(&adapter->ratedTdpFloorActive, true, __ATOMIC_SEQ_CST);
+            return true;
+        } else if ((st == NV_ERR_NOT_SUPPORTED ||
+                    st == NV_ERR_INSUFFICIENT_PERMISSIONS ||
+                    st == NV_ERR_OBJECT_NOT_FOUND ||
+                    st == NV_ERR_INVALID_ARGUMENT) &&
+                   !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&adapter->ratedTdpUnsupported, true, __ATOMIC_RELEASE);
+            NVRM_LOG("rmSetRatedTdpFloor: unavailable (0x%x), disabling until resume", st);
         }
-        return;
+        return false;
     }
-    if (!__atomic_exchange_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_ACQ_REL)) {
-        return;
+    if (!__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
+        return false;
     }
+    if (checkIdle) {
+        uint64_t abstime = 0;
+        uint64_t nowNs = 0;
+        clock_get_uptime(&abstime);
+        absolutetime_to_nanoseconds(abstime, &nowNs);
+        const uint64_t lastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
+        if (nowNs < lastNs || (nowNs - lastNs) < kPerfBoostIdleClearNs) {
+            if (outStillBusy != nullptr) {
+                *outStillBusy = true;
+            }
+            return false;
+        }
+    }
+    __atomic_store_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_SEQ_CST);
     const uint32_t vpTag = __atomic_load_n(&adapter->ratedTdpVpstate, __ATOMIC_ACQUIRE);
     NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS tdp {};
     tdp.client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL;
@@ -293,6 +324,7 @@ static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
         (vpTag == 2U) ? NV2080_CTRL_PERF_VPSTATE_RATED_TDP : NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST;
     (void)rmControl(
         adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
+    return true;
 }
 
 void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter) {
@@ -375,17 +407,15 @@ void rmResumePerfBoost(NVRMOpenAdapter *adapter) {
     if (adapter == nullptr) {
         return;
     }
+    __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpWakeImmediate, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
     if (__atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_and(&adapter->perfBoostEnterState, ~kPerfBoostStopped, __ATOMIC_ACQ_REL);
     }
 }
-
-static constexpr uint32_t kPerfBoostDurationSec = 5U;
-static constexpr uint32_t kPerfBoostIdleMs = kPerfBoostDurationSec * 1000U;
-static constexpr uint64_t kPerfBoostIdleNs = static_cast<uint64_t>(kPerfBoostDurationSec) * 1000000000ULL;
-static constexpr uint64_t kPerfBoostIdleClearNs = kPerfBoostIdleNs - 200000000ULL;
-static constexpr uint64_t kPerfBoostRefreshNs = 1500000000ULL;
 
 static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_param_t param1) {
     (void)param1;
@@ -402,22 +432,23 @@ static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_para
         uint64_t nowNs = 0;
         clock_get_uptime(&abstime);
         absolutetime_to_nanoseconds(abstime, &nowNs);
-        const uint64_t lastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
-        if (nowNs >= lastNs && (nowNs - lastNs) >= kPerfBoostIdleClearNs) {
-            const bool wasActive = __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
-            rmSetRatedTdpFloor(adapter, false);
-            if (wasActive) {
-                __atomic_store_n(&adapter->ratedTdpWakeImmediate, true, __ATOMIC_RELEASE);
-            }
-        } else if (__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
-            const uint64_t elapsedNs = (nowNs >= lastNs) ? (nowNs - lastNs) : 0ULL;
+        bool stillBusy = false;
+        if (rmSetRatedTdpFloor(adapter, false, true, &stillBusy)) {
+            __atomic_store_n(&adapter->ratedTdpWakeImmediate, true, __ATOMIC_RELEASE);
+        } else if (stillBusy || __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
+            const uint64_t curLastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
+            const uint64_t elapsedNs = (nowNs >= curLastNs) ? (nowNs - curLastNs) : 0ULL;
             const uint64_t remMs =
                 (elapsedNs < kPerfBoostIdleNs) ? ((kPerfBoostIdleNs - elapsedNs) / 1000000ULL + 50ULL) : 500ULL;
             rearmMs = static_cast<uint32_t>((remMs > kPerfBoostIdleMs) ? kPerfBoostIdleMs : remMs);
             needRearm = true;
         }
     }
-    __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->perfBoostIdlePending, false, __ATOMIC_SEQ_CST);
+    if (!needRearm && __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_SEQ_CST)) {
+        needRearm = true;
+        rearmMs = kPerfBoostIdleMs;
+    }
     if (needRearm && rmTryAcquirePerfBoostEnter(adapter)) {
         if (adapter->perfBoostIdleCall != nullptr &&
             __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
@@ -455,7 +486,7 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
                 boost.duration = kPerfBoostDurationSec;
                 NV_STATUS st =
                     rmControl(adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_BOOST, &boost, sizeof(boost));
-                if (st == NV_ERR_INVALID_ARGUMENT) {
+                if (st == NV_ERR_INVALID_ARGUMENT || st == NV_ERR_NOT_SUPPORTED) {
                     boost.flags = DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CMD, _BOOST_TO_MAX) |
                                   DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _CUDA, _NO) |
                                   DRF_DEF(2080, _CTRL_PERF_BOOST_FLAGS, _ASYNC, _YES);
@@ -472,7 +503,7 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
                 if (adapter->perfBoostIdleCall != nullptr &&
                     __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
                     !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) &&
-                    !__atomic_exchange_n(&adapter->perfBoostIdlePending, true, __ATOMIC_ACQ_REL)) {
+                    !__atomic_exchange_n(&adapter->perfBoostIdlePending, true, __ATOMIC_SEQ_CST)) {
                     uint64_t deadline = 0;
                     clock_interval_to_deadline(kPerfBoostIdleMs, kMillisecondScale, &deadline);
                     thread_call_enter_delayed(adapter->perfBoostIdleCall, deadline);
@@ -3169,11 +3200,13 @@ void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, ui
             absolutetime_to_nanoseconds(abstime, &nowNs);
             const bool floorWake = __atomic_load_n(&adapter->ratedTdpWakeImmediate, __ATOMIC_RELAXED);
             uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
-            if ((floorWake || (nowNs - prevNs) >= kPerfBoostRefreshNs) &&
+            const bool elapsed = (nowNs >= prevNs) && ((nowNs - prevNs) >= kPerfBoostRefreshNs);
+            if ((floorWake || elapsed) &&
                 rmTryAcquirePerfBoostEnter(adapter)) {
+                const uint64_t nextNs = (nowNs >= prevNs) ? nowNs : prevNs;
                 if (adapter->perfBoostCall != nullptr &&
                     __atomic_compare_exchange_n(
-                        &adapter->lastPerfBoostNs, &prevNs, nowNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
+                        &adapter->lastPerfBoostNs, &prevNs, nextNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) &&
                     !__atomic_exchange_n(&adapter->perfBoostCallPending, true, __ATOMIC_ACQ_REL)) {
                     thread_call_enter(adapter->perfBoostCall);
                 }

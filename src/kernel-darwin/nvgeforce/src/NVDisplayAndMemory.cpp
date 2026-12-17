@@ -1597,6 +1597,9 @@ void NVTask::free() {
     if (_fallbackChannel != nullptr) {
         _fallbackChannel->shutdown();
         OSSafeReleaseNULL(_fallbackChannel);
+        if (_accel != nullptr) {
+            _accel->releaseFallbackChannelActive();
+        }
     }
     if (_fallbackChLock != nullptr) {
         IOLockFree(_fallbackChLock);
@@ -1632,14 +1635,18 @@ NVChannel *NVTask::acquireFallbackChannel() {
         return nullptr;
     }
     IOLockLock(_fallbackChLock);
+    bool created = false;
     if (_fallbackChannel == nullptr) {
         _fallbackChannel =
             NVChannel::withAccelerator(_accel, NVRM_ENGINE_GR, 1024U, _rmVaspace, _stampGpuVa, true, _tsPoolGpuVa);
+        created = (_fallbackChannel != nullptr);
     }
     NVChannel *ch = _fallbackChannel;
     if (ch != nullptr) {
         ch->retain();
-        _accel->markFallbackChannelActive();
+        if (created) {
+            _accel->markFallbackChannelActive();
+        }
     }
     IOLockUnlock(_fallbackChLock);
     return ch;

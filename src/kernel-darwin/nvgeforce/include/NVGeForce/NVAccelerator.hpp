@@ -280,8 +280,10 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
+    volatile uint64_t _reclaimableVramBytes = 0;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
+    uint32_t _fallbackChannelCount = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
 
@@ -315,6 +317,12 @@ private:
     void unmapStampMemoryFromGpu();
     bool initTsPoolMemory();
     void destroyTsPoolMemory();
+    void publishReclaimableVramLocked();
+    uint32_t collectReclaimableVramSlabsLocked(uint32_t keepWarm,
+                                               int32_t skipIdx,
+                                               NVDeferredVramFree *syncOut,
+                                               uint32_t syncCap);
+    uint64_t reapVramSlabs(uint32_t keepWarm, uint64_t targetBytes);
     void sweepVramSlabScrubsLocked();
     void sweepParkedVramLocked();
     void releaseDeferredVramFree(const NVDeferredVramFree &entry);
@@ -413,6 +421,7 @@ public:
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }
     bool isPmQuiesced() const { return __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE); }
     void markFallbackChannelActive();
+    void releaseFallbackChannelActive();
     uint32_t getStampOffset(int stampIndex) const;
     void *getStampCpuPtr() const;
     uint64_t getStampGpuVa(int stampIndex) const;

@@ -94,9 +94,12 @@ void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRef
             if (ps != nullptr) {
                 readPowerSourceProperties(ps, &acPlugged, &batteryPresent);
                 ps->release();
+                (void)updatePowerSourceCache(acPlugged, batteryPresent);
+                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
+            } else if ((bits & 4) == 0) {
+                (void)updatePowerSourceCache(acPlugged, batteryPresent);
+                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
             }
-            (void)updatePowerSourceCache(acPlugged, batteryPresent);
-            bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
         }
     }
     if (outAcPlugged != nullptr) {
@@ -131,7 +134,7 @@ void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPrese
         }
         NVRM_LOG("Notebook TGP mode %s (nvrmtgp=1)", want ? "enabled" : "reset");
     } else {
-        if (adapter->tgpFailCount < 5U) {
+        if (want == 1 && adapter->tgpFailCount < 5U) {
             adapter->tgpFailCount++;
         }
         NVRM_LOG("Notebook TGP mode %s failed (status=0x%x)", want ? "enable" : "reset", st);
@@ -798,6 +801,10 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             }
         }
 
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        queryPowerSource(&acPlugged, &batteryPresent, true);
+
         const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
         if (st != NV_OK) {
             NVRM_LOG("resumeAdapter: rm_power_management(RESUME) failed (0x%x)", st);
@@ -822,8 +829,6 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             markNvkmsDeviceReady(adapter);
         }
 
-        bool acPlugged = true;
-        bool batteryPresent = false;
         queryPowerSource(&acPlugged, &batteryPresent, true);
         if (batteryPresent) {
             rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
@@ -831,14 +836,15 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
 
         {
             NVScopedLock adapterGuard(adapter->adapterLock);
+            adapter->tgpAppliedState = -1;
+            adapter->tgpFailCount = 0;
             __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
         }
-        rmResumePerfBoost(adapter);
-        nvkmsResumeAuxFlush(adapter);
-
         if (batteryPresent) {
             syncNotebookTgp(adapter, acPlugged, batteryPresent, true);
         }
+        rmResumePerfBoost(adapter);
+        nvkmsResumeAuxFlush(adapter);
 
         NVRMPmHookFn postResume = nullptr;
         void *hookCtx = nullptr;
@@ -1086,6 +1092,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->backlightLock = IOLockAlloc();
     _displayStartLock = IOLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
+    _adapter->perfBoostLock = IOLockAlloc();
     _adapter->eventLock = IOSimpleLockAlloc();
     _adapter->nvkmsDeviceLock = IOSimpleLockAlloc();
     _adapter->workLoop = IOWorkLoop::workLoop();
@@ -1104,6 +1111,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->backlightLock == nullptr ||
         _displayStartLock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
+        _adapter->perfBoostLock == nullptr ||
         _adapter->eventLock == nullptr ||
         _adapter->nvkmsDeviceLock == nullptr ||
         _adapter->workLoop == nullptr ||
@@ -1284,6 +1292,10 @@ void NVRMOpen::teardown() {
             IOSimpleLockFree(_adapter->eventLock);
             _adapter->eventLock = nullptr;
         }
+        if (_adapter->perfBoostLock != nullptr) {
+            IOLockFree(_adapter->perfBoostLock);
+            _adapter->perfBoostLock = nullptr;
+        }
         if (_adapter->rmTelemetryLock != nullptr) {
             IOLockFree(_adapter->rmTelemetryLock);
             _adapter->rmTelemetryLock = nullptr;
@@ -1394,10 +1406,13 @@ void NVRMOpen::refreshPowerSourceFromService(IOService *service, bool notifyRm) 
     }
 
     const bool changed = NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent);
-    if (notifyRm && changed && _adapter != nullptr && _adapter->rmAdapterInit) {
+    if (notifyRm && changed && _adapter != nullptr && _adapter->rmAdapterInit &&
+        !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
         if (!acPlugged) {
             NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
+        } else {
+            __atomic_store_n(&_adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
         }
         NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, false);
         NVRM_DBG("Power source sync: ac=%u battery=%u", acPlugged ? 1U : 0U, batteryPresent ? 1U : 0U);
