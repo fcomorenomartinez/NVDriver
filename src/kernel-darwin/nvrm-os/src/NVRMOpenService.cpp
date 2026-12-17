@@ -94,9 +94,9 @@ void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRef
             if (ps != nullptr) {
                 readPowerSourceProperties(ps, &acPlugged, &batteryPresent);
                 ps->release();
-                (void)updatePowerSourceCache(acPlugged, batteryPresent);
-                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
             }
+            (void)updatePowerSourceCache(acPlugged, batteryPresent);
+            bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
         }
     }
     if (outAcPlugged != nullptr) {

@@ -561,15 +561,15 @@ void shutdownKernelKapiCopyin() {
     gDeferredDraining = false;
     gDeferredClosing = false;
 
-    if (gNvkmsAllocCacheLock != nullptr) {
+    if (IOSimpleLock *cacheLock = gNvkmsAllocCacheLock) {
         NvkmsAllocCacheSlot drained[kNvkmsAllocCacheSlots] {};
-        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(gNvkmsAllocCacheLock);
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
         gNvkmsAllocCacheClosing = true;
         memcpy(drained, gNvkmsAllocCache, sizeof(drained));
         memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
-        IOSimpleLockUnlockEnableInterrupt(gNvkmsAllocCacheLock, s);
-        IOSimpleLockFree(gNvkmsAllocCacheLock);
-        gNvkmsAllocCacheLock = nullptr;
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        __atomic_store_n(&gNvkmsAllocCacheLock, nullptr, __ATOMIC_RELEASE);
+        IOSimpleLockFree(cacheLock);
         for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
             if (drained[i].ptr != nullptr && drained[i].size > 0) {
                 IOFree(drained[i].ptr, static_cast<vm_size_t>(drained[i].size));

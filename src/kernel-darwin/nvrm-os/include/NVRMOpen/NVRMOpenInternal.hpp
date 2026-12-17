@@ -747,6 +747,8 @@ struct NVRMOpenAdapter {
     volatile bool perfBoostUnsupported;
     volatile bool ratedTdpFloorActive;
     volatile bool ratedTdpUnsupported;
+    volatile bool ratedTdpWakeImmediate;
+    volatile uint32_t ratedTdpVpstate;
     volatile bool highInterleaveDenied;
     char vbiosVersion[32];
 };
@@ -1020,9 +1022,9 @@ static inline struct NvKmsCscMatrix makeIdentityCscMatrix() {
 }
 
 static inline struct NvKmsCscMatrix makeSwapRbCscMatrix(bool extendedRange) {
-    // w30r encodes black at 384 and white at 895. Convert UNORM to (code - 384) / 511 before the ILUT.
-    const int32_t scale = extendedRange ? 0x20080 : 0x10000;
-    const int32_t bias = extendedRange ? -0xC060 : 0;
+    // Apple w30r (BGRA10_XR) encodes 0.0 at 384 and 1.0 at 894 (span 510): (code - 384) / 510.
+    const int32_t scale = extendedRange ? 0x20182 : 0x10000;
+    const int32_t bias = extendedRange ? -0xC0C1 : 0;
     struct NvKmsCscMatrix mat {};
     for (uint32_t i = 0; i < 3U; ++i) {
         mat.m[i][2U - i] = scale;

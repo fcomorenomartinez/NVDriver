@@ -271,8 +271,13 @@ static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
                 adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
         }
         if (st == NV_OK) {
+            const uint32_t vpTag = (tdp.vPstateType == NV2080_CTRL_PERF_VPSTATE_RATED_TDP) ? 2U : 1U;
+            __atomic_store_n(&adapter->ratedTdpVpstate, vpTag, __ATOMIC_RELEASE);
             __atomic_store_n(&adapter->ratedTdpFloorActive, true, __ATOMIC_RELEASE);
-        } else if (st == NV_ERR_NOT_SUPPORTED || st == NV_ERR_INSUFFICIENT_PERMISSIONS) {
+        } else if (st == NV_ERR_NOT_SUPPORTED ||
+                   st == NV_ERR_INSUFFICIENT_PERMISSIONS ||
+                   st == NV_ERR_OBJECT_NOT_FOUND ||
+                   st == NV_ERR_INVALID_ARGUMENT) {
             __atomic_store_n(&adapter->ratedTdpUnsupported, true, __ATOMIC_RELEASE);
         }
         return;
@@ -280,10 +285,12 @@ static void rmSetRatedTdpFloor(NVRMOpenAdapter *adapter, bool enable) {
     if (!__atomic_exchange_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_ACQ_REL)) {
         return;
     }
+    const uint32_t vpTag = __atomic_load_n(&adapter->ratedTdpVpstate, __ATOMIC_ACQUIRE);
     NV2080_CTRL_PERF_RATED_TDP_SET_CONTROL_PARAMS tdp {};
     tdp.client = NV2080_CTRL_PERF_RATED_TDP_CLIENT_GLOBAL;
     tdp.input = NV2080_CTRL_PERF_RATED_TDP_ACTION_DEFAULT;
-    tdp.vPstateType = NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST;
+    tdp.vPstateType =
+        (vpTag == 2U) ? NV2080_CTRL_PERF_VPSTATE_RATED_TDP : NV2080_CTRL_PERF_VPSTATE_TURBO_BOOST;
     (void)rmControl(
         adapter->rmClient, adapter->rmSubDevice, NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL, &tdp, sizeof(tdp));
 }
@@ -397,7 +404,11 @@ static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_para
         absolutetime_to_nanoseconds(abstime, &nowNs);
         const uint64_t lastNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_ACQUIRE);
         if (nowNs >= lastNs && (nowNs - lastNs) >= kPerfBoostIdleClearNs) {
+            const bool wasActive = __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
             rmSetRatedTdpFloor(adapter, false);
+            if (wasActive) {
+                __atomic_store_n(&adapter->ratedTdpWakeImmediate, true, __ATOMIC_RELEASE);
+            }
         } else if (__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE)) {
             const uint64_t elapsedNs = (nowNs >= lastNs) ? (nowNs - lastNs) : 0ULL;
             const uint64_t remMs =
@@ -428,6 +439,7 @@ static void rmPerfBoostCallback(thread_call_param_t param0, thread_call_param_t 
         return;
     }
     __atomic_add_fetch(&adapter->perfBoostInFlight, 1U, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&adapter->ratedTdpWakeImmediate, false, __ATOMIC_RELEASE);
     if (__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         bool acPlugged = true;
@@ -1569,6 +1581,8 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->ratedTdpFloorActive, false, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->ratedTdpUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpWakeImmediate, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpVpstate, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->perfBoostInFlight, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&adapter->perfBoostCallPending, false, __ATOMIC_RELEASE);
@@ -1940,7 +1954,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                                !wantScanout &&
                                (flags & NVRM_MEM_FLAG_COMPRESSED) != 0 &&
                                adapter->info.compressionSupported != 0 &&
-                               alignedSize >= 65536ULL);
+                               alignedSize >= 65536ULL &&
+                               (alignedSize & 0xFFFFULL) == 0);
         if (!wantCompressed) {
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
         }
@@ -2437,6 +2452,8 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _HUGE);
     } else if (allowBigMap) {
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+    } else if ((memory->flags & NVRM_MEM_FLAG_COMPRESSED) != 0) {
+        return kIOReturnBadArgument;
     } else {
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     }
@@ -2496,7 +2513,7 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         st = rmMapMemDma(
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, bigFlags, &gpuVa);
     }
-    if (st != NV_OK && (tryHugeMap || allowBigMap)) {
+    if (st != NV_OK && (tryHugeMap || allowBigMap) && (memory->flags & NVRM_MEM_FLAG_COMPRESSED) == 0) {
         // Fall back to 4 KiB PTEs when remapping at a fixed VA whose PDE block constrains page size.
         NvU32 smallFlags =
             (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
@@ -2832,13 +2849,14 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
         zm.zcullMode = NV2080_CTRL_CTXSW_ZCULL_MODE_NO_CTXSW;
         const NV_STATUS zst =
             rmControl(hClient, adapter->rmSubDevice, NV2080_CTRL_CMD_GR_CTXSW_ZCULL_MODE, &zm, sizeof(zm));
-        static bool sZcullModeLogged = false;
+        static bool sZcullOkLogged = false;
+        static bool sZcullFailLogged = false;
         if (zst == NV_OK) {
             __atomic_store_n(&adapter->info.zcullNoCtxswSupported, 1U, __ATOMIC_RELEASE);
-            if (!__atomic_exchange_n(&sZcullModeLogged, true, __ATOMIC_RELAXED)) {
+            if (!__atomic_exchange_n(&sZcullOkLogged, true, __ATOMIC_RELAXED)) {
                 NVRM_LOG("bindChannelHwObjects: CTXSW_ZCULL_MODE_NO_CTXSW enabled");
             }
-        } else if (!__atomic_exchange_n(&sZcullModeLogged, true, __ATOMIC_RELAXED)) {
+        } else if (!__atomic_exchange_n(&sZcullFailLogged, true, __ATOMIC_RELAXED)) {
             NVRM_LOG("bindChannelHwObjects: CTXSW_ZCULL_MODE_NO_CTXSW unavailable (0x%x)", zst);
         }
     }
@@ -3149,10 +3167,9 @@ void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, ui
             uint64_t nowNs = 0;
             clock_get_uptime(&abstime);
             absolutetime_to_nanoseconds(abstime, &nowNs);
-            const bool floorOff = !__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_RELAXED) &&
-                                  !__atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE);
+            const bool floorWake = __atomic_load_n(&adapter->ratedTdpWakeImmediate, __ATOMIC_RELAXED);
             uint64_t prevNs = __atomic_load_n(&adapter->lastPerfBoostNs, __ATOMIC_RELAXED);
-            if ((floorOff || (nowNs - prevNs) >= kPerfBoostRefreshNs) &&
+            if ((floorWake || (nowNs - prevNs) >= kPerfBoostRefreshNs) &&
                 rmTryAcquirePerfBoostEnter(adapter)) {
                 if (adapter->perfBoostCall != nullptr &&
                     __atomic_compare_exchange_n(
@@ -4901,12 +4918,48 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                                 &nextFmtSwapActive[pIdx]);
 
             if (havePreLut && !head.layer(pIdx).fp16) {
-                lc.config.ilut.enabled = (req->preLut.enabled != 0U && preLutSurf != nullptr) ? NV_TRUE : NV_FALSE;
-                lc.config.ilut.lutSurface = preLutSurf;
-                lc.config.ilut.offset = 0;
-                lc.config.ilut.vssSegments = preVssSegs;
-                lc.config.ilut.lutEntries = preLutEntries;
-                lc.flags.ilutChanged = NV_TRUE;
+                if (req->preLut.enabled == 0U && cachedPrimary != nullptr &&
+                    cachedPrimary->pixelFormat == NVRM_DISPLAY_FMT_X2B10G10R10_XR) {
+                    struct NvKmsKapiSurface *xrSurf = nullptr;
+                    uint32_t xrVss = 0U;
+                    uint32_t xrEntries = 0U;
+                    if (nvkmsUploadLutSurface(adapter,
+                                              req->headIndex,
+                                              false,
+                                              nullptr,
+                                              nullptr,
+                                              nullptr,
+                                              0U,
+                                              16U,
+                                              true,
+                                              &xrSurf,
+                                              &xrVss,
+                                              &xrEntries,
+                                              true,
+                                              true) &&
+                        xrSurf != nullptr) {
+                        lc.config.ilut.enabled = NV_TRUE;
+                        lc.config.ilut.lutSurface = xrSurf;
+                        lc.config.ilut.offset = 0;
+                        lc.config.ilut.vssSegments = xrVss;
+                        lc.config.ilut.lutEntries = xrEntries;
+                        lc.flags.ilutChanged = NV_TRUE;
+                        nextPrimaryXrW30r = true;
+                    } else {
+                        lc.config.ilut.enabled = NV_FALSE;
+                        lc.config.ilut.lutSurface = nullptr;
+                        lc.flags.ilutChanged = NV_TRUE;
+                        nextPrimaryXrW30r = false;
+                    }
+                } else {
+                    lc.config.ilut.enabled = (req->preLut.enabled != 0U && preLutSurf != nullptr) ? NV_TRUE : NV_FALSE;
+                    lc.config.ilut.lutSurface = preLutSurf;
+                    lc.config.ilut.offset = 0;
+                    lc.config.ilut.vssSegments = preVssSegs;
+                    lc.config.ilut.lutEntries = preLutEntries;
+                    lc.flags.ilutChanged = NV_TRUE;
+                    nextPrimaryXrW30r = false;
+                }
             }
             primaryColorOnlyUpdated = true;
         }
@@ -4974,6 +5027,9 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
             const uint32_t pIdx = NVKMS_KAPI_LAYER_PRIMARY_IDX;
             head.acceptLayerColor(
                 pIdx, nextCscActive[pIdx], hc.layerRequestedConfig[pIdx].config.csc, nextFmtSwapActive[pIdx]);
+            if (havePreLut && !head.layer(pIdx).fp16) {
+                head.layerWasXrW30r = nextPrimaryXrW30r;
+            }
         }
         for (uint32_t lIdx = 0; lIdx < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++lIdx) {
             if (!layerTouched[lIdx]) {

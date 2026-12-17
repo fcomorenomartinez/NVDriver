@@ -2300,8 +2300,10 @@ void NVAccelerator::releaseDeferredVramFree(const NVDeferredVramFree &entry) {
         NVGFX_LOG("NVAccelerator: quarantining deferred VRAM after failed paging drain");
         return;
     }
-    if (entry.pagingGpuVa != 0) {
-        nvrm_kpi_unmap_gpu_va(_rmAdapter, nullptr, entry.rmMem, entry.pagingGpuVa);
+    if (entry.pagingGpuVa != 0 &&
+        nvrm_kpi_unmap_gpu_va_checked(_rmAdapter, nullptr, entry.rmMem, entry.pagingGpuVa) != kIOReturnSuccess) {
+        NVGFX_LOG("NVAccelerator: quarantining deferred VRAM after failed paging unmap");
+        return;
     }
     if (entry.isSlab) {
         nvrm_kpi_release_memory(_rmAdapter, entry.rmMem);
@@ -3739,6 +3741,7 @@ void NVAccelerator::publishPropertyMirror() {
         "NVBar1Length",
         "NVBar1WcRingCap",
         "NVCompressionSupported",
+        "NVZcullInfo",
         "NVChannelResetGen",
         "NVClassGpfifo",
         "NVClassEng3D",

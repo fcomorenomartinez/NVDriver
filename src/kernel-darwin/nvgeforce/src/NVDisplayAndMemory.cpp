@@ -524,7 +524,10 @@ static uint16_t f32BitsToFp16(uint32_t bits) {
         const uint32_t shift = static_cast<uint32_t>(14 - newExp);
         const uint32_t sig = 0x800000U | frac;
         const uint32_t mant = (sig + (1U << (shift - 1U))) >> shift;
-        return static_cast<uint16_t>(sign | (mant & 0x3FFU));
+        if (mant >= 0x400U) {
+            return static_cast<uint16_t>(sign | 0x0400U);
+        }
+        return static_cast<uint16_t>(sign | mant);
     }
     uint32_t mant = (frac + 0x1000U) >> 13;
     if (mant >= 0x400U) {
@@ -3400,7 +3403,9 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         info.flags |= kNVResInfoFlagVram;
         vidMem->lockMaps();
         if (vidMem->getRmMemory() != nullptr) {
-            info.sizeBytes = vidMem->getLogicalSizeBytes();
+            const uint64_t logical = vidMem->getLogicalSizeBytes();
+            const uint64_t reqLen = vidMem->getLength();
+            info.sizeBytes = (reqLen > 0 && reqLen < logical) ? reqLen : logical;
             info.pteKind = vidMem->getPteKind();
             if (vidMem->isCompressed()) {
                 info.flags |= kNVResInfoFlagCompressed;
@@ -3752,6 +3757,9 @@ void NVVidMemory::finishBindingOpLocked() {
 
 bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length) {
     lockMaps();
+    const uint64_t logical = getLogicalSizeBytes();
+    const uint64_t ownLen = getLength();
+    const uint64_t mapLimit = (ownLen > 0 && ownLen < logical) ? ownLen : logical;
     if (!map ||
         !gpuVa ||
         !length ||
@@ -3759,7 +3767,7 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
         !_rmMem ||
         _retiring ||
         _bindingFault ||
-        length > getLogicalSizeBytes() ||
+        length > mapLimit ||
         !growBindingsLocked()) {
         unlockMaps();
         return false;
@@ -3942,7 +3950,8 @@ bool NVVidMemory::allocPhysical() {
     if ((resFlags & kNonParkFlags) == 0 && !wantScanout) {
         if ((resFlags & kNVResFlagCompressed) != 0 &&
             accel->getGpuInfo().compressionSupported != 0 &&
-            len >= 65536ULL) {
+            len >= 65536ULL &&
+            (len & 0xFFFFULL) == 0) {
             wantKindFlags |= NVRM_MEM_FLAG_COMPRESSED;
         }
         if ((resFlags & kNVResFlagDepthZ16) != 0) {
@@ -3957,7 +3966,10 @@ bool NVVidMemory::allocPhysical() {
             wantKindFlags |= NVRM_MEM_FLAG_STENCIL_S8;
         }
     }
+    const bool unparkableCompressed =
+        ((wantKindFlags & NVRM_MEM_FLAG_COMPRESSED) != 0 && accel->getGpuInfo().smVersion < 100U);
     const bool canPark = (resFlags & kNonParkFlags) == 0 &&
+                         !unparkableCompressed &&
                          (wantScanout || wantKindFlags != 0U || accel->getGpuInfo().smVersion >= 75U ||
                           (resFlags & (kNVResFlagLinearShadow | kNVResFlagBlockLinear)) == 0);
     if (canPark &&
@@ -3984,11 +3996,14 @@ bool NVVidMemory::allocPhysical() {
                 unlockMaps();
                 if (!accel->parkVramHandle(parkedRm, parkedDesc, parkedPagingVa, wantBlockLinear, wantScanout)) {
                     if (accel->drainPagingForRmMemory(parkedRm)) {
-                        if (parkedPagingVa != 0) {
-                            nvrm_kpi_unmap_gpu_va(accel->getRmAdapter(), nullptr, parkedRm, parkedPagingVa);
+                        const bool unmapped =
+                            (parkedPagingVa == 0) ||
+                            nvrm_kpi_unmap_gpu_va_checked(accel->getRmAdapter(), nullptr, parkedRm, parkedPagingVa) ==
+                                kIOReturnSuccess;
+                        if (unmapped) {
+                            nvrm_kpi_free_memory(accel->getRmAdapter(), parkedRm);
+                            accel->accountVramFree(parkedDesc.sizeBytes);
                         }
-                        nvrm_kpi_free_memory(accel->getRmAdapter(), parkedRm);
-                        accel->accountVramFree(parkedDesc.sizeBytes);
                     }
                 }
                 return ready;
@@ -4032,7 +4047,7 @@ bool NVVidMemory::allocPhysical() {
     if ((resFlags & kNVResFlagBar1CpuVisible) != 0) {
         allocFlags |= NVRM_MEM_FLAG_CPU_VISIBLE;
     } else {
-        if ((resFlags & kNVResFlagCompressed) != 0) {
+        if ((wantKindFlags & NVRM_MEM_FLAG_COMPRESSED) != 0) {
             allocFlags |= NVRM_MEM_FLAG_COMPRESSED;
         }
         if ((resFlags & kNVResFlagDepthZ16) != 0) {

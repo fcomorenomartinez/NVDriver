@@ -2643,6 +2643,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                     hasExplicitFlags = true;
                     aggFlags |= pkt->reserved;
                 } else {
+                    aggFlags |= kNVSubmitFlagNeedSysmemRead | kNVSubmitFlagNeedSysmemWrite;
                     allNoCompute = false;
                 }
                 if ((pkt->reserved & kNVSubmitFlagAsyncCopy) == 0) {
