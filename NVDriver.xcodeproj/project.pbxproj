@@ -505,6 +505,13 @@
 				"$(MESA_ROOT)/src/nouveau/compiler/meson.build",
 				"$(MESA_ROOT)/src/compiler/nir/meson.build",
 				"$(PROJECT_DIR)/tools/build_mesa_nak.py",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0001-nak-fix-inverted-pred-WAW-latency-fallback-and-SM120.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0002-nak-fix-postpass-pred-hazards-QMD-clamp-and-SM70-dst.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0003-nak-use-weak-global-memory-order-and-elide-shared-on.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0004-nak-tune-prepass-latency-estimate-and-add-dual-compi.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0005-nak-fold-no-op-zext-PRMT-and-hoist-immediate-copies.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0006-nak-skip-unused-LOOP_CONT-sync-and-pin-uniform-64-bi.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0007-nak-add-NIR-math-scratch-array-and-compute-lowering-.patch",
 			);
 			name = "Build Mesa NAK";
 			outputPaths = (
@@ -575,6 +582,11 @@
 			inputPaths = (
 				"$(PROJECT_DIR)/tools/build_ogkm_core.py",
 				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/src/nvrm_tgp_bridge.c",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0001-rm-timer-clear-pOSTmrCBdata-after-destroying-OS-time.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0002-rm-fifo-free-RPC-allocation-on-kchangrpapiConstruct_.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0003-rm-disp-avoid-lockless-NotifShare-iteration-in-kdisp.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0004-nvkms-restore-RG-semaphore-vblank-interrupts-on-unch.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0005-nvkms-recompute-EVO-pushbuffer-free-space-immediatel.patch",
 				"$(OGKM_ROOT)/version.mk",
 				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
 				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",
