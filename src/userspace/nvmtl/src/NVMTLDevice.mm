@@ -9,12 +9,14 @@
 #import <IOKit/IOKitKeys.h>
 #import <objc/message.h>
 
-#include "../../../NVGpuCapabilities.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <map>
+#include <memory>
+#include <objc/runtime.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -25,13 +27,13 @@ static constexpr size_t kDrawCb0Offset = 0x00001000u;
 static constexpr size_t kTicPoolOffset = 0x00002000u;
 static constexpr size_t kTscPoolOffset = 0x001E2000u;
 static constexpr size_t kDescPoolBytes = 0x00200000u;
+static constexpr size_t kDescVramBytes = 0x00200000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
-static constexpr size_t kTransientSlabBytes = 0x00100000u;
-static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
-// Retain one upload slab per side of a copy and shader pair only after both have been used.
-static constexpr size_t kIdleBar1Bytes = 2u * kTransientBar1SlabBytes;
+static constexpr size_t kTransientSlabBytes = 0x00010000u;
+static constexpr size_t kTransientBar1SlabBytes = 0x00010000u;
 static constexpr size_t kTransientBar1MaxSlabBytes = 0x00400000u;
 static constexpr size_t kTransientPoolMaxBytes = 0x04000000u;
+static constexpr size_t kDescPatchHistoryMax = 4096u;
 static constexpr size_t kFenceSemPoolBytes = 64u * 1024u;
 static constexpr uint32_t kFenceSemCapacity = kFenceSemPoolBytes / 4u;
 static constexpr size_t kClampedTscCacheMax = 512u;
@@ -52,11 +54,26 @@ struct NVMTLTscKeyHash {
     }
 };
 
-static void publishDescriptor(std::atomic<uint64_t> &generation) {
-    // Drain WC stores before another thread observes the new descriptor generation.
-    __builtin_ia32_sfence();
-    generation.fetch_add(1u, std::memory_order_release);
-}
+struct NVMTLDescPatchEntry {
+    uint64_t seq;
+    uint32_t offset;
+    uint32_t size;
+};
+
+struct NVMTLParkedVramEntry {
+    NVMTLBuffer *buf;
+    uint64_t alignedLen;
+    uint64_t parkedNs;
+};
+
+struct NVMTLGpuVaNode {
+    uint64_t endVa = 0u;
+    uint64_t length = 0u;
+    void *rawPtr = nullptr;
+    __weak id weakRes = nil;
+    uint8_t priority = 0u;
+    std::unique_ptr<NVMTLGpuVaNode> next;
+};
 
 static CFTypeRef copyIORegProperty(io_service_t port, CFStringRef key) {
     CFTypeRef mirror = IORegistryEntryCreateCFProperty(port, CFSTR("NVCLASS"), kCFAllocatorDefault, 0);
@@ -231,6 +248,225 @@ static void attachRuntimeMetalProtocols(void) {
     attachProtocolByName("NVMTLBinaryArchive", "MTLBinaryArchiveSPI");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrary");
     attachProtocolByName("NVMTLPipelineLibrary", "MTLPipelineLibrarySPI");
+    attachProtocolByName("NVMTLTensor", "MTLTensor");
+    attachProtocolByName("NVMTLTensor", "MTLTensorSPI");
+    attachProtocolByName("NVMTL4CommandQueue", "MTL4CommandQueue");
+    attachProtocolByName("NVMTL4CommandQueue", "MTL4CommandQueueSPI");
+    attachProtocolByName("NVMTL4CommandBuffer", "MTL4CommandBuffer");
+    attachProtocolByName("NVMTL4CommandBuffer", "MTL4CommandBufferSPI");
+    attachProtocolByName("NVMTL4ComputeCommandEncoder", "MTL4ComputeCommandEncoder");
+    attachProtocolByName("NVMTL4ComputeCommandEncoder", "MTL4ComputeCommandEncoderSPI");
+    attachProtocolByName("NVMTL4RenderCommandEncoder", "MTL4RenderCommandEncoder");
+    attachProtocolByName("NVMTL4RenderCommandEncoder", "MTL4RenderCommandEncoderSPI");
+    attachProtocolByName("NVMTL4ArgumentTable", "MTL4ArgumentTable");
+    attachProtocolByName("NVMTL4ArgumentTable", "MTL4ArgumentTableSPI");
+    attachProtocolByName("NVMTL4CommandAllocator", "MTL4CommandAllocator");
+    attachProtocolByName("NVMTL4CommandAllocator", "MTL4CommandAllocatorSPI");
+    attachProtocolByName("NVMTL4Compiler", "MTL4Compiler");
+    attachProtocolByName("NVMTL4Compiler", "MTL4CompilerSPI");
+}
+
+// Apple's macOS 26 MetalTools -[MTLDebugDevice newResidencySetWithDescriptor:error:] hardcodes
+// `[self supportsFamily:MTLGPUFamilyApple6]` (1006) instead of checking MTLGPUFamilyMetal4 or
+// residency-set support. Without spoofing Apple GPU families, patch only the NVMTLDevice path
+// while preserving full descriptor validation and MTLDebugResidencySet wrapping.
+//
+// Similarly, when MTL_SHADER_VALIDATION=1 runs on non-Apple GPUs, MetalTools wraps NVMTLDevice
+// in MTLLegacySVDevice (Apple's closed-source Intel/AMD compiler-plugin shader validator):
+//  1. MTLLegacySVBuffer::gpuAddress / handleForOffset: returns synthetic (bufferIndex << 40)
+//     handles instead of real hardware GPUVAs, breaking Metal 4 raw GPUVA bindings.
+//  2. MTLLegacySVComputeCommandEncoder / MTLLegacySVRenderCommandEncoder rewrites buffer slots
+//     0..3 into Stage Argument Buffer slot[21] + report slot[2] + dispatch metadata slot[3] even
+//     when NVMTLCompiler compiles uninstrumented AIR via libnvair2nak (debugInstrumentationData == nil).
+// For NVMTL objects only, route MTLLegacySVBuffer::gpuAddress/handleForOffset: to underlyingGPUAddress
+// and route MTLLegacySVCommandBuffer compute/render encoders to superclass MTLToolsCommandBuffer so
+// API validation and Shader Validation sessions execute safely without GPU MMU hangs.
+static IMP gOrigDebugNewResidencySetImp = nullptr;
+static std::atomic<bool> gDebugResidencyCompatInstalled {false};
+static IMP gOrigLegacySVBufGpuAddrImp = nullptr;
+static IMP gOrigLegacySVBufHandleForOffImp = nullptr;
+static IMP gOrigLegacySVCbCompDtImp = nullptr;
+static IMP gOrigLegacySVCbCompDescImp = nullptr;
+static IMP gOrigLegacySVCbRenderDescImp = nullptr;
+static std::atomic<bool> gLegacySVCompatInstalled {false};
+
+static id nvDebugDeviceNewResidencySet(id self, SEL _cmd, id descriptor, NSError *__autoreleasing *error)
+    NS_RETURNS_RETAINED {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLDevice class]] &&
+        [static_cast<NVMTLDevice *>(base) supportsResidencySets]) {
+        if (!descriptor) {
+            if (error) {
+                *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                             code:MTLCommandBufferErrorInternal
+                                         userInfo:@{NSLocalizedDescriptionKey : @"Residency set descriptor must not be nil"}];
+            }
+            return nil;
+        }
+        SEL baseSel = sel_registerName("baseObject");
+        id innerDev = [self respondsToSelector:baseSel]
+                          ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(self, baseSel)
+                          : base;
+        id rs = nil;
+        if (@available(macOS 15.0, *)) {
+            if (innerDev) {
+                rs = [innerDev newResidencySetWithDescriptor:descriptor error:error];
+            }
+        }
+        if (!rs) {
+            return nil;
+        }
+        Class dbgRsCls = objc_lookUpClass("MTLDebugResidencySet");
+        SEL initSel = sel_registerName("initWithResidencySet:device:");
+        if (dbgRsCls && [dbgRsCls instancesRespondToSelector:initSel]) {
+            id rawAlloc = [dbgRsCls alloc];
+            id wrapped = (__bridge_transfer id)reinterpret_cast<void *(*)(void *, SEL, id, id)>(objc_msgSend)(
+                (__bridge_retained void *)rawAlloc, initSel, rs, self);
+            if (wrapped) {
+                return wrapped;
+            }
+        }
+        return rs;
+    }
+    if (gOrigDebugNewResidencySetImp) {
+        return (__bridge_transfer id)reinterpret_cast<void *(*)(id, SEL, id, NSError *__autoreleasing *)>(
+            gOrigDebugNewResidencySetImp)(self, _cmd, descriptor, error);
+    }
+    return nil;
+}
+
+static uint64_t nvLegacySVBufGpuAddress(id self, SEL _cmd) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLBuffer class]]) {
+        SEL uSel = sel_registerName("underlyingGPUAddress");
+        if ([self respondsToSelector:uSel]) {
+            return reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(self, uSel);
+        }
+        return [static_cast<NVMTLBuffer *>(base) gpuAddress];
+    }
+    return gOrigLegacySVBufGpuAddrImp
+               ? reinterpret_cast<uint64_t (*)(id, SEL)>(gOrigLegacySVBufGpuAddrImp)(self, _cmd)
+               : 0u;
+}
+
+static uint64_t nvLegacySVBufHandleForOffset(id self, SEL _cmd, NSUInteger offset) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLBuffer class]]) {
+        SEL uSel = sel_registerName("underlyingGPUAddress");
+        uint64_t va = [self respondsToSelector:uSel]
+                          ? reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(self, uSel)
+                          : [static_cast<NVMTLBuffer *>(base) gpuAddress];
+        return va ? (va + static_cast<uint64_t>(offset)) : 0u;
+    }
+    return gOrigLegacySVBufHandleForOffImp
+               ? reinterpret_cast<uint64_t (*)(id, SEL, NSUInteger)>(gOrigLegacySVBufHandleForOffImp)(self, _cmd, offset)
+               : 0u;
+}
+
+static id nvLegacySVCbComputeWithDispatchType(id self, SEL _cmd, MTLDispatchType dispatchType) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(superImp)(self, _cmd, dispatchType);
+        }
+    }
+    return gOrigLegacySVCbCompDtImp
+               ? reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(gOrigLegacySVCbCompDtImp)(self, _cmd, dispatchType)
+               : nil;
+}
+
+static id nvLegacySVCbComputeWithDescriptor(id self, SEL _cmd, id descriptor) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, id)>(superImp)(self, _cmd, descriptor);
+        }
+    }
+    return gOrigLegacySVCbCompDescImp
+               ? reinterpret_cast<id (*)(id, SEL, id)>(gOrigLegacySVCbCompDescImp)(self, _cmd, descriptor)
+               : nil;
+}
+
+static id nvLegacySVCbRenderWithDescriptor(id self, SEL _cmd, id descriptor) {
+    id base = nvmtlUnwrapProxy(self);
+    if (base && [base isKindOfClass:[NVMTLCommandBuffer class]]) {
+        Class toolsCbCls = objc_lookUpClass("MTLToolsCommandBuffer");
+        IMP superImp = toolsCbCls ? class_getMethodImplementation(toolsCbCls, _cmd) : nullptr;
+        if (superImp) {
+            return reinterpret_cast<id (*)(id, SEL, id)>(superImp)(self, _cmd, descriptor);
+        }
+    }
+    return gOrigLegacySVCbRenderDescImp
+               ? reinterpret_cast<id (*)(id, SEL, id)>(gOrigLegacySVCbRenderDescImp)(self, _cmd, descriptor)
+               : nil;
+}
+
+static void installDebugResidencySetCompatIfLoaded(void) {
+    if (!gDebugResidencyCompatInstalled.load(std::memory_order_acquire)) {
+        Class dbgDevCls = objc_lookUpClass("MTLDebugDevice");
+        if (dbgDevCls) {
+            static std::mutex sPatchLock;
+            std::lock_guard<std::mutex> lock(sPatchLock);
+            if (!gDebugResidencyCompatInstalled.load(std::memory_order_relaxed)) {
+                SEL sel = sel_registerName("newResidencySetWithDescriptor:error:");
+                Method m = class_getInstanceMethod(dbgDevCls, sel);
+                if (m) {
+                    IMP orig = method_getImplementation(m);
+                    if (orig && orig != reinterpret_cast<IMP>(nvDebugDeviceNewResidencySet)) {
+                        gOrigDebugNewResidencySetImp = orig;
+                        method_setImplementation(m, reinterpret_cast<IMP>(nvDebugDeviceNewResidencySet));
+                    }
+                    gDebugResidencyCompatInstalled.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if (!gLegacySVCompatInstalled.load(std::memory_order_acquire)) {
+        Class svBufCls = objc_lookUpClass("MTLLegacySVBuffer");
+        Class svCbCls = objc_lookUpClass("MTLLegacySVCommandBuffer");
+        if (svBufCls && svCbCls) {
+            static std::mutex sSvPatchLock;
+            std::lock_guard<std::mutex> lock(sSvPatchLock);
+            if (!gLegacySVCompatInstalled.load(std::memory_order_relaxed)) {
+                auto patch = [](Class cls, const char *selName, IMP repl, IMP *outOrig) {
+                    Method m = class_getInstanceMethod(cls, sel_registerName(selName));
+                    if (m) {
+                        IMP orig = method_getImplementation(m);
+                        if (orig && orig != repl) {
+                            *outOrig = orig;
+                            method_setImplementation(m, repl);
+                        }
+                    }
+                };
+                patch(svBufCls, "gpuAddress", reinterpret_cast<IMP>(nvLegacySVBufGpuAddress), &gOrigLegacySVBufGpuAddrImp);
+                patch(svBufCls, "handleForOffset:", reinterpret_cast<IMP>(nvLegacySVBufHandleForOffset), &gOrigLegacySVBufHandleForOffImp);
+                patch(svCbCls, "computeCommandEncoderWithDispatchType:", reinterpret_cast<IMP>(nvLegacySVCbComputeWithDispatchType), &gOrigLegacySVCbCompDtImp);
+                patch(svCbCls, "computeCommandEncoderWithDescriptor:", reinterpret_cast<IMP>(nvLegacySVCbComputeWithDescriptor), &gOrigLegacySVCbCompDescImp);
+                patch(svCbCls, "renderCommandEncoderWithDescriptor:", reinterpret_cast<IMP>(nvLegacySVCbRenderWithDescriptor), &gOrigLegacySVCbRenderDescImp);
+                gLegacySVCompatInstalled.store(true, std::memory_order_release);
+            }
+        }
+    }
+}
+
+static NSString *familyNameForSM(uint8_t sm) {
+    if (sm >= 100u) {
+        return @"GeForce Blackwell";
+    }
+    if (sm >= 89u) {
+        return @"GeForce Ada Lovelace";
+    }
+    if (sm >= 80u) {
+        return @"GeForce Ampere";
+    }
+    if (sm >= 75u) {
+        return @"GeForce Turing";
+    }
+    return @"GeForce";
 }
 
 struct NVMTLComputeUpload {
@@ -254,31 +490,45 @@ struct NVMTLComputeUpload {
     std::string _cacheDir;
     NSString *_deviceName;
     NSString *_familyName;
+    NSString *_architectureName;
     id _architecture;
     id _targetDeviceArchitecture;
     BOOL _metalAssertionsEnabled;
-    bool _staticBar1;
+    BOOL _disableTensorCores;
+    BOOL _hasUncachedWcSysmem;
+    uint64_t _bar1Length;
     uint64_t _bar1WcRingCap;
+    std::atomic<uint64_t> _appBar1Bytes;
     std::atomic<uint64_t> _internalBar1Bytes;
+    std::atomic<uint64_t> _sharedVramBytes;
+    BOOL _sharedVramEnabled;
+    uint64_t _sharedVramBudgetBytes;
+    std::mutex _vramParkLock;
+    std::vector<NVMTLParkedVramEntry> _vramPark;
+    uint64_t _vramParkBytes;
     BOOL _compressionSupported;
+    BOOL _descUsesBar1;
     std::atomic<bool> _descPoolReady;
     io_service_t _acceleratorPort;
+    io_service_t _displayStatePort;
     NVMTLBuffer *_statusPageBuffer;
     const NVSharedStatusPage *_statusPage;
 
-    NVMTLBuffer *_descriptorBuffer;
-    uint8_t *_descriptorCpu;
-    uint64_t _descriptorGpu;
+    NVMTLBuffer *_descVramBuffer;
+    NVMTLBuffer *_descShadowBuffer;
+    uint8_t *_descShadowCpu;
+    uint64_t _descShadowGpu;
+    uint64_t _descVramGpu;
 
     std::mutex _poolLock;
-    uint32_t _icbSlmBytesPerLane;
-    uint32_t _icbCrsBytesPerWarp;
     std::vector<uint32_t> _freeTicSlots;
     uint32_t _nextTicSlot;
     std::vector<uint32_t> _freeTscSlots;
     uint32_t _nextTscSlot;
     std::atomic<uint64_t> _ticPoolGeneration;
     std::atomic<uint64_t> _tscPoolGeneration;
+    std::atomic<uint64_t> _descWriteSeq;
+    std::vector<NVMTLDescPatchEntry> _descPatches;
     std::unordered_map<uint64_t, uint32_t> _inlineSamplerHandles;
     std::unordered_map<NVMTLTscKey, uint32_t, NVMTLTscKeyHash> _clampedTscHandles;
     NVMTLBuffer *_fenceSemBuffer;
@@ -293,6 +543,8 @@ struct NVMTLComputeUpload {
     uint64_t _activeShaderGpu;
     size_t _activeShaderCap;
     size_t _shaderCursor;
+    NVMTLComputeUpload _recentUploads[8];
+    size_t _nextUpload;
     BOOL _activeShaderIsPrivate;
     std::mutex _shaderUploadLock;
     NVMTLCommandQueue *_shaderUploadQueue;
@@ -302,10 +554,10 @@ struct NVMTLComputeUpload {
     NSMutableArray<NVMTLBuffer *> *_freeTransientSlabs;
     size_t _freeTransientBytes;
     size_t _freeBar1TransientBytes;
+    std::mutex _readbackPoolLock;
+    NSMutableArray<NVMTLBuffer *> *_freeReadbackStages;
     std::mutex _builtinLock;
     NVMTLShaderCodeSlice _builtinSlices[10];
-    NVMTLComputeUpload _recentUploads[8];
-    size_t _nextUpload;
     NVAirShaderResult *_builtinIndirectPrepResult;
     NVAirShaderResult *_builtinIcbComputePrepResult;
     NVAirShaderResult *_builtinIcbRenderPrepResult;
@@ -317,6 +569,7 @@ struct NVMTLComputeUpload {
     uint64_t _persistentGpu;
     size_t _persistentCap;
     size_t _persistentCursor;
+    size_t _persistentBar1Bytes;
     NVMTLCompiler *_compiler;
     id _indirectArgumentBufferDecodingData;
     NSArray<id<MTLCounterSet>> *_counterSets;
@@ -327,10 +580,38 @@ struct NVMTLComputeUpload {
     std::atomic<bool> _dirtyRingReady;
     std::mutex _dirtyRingLock;
     std::atomic<uint32_t> _inFlightCommandBuffers;
+    std::mutex _activeResidencyLock;
+    NSHashTable<NVMTLResidencySet *> *_activeResidencySets;
+    std::atomic<uint32_t> _activeResidencySetCount;
+    std::mutex _gpuVaMapLock;
+    std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> _gpuVaBufMap;
+    std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> _gpuVaHeapMap;
+}
+
+static void enableAngleMetalOnNvidia(void) {
+    const char *opt = getenv("NVMTL_ANGLE_METAL");
+    if (opt && (strcmp(opt, "0") == 0 || strcmp(opt, "false") == 0 || strcmp(opt, "FALSE") == 0 ||
+                strcmp(opt, "no") == 0 || strcmp(opt, "NO") == 0)) {
+        return;
+    }
+    const char *cur = getenv("ANGLE_FEATURE_OVERRIDES_DISABLED");
+    if (cur && strstr(cur, "disableMetalOnNvidia") != nullptr) {
+        return;
+    }
+    if (cur && cur[0] != '\0') {
+        std::string next(cur);
+        next.push_back(':');
+        next.append("disableMetalOnNvidia");
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", next.c_str(), 1);
+    } else {
+        setenv("ANGLE_FEATURE_OVERRIDES_DISABLED", "disableMetalOnNvidia", 1);
+    }
 }
 
 + (void)load {
     attachRuntimeMetalProtocols();
+    installDebugResidencySetCompatIfLoaded();
+    enableAngleMetalOnNvidia();
 }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
@@ -342,9 +623,8 @@ struct NVMTLComputeUpload {
     (void)nvmtl_get_abi();
 
     uint32_t sm = readIORegU32(acceleratorPort, CFSTR("NVSMVersion"), 0u);
-    uint32_t chipset = readIORegU32(acceleratorPort, CFSTR("NVChipset"), 0u);
-    if (!chipset)
-        chipset = (readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u) >> 20) & 0x1ffu;
+    uint32_t boot0 = readIORegU32(acceleratorPort, CFSTR("NVPMCBoot0"), 0u);
+    uint16_t chipset = boot0 ? static_cast<uint16_t>((boot0 >> 20) & 0x1ffu) : 0u;
     uint32_t clsGpfifo = readIORegU32(acceleratorPort, CFSTR("NVClassGpfifo"), 0u);
     uint32_t clsEng3D = readIORegU32(acceleratorPort, CFSTR("NVClassEng3D"), 0u);
     uint32_t clsCompute = readIORegU32(acceleratorPort, CFSTR("NVClassCompute"), 0u);
@@ -354,40 +634,49 @@ struct NVMTLComputeUpload {
     std::string chip = readIORegString(acceleratorPort, CFSTR("NVChipName"), "NVIDIA GPU");
 
     _acceleratorPort = IO_OBJECT_NULL;
-    _staticBar1 = false;
+    _displayStatePort = IO_OBJECT_NULL;
     _statusPageBuffer = nil;
     _statusPage = nullptr;
     if (acceleratorPort != IO_OBJECT_NULL) {
         IOObjectRetain(acceleratorPort);
         _acceleratorPort = acceleratorPort;
-        _staticBar1 = readIORegU64(acceleratorPort, CFSTR("NVBar1StaticBytes"), 0u) != 0u;
+        io_service_t parent = IO_OBJECT_NULL;
+        if (IORegistryEntryGetParentEntry(acceleratorPort, kIOServicePlane, &parent) == KERN_SUCCESS &&
+            parent != IO_OBJECT_NULL) {
+            _displayStatePort = parent;
+        } else {
+            IOObjectRetain(acceleratorPort);
+            _displayStatePort = acceleratorPort;
+        }
     }
+    _disableTensorCores = (sm == 75u && !readIORegBool(_acceleratorPort, CFSTR("NVHasTensorCores"), NO));
+    _hasUncachedWcSysmem = readIORegBool(_acceleratorPort, CFSTR("NVWcSysmemUncached"), NO);
+    _bar1Length = readIORegU64(_acceleratorPort, CFSTR("NVBar1Length"), 0u);
     _bar1WcRingCap = readIORegU64(_acceleratorPort, CFSTR("NVBar1WcRingCap"), 0u);
+    _appBar1Bytes.store(0u, std::memory_order_relaxed);
     _internalBar1Bytes.store(0u, std::memory_order_relaxed);
     _compressionSupported = readIORegBool(_acceleratorPort, CFSTR("NVCompressionSupported"), NO);
+    _descUsesBar1 = NO;
 
-    if (!vramMb ||
-        sm > UINT8_MAX ||
-        chipset > UINT16_MAX ||
-        clsGpfifo > UINT16_MAX ||
-        clsEng3D > UINT16_MAX ||
-        clsCompute > UINT16_MAX ||
-        clsCopy > UINT16_MAX ||
-        tpcCount > UINT16_MAX)
+    if (!vramMb) {
         return nil;
+    }
     const uint64_t vramBytes = static_cast<uint64_t>(vramMb) << 20;
-    NVAirDeviceDesc airDesc {};
-    airDesc.sm = static_cast<uint8_t>(sm);
-    airDesc.chipset = static_cast<uint16_t>(chipset);
-    airDesc.cls_gpfifo = static_cast<uint16_t>(clsGpfifo);
-    airDesc.cls_eng3d = static_cast<uint16_t>(clsEng3D);
-    airDesc.cls_compute = static_cast<uint16_t>(clsCompute);
-    airDesc.cls_copy = static_cast<uint16_t>(clsCopy);
-    airDesc.tpc_count = static_cast<uint16_t>(tpcCount);
-    airDesc.vram_bytes = vramBytes;
-    airDesc.disable_tensor_cores = !chipset || !readIORegBool(acceleratorPort, CFSTR("NVHasTensorCores"), NO);
-    if (!nvmtl_device_info_from_desc(&airDesc, chip.c_str(), &_hwInfo))
+
+    if (!nvmtl_device_info_init(static_cast<uint8_t>(sm),
+                                chipset,
+                                static_cast<uint16_t>(clsGpfifo),
+                                static_cast<uint16_t>(clsEng3D),
+                                static_cast<uint16_t>(clsCompute),
+                                static_cast<uint16_t>(clsCopy),
+                                vramBytes,
+                                chip.c_str(),
+                                &_hwInfo)) {
         return nil;
+    }
+    if (tpcCount > 0u) {
+        nvmtl_device_info_set_tpc_count(&_hwInfo, tpcCount);
+    }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
     if (abi->ivarSegmentByteThreshold >= 0) {
@@ -403,7 +692,7 @@ struct NVMTLComputeUpload {
     }
 
     _deviceName = [NSString stringWithUTF8String:_hwInfo.chip_name];
-    _familyName = [NSString stringWithFormat:@"GeForce %s", nv_gpu_profile(_hwInfo.sm)->family];
+    _familyName = familyNameForSM(_hwInfo.sm);
     _metalAssertionsEnabled = NO;
     if ([self respondsToSelector:@selector(setDeviceProfile:)]) {
         // Profile 10002 advertises Mac2 + Metal3 feature support in Metal.framework.
@@ -419,12 +708,21 @@ struct NVMTLComputeUpload {
 
     Class archCls = objc_lookUpClass("MTLArchitecture");
     if (archCls) {
-        id archObj = [[archCls alloc] init];
+        id archObj = nil;
+        SEL initRevSel = sel_registerName("initWithCPUType:cpuSubtype:revision:");
+        if ([archCls instancesRespondToSelector:initRevSel]) {
+            archObj = reinterpret_cast<id (*)(id, SEL, int, int, NSString *)>(objc_msgSend)(
+                [archCls alloc], initRevSel, 0x100004E, static_cast<int>(_hwInfo.sm), @"");
+        } else {
+            archObj = [[archCls alloc] init];
+        }
         if (archObj) {
+            _architectureName = [[NSString alloc] initWithFormat:@"nvidia_sm%u", _hwInfo.sm];
             Ivar nameIv = class_getInstanceVariable(archCls, "_name");
             if (nameIv) {
-                NSString *archName = [NSString stringWithFormat:@"nvidia_sm%u", _hwInfo.sm];
-                object_setIvar(archObj, nameIv, archName);
+                // MTLArchitecture is MRC so object_setIvar does not retain; pass a +1 retained copy
+                // matching -[MTLArchitecture dealloc]'s release and keep _architectureName alive.
+                object_setIvar(archObj, nameIv, (__bridge id)CFRetain((__bridge CFTypeRef)_architectureName));
             }
             _architecture = archObj;
         }
@@ -450,6 +748,15 @@ struct NVMTLComputeUpload {
         }
     }
 
+    NVAirDeviceDesc airDesc {};
+    airDesc.sm = _hwInfo.sm;
+    airDesc.chipset = _hwInfo.chipset;
+    airDesc.cls_gpfifo = _hwInfo.cls_gpfifo;
+    airDesc.cls_eng3d = _hwInfo.cls_eng3d;
+    airDesc.cls_compute = _hwInfo.cls_compute;
+    airDesc.cls_copy = _hwInfo.cls_copy;
+    airDesc.tpc_count = _hwInfo.tpc_count;
+    airDesc.vram_bytes = _hwInfo.vram_bytes;
     _airCompiler = nvair_compiler_create_for_device(&airDesc);
     if (!_airCompiler) {
         return nil;
@@ -457,21 +764,28 @@ struct NVMTLComputeUpload {
     _cachedQmdBytes = nvair_qmd_size(_airCompiler);
     _compiler = [[NVMTLCompiler alloc] initWithDevice:self];
 
-    // Skip disk shader cache creation for system daemons rooted at /var/empty (e.g. WindowServer).
+    // Skip disk shader cache creation for system daemons rooted at /var/empty (e.g. WindowServer)
+    // and avoid triggering macOS sandbox violations when ~/Library/Caches is read-only.
     NSString *homeDir = NSHomeDirectory();
     if (homeDir && ![homeDir hasPrefix:@"/var/empty"] && ![homeDir hasPrefix:@"/private/var/empty"]) {
+        NSFileManager *fm = [NSFileManager defaultManager];
         NSString *cachesDir = nil;
         NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        if (paths.count > 0) {
+        if (paths.count > 0 && [fm isWritableFileAtPath:paths[0]]) {
             cachesDir = [paths[0] stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
         } else {
-            cachesDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
+            NSString *tmpBase = NSTemporaryDirectory();
+            if (tmpBase && [fm isWritableFileAtPath:tmpBase]) {
+                cachesDir = [tmpBase stringByAppendingPathComponent:@"com.lzhoang2801.NVMTLDriver"];
+            }
         }
         if (cachesDir) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            if ([fm createDirectoryAtPath:cachesDir withIntermediateDirectories:YES attributes:nil error:nil] &&
-                [fm isWritableFileAtPath:cachesDir]) {
-                _cacheDir = cachesDir.UTF8String;
+            BOOL isDir = NO;
+            if (([fm fileExistsAtPath:cachesDir isDirectory:&isDir] && isDir) ||
+                [fm createDirectoryAtPath:cachesDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+                if ([fm isWritableFileAtPath:cachesDir]) {
+                    _cacheDir = cachesDir.UTF8String;
+                }
             }
         }
     }
@@ -479,12 +793,16 @@ struct NVMTLComputeUpload {
     // Defer descriptor pool allocation until first GPU resource/queue use so
     // GPU-enumerating background processes hold zero BAR1/VRAM budget.
     _descPoolReady.store(false, std::memory_order_relaxed);
-    _descriptorBuffer = nil;
-    _descriptorCpu = nullptr;
-    _descriptorGpu = 0u;
+    _descUsesBar1 = NO;
+    _descVramBuffer = nil;
+    _descShadowBuffer = nil;
+    _descShadowCpu = nullptr;
+    _descShadowGpu = 0u;
+    _descVramGpu = 0u;
     _nextTicSlot = 1u;
     _nextTscSlot = 1u;
     _linearClampTscSlot = 0u;
+    _descWriteSeq.store(0u, std::memory_order_relaxed);
 
     _shaderSlabs = [[NSMutableArray alloc] initWithCapacity:4];
     _activeShaderSlab = nil;
@@ -506,6 +824,7 @@ struct NVMTLComputeUpload {
     _freeTransientSlabs = [[NSMutableArray alloc] initWithCapacity:16];
     _freeTransientBytes = 0u;
     _freeBar1TransientBytes = 0u;
+    _freeReadbackStages = [[NSMutableArray alloc] initWithCapacity:2];
     memset(_builtinSlices, 0, sizeof(_builtinSlices));
     _builtinIndirectPrepResult = nullptr;
     _builtinIcbComputePrepResult = nullptr;
@@ -513,6 +832,9 @@ struct NVMTLComputeUpload {
     _builtinBufferCopyResult = nullptr;
     _builtinBufferFillResult = nullptr;
     _dirtyRingReady.store(false, std::memory_order_relaxed);
+    _activeResidencySets = [NSHashTable weakObjectsHashTable];
+    _activeResidencySetCount.store(0u, std::memory_order_relaxed);
+    installDebugResidencySetCompatIfLoaded();
 
     NVMTLBuffer *statusBuf = [[NVMTLBuffer alloc] initStatusPageWithDevice:self];
     if (statusBuf && statusBuf.statusPagePtr != nullptr) {
@@ -620,6 +942,7 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 
 - (void)dealloc {
+    [self drainVramPark];
     _statusPage = nullptr;
     _statusPageBuffer = nil;
     _shaderUploadQueue = nil;
@@ -651,6 +974,10 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         IOObjectRelease(_acceleratorPort);
         _acceleratorPort = IO_OBJECT_NULL;
     }
+    if (_displayStatePort != IO_OBJECT_NULL) {
+        IOObjectRelease(_displayStatePort);
+        _displayStatePort = IO_OBJECT_NULL;
+    }
 }
 
 - (BOOL)ensureDescriptorPoolLocked {
@@ -658,28 +985,55 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return YES;
     }
 
-    // The table is read by every shader queue. Charge it to the same bounded aperture as transient uploads.
-    NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:kDescPoolBytes];
-    if (!buffer) {
-        buffer = [[NVMTLBuffer alloc] initWithDevice:self
-                                              length:kDescPoolBytes
-                                             options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined
-                                               bytes:nullptr
-                                              noCopy:NO
-                                         deallocator:nil];
+    if (_bar1Length >= (1ULL << 30) && _bar1WcRingCap >= kDescVramBytes) {
+        NVMTLBuffer *bar1Desc = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:kDescVramBytes];
+        if (bar1Desc) {
+            _descUsesBar1 = YES;
+            _descVramBuffer = bar1Desc;
+            _descShadowBuffer = nil;
+            _descShadowCpu = static_cast<uint8_t *>([bar1Desc contents]);
+            _descVramGpu = [bar1Desc gpuAddress];
+            _descShadowGpu = _descVramGpu;
+            memset(_descShadowCpu, 0, kDescPoolBytes);
+        }
     }
-    if (!buffer.contents || !buffer.gpuAddress) {
-        return NO;
+
+    if (!_descUsesBar1) {
+        _descShadowBuffer =
+            [[NVMTLBuffer alloc] initWithDevice:self
+                                         length:kDescPoolBytes
+                                        options:(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
+                                          bytes:nullptr
+                                         noCopy:NO
+                                    deallocator:nil];
+        if (!_descShadowBuffer || ![_descShadowBuffer contents] || [_descShadowBuffer gpuAddress] == 0u) {
+            return NO;
+        }
+        _descShadowCpu = static_cast<uint8_t *>([_descShadowBuffer contents]);
+        _descShadowGpu = [_descShadowBuffer gpuAddress];
+        memset(_descShadowCpu, 0, kDescPoolBytes);
+
+        NVMTLBuffer *descVram = [[NVMTLBuffer alloc] initWithDevice:self
+                                                             length:kDescVramBytes
+                                                            options:MTLResourceStorageModePrivate
+                                                              bytes:nullptr
+                                                             noCopy:NO
+                                                        deallocator:nil];
+        if (descVram && descVram.isVramBacked && [descVram gpuAddress] != 0u) {
+            _descVramBuffer = descVram;
+            _descVramGpu = [descVram gpuAddress];
+        } else {
+            _descVramBuffer = nil;
+            _descVramGpu = _descShadowGpu;
+        }
     }
-    _descriptorBuffer = buffer;
-    _descriptorCpu = static_cast<uint8_t *>(buffer.contents);
-    _descriptorGpu = buffer.gpuAddress;
-    memset(_descriptorCpu, 0, kDescPoolBytes);
+
+    _descPatches.reserve(256u);
 
     // Reserve slot 0 for null TIC and default nearest-clamp TSC.
     NVMTLTicDesc nullTic {};
-    nvmtl_null_pack_tic(&_hwInfo, _descriptorGpu + kZeroPageOffset, &nullTic);
-    memcpy(_descriptorCpu + kTicPoolOffset, &nullTic, sizeof(nullTic));
+    nvmtl_null_pack_tic(&_hwInfo, _descVramGpu + kZeroPageOffset, &nullTic);
+    memcpy(_descShadowCpu + kTicPoolOffset, &nullTic, sizeof(nullTic));
     _nextTicSlot = 1u;
 
     NVMTLSamplerDesc defaultSamp {};
@@ -693,8 +1047,12 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     defaultSamp.normalized_coords = true;
     NVMTLTscDesc defaultTsc {};
     nvmtl_sampler_pack_tsc(&_hwInfo, &defaultSamp, &defaultTsc);
-    memcpy(_descriptorCpu + kTscPoolOffset, &defaultTsc, sizeof(defaultTsc));
+    memcpy(_descShadowCpu + kTscPoolOffset, &defaultTsc, sizeof(defaultTsc));
     _nextTscSlot = 1u;
+
+    [self recordDescPatchLockedOffset:static_cast<uint32_t>(kZeroPageOffset) size:0x2000u];
+    [self recordDescPatchLockedOffset:static_cast<uint32_t>(kTicPoolOffset) size:NVMTL_TIC_SIZE];
+    [self recordDescPatchLockedOffset:static_cast<uint32_t>(kTscPoolOffset) size:NVMTL_TSC_SIZE];
 
     NVMTLSamplerDesc linearSamp = defaultSamp;
     linearSamp.mag_filter = NVMTL_FILTER_LINEAR;
@@ -729,25 +1087,36 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 - (uint64_t)ticPoolGpuVa {
     [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kTicPoolOffset) : 0u;
+    return _descVramGpu ? (_descVramGpu + kTicPoolOffset) : 0u;
 }
 - (uint32_t)ticPoolCapacity {
     return kTicPoolCapacity;
 }
 - (uint64_t)tscPoolGpuVa {
     [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kTscPoolOffset) : 0u;
+    return _descVramGpu ? (_descVramGpu + kTscPoolOffset) : 0u;
 }
 - (uint32_t)tscPoolCapacity {
     return kTscPoolCapacity;
 }
 - (uint64_t)zeroPageGpuVa {
     [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kZeroPageOffset) : 0u;
+    return _descVramGpu ? (_descVramGpu + kZeroPageOffset) : 0u;
 }
 - (uint64_t)drawCb0GpuVa {
     [self ensureDescriptorPool];
-    return _descriptorGpu ? (_descriptorGpu + kDrawCb0Offset) : 0u;
+    return _descVramGpu ? (_descVramGpu + kDrawCb0Offset) : 0u;
+}
+- (uint64_t)descShadowGpuVa {
+    [self ensureDescriptorPool];
+    return _descShadowGpu;
+}
+- (uint64_t)descVramGpuVa {
+    [self ensureDescriptorPool];
+    return _descVramGpu;
+}
+- (uint64_t)descWriteSeq {
+    return _descWriteSeq.load(std::memory_order_acquire);
 }
 - (uint64_t)shaderSlabGeneration {
     return _shaderSlabGeneration.load(std::memory_order_acquire);
@@ -770,15 +1139,22 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     }
     return (_acceleratorPort != IO_OBJECT_NULL) ? readIORegU32(_acceleratorPort, CFSTR("NVChannelResetGen"), 0u) : 0u;
 }
+- (BOOL)disableTensorCores {
+    return _disableTensorCores;
+}
+- (BOOL)hasUncachedWcSysmem {
+    return _hasUncachedWcSysmem;
+}
 - (uint64_t)bar1WcRingCap {
     return _bar1WcRingCap;
 }
 - (BOOL)compressionSupported {
     return _compressionSupported;
 }
-- (BOOL)reserveBar1Bytes:(uint64_t)bytes {
-    auto &counter = _internalBar1Bytes;
-    const uint64_t limit = std::min<uint64_t>(_bar1WcRingCap / 8u, kTransientPoolMaxBytes);
+static bool reserveDeviceBar1(std::atomic<uint64_t> &counter, uint64_t bytes, uint64_t budget, bool app) {
+    const uint64_t limit = budget >= (1ULL << 30) ? (app ? budget / 2 : budget / 4)
+                           : app                  ? std::min<uint64_t>(budget / 32, 16ULL << 20)
+                                                  : std::min<uint64_t>(budget / 8, 64ULL << 20);
     uint64_t used = counter.load(std::memory_order_relaxed);
     while (used <= limit && bytes <= limit - used) {
         if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
@@ -788,16 +1164,319 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     return false;
 }
 
-- (void)releaseBar1Bytes:(uint64_t)bytes {
-    _internalBar1Bytes.fetch_sub(bytes, std::memory_order_relaxed);
+- (BOOL)reserveBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app {
+    return reserveDeviceBar1(app ? _appBar1Bytes : _internalBar1Bytes, bytes, _bar1WcRingCap, app);
 }
 
+- (void)releaseBar1Bytes:(uint64_t)bytes forApplication:(BOOL)app {
+    (app ? _appBar1Bytes : _internalBar1Bytes).fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+static bool initSharedVramConfig(uint64_t vramMb, uint64_t &outBudgetBytes) {
+    outBudgetBytes = 0u;
+    if (vramMb < 2048u) {
+        return false;
+    }
+    const char *e = getenv("NVMTL_SHARED_VRAM");
+    if (e && (strcmp(e, "0") == 0 || strcmp(e, "false") == 0 || strcmp(e, "no") == 0)) {
+        return false;
+    }
+    const char *pn = getprogname();
+    const bool isWS = (pn && strcmp(pn, "WindowServer") == 0);
+    if (isWS) {
+        const char *ws = getenv("NVMTL_WS_SHARED_VRAM");
+        if (!(ws && ws[0] == '1')) {
+            return false;
+        }
+    }
+    uint64_t budgetMb = 512ull;
+    const char *be = getenv("NVMTL_SHARED_VRAM_BUDGET_MB");
+    if (be && *be) {
+        const long long v = atoll(be);
+        if (v <= 0) {
+            return false;
+        }
+        budgetMb = static_cast<uint64_t>(v);
+    }
+    const uint64_t maxQuarterMb = vramMb / 4u;
+    if (maxQuarterMb > 0u && budgetMb > maxQuarterMb) {
+        budgetMb = maxQuarterMb;
+    }
+    outBudgetBytes = budgetMb << 20;
+    return outBudgetBytes > 0u;
+}
+
+- (BOOL)sharedVramEnabled {
+    static std::once_flag sOnce;
+    static BOOL sEnabled = NO;
+    static uint64_t sBudget = 0u;
+    std::call_once(sOnce, [self]() {
+        uint64_t budget = 0u;
+        sEnabled = initSharedVramConfig(_hwInfo.vram_bytes >> 20, budget) ? YES : NO;
+        sBudget = budget;
+    });
+    _sharedVramEnabled = sEnabled;
+    _sharedVramBudgetBytes = sBudget;
+    return sEnabled;
+}
+
+- (BOOL)reserveSharedVramBytes:(uint64_t)bytes {
+    if (![self sharedVramEnabled] || bytes == 0u || _sharedVramBudgetBytes == 0u) {
+        return NO;
+    }
+    uint64_t used = _sharedVramBytes.load(std::memory_order_relaxed);
+    while (used <= _sharedVramBudgetBytes && bytes <= _sharedVramBudgetBytes - used) {
+        if (_sharedVramBytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)releaseSharedVramBytes:(uint64_t)bytes {
+    if (bytes > 0u) {
+        _sharedVramBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+}
+
+static uint64_t monotonicNowNs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static bool vramParkEnabled() {
+    static const bool sOn = []() {
+        const char *e = getenv("NVMTL_VRAM_PARK");
+        if (e && e[0] == '0') {
+            return false;
+        }
+        const char *pn = getprogname();
+        return !(pn && strcmp(pn, "WindowServer") == 0);
+    }();
+    return sOn;
+}
+
+- (BOOL)inlineManagedEnabled {
+    static const BOOL sOn = []() -> BOOL {
+        const char *e = getenv("NVMTL_INLINE_MANAGED");
+        if (e && e[0] == '0') {
+            return NO;
+        }
+        const char *pn = getprogname();
+        if (pn && strcmp(pn, "WindowServer") == 0) {
+            const char *ws = getenv("NVMTL_WS_INLINE_MANAGED");
+            return (ws && ws[0] == '1') ? YES : NO;
+        }
+        return YES;
+    }();
+    return sOn;
+}
+
+- (nullable NVMTLBuffer *)popParkedVramBufferOfLength:(NSUInteger)alignedLength {
+    if (!vramParkEnabled() || alignedLength == 0u) {
+        return nil;
+    }
+    static constexpr uint64_t kVramParkAgeNs = 5000000000ull;
+    const uint64_t now = monotonicNowNs();
+    NVMTLBuffer *hit = nil;
+    std::vector<NVMTLBuffer *> expired;
+    {
+        std::lock_guard<std::mutex> lock(_vramParkLock);
+        for (size_t i = _vramPark.size(); i-- > 0u;) {
+            if (_vramPark[i].alignedLen == alignedLength) {
+                hit = _vramPark[i].buf;
+                _vramParkBytes -= _vramPark[i].alignedLen;
+                _vramPark.erase(_vramPark.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+        // Evict stale parked entries older than 5s outside the lock.
+        size_t w = 0u;
+        for (size_t i = 0u; i < _vramPark.size(); ++i) {
+            if (now > _vramPark[i].parkedNs && (now - _vramPark[i].parkedNs) > kVramParkAgeNs) {
+                _vramParkBytes -= _vramPark[i].alignedLen;
+                expired.push_back(_vramPark[i].buf);
+            } else {
+                if (w != i) {
+                    _vramPark[w] = std::move(_vramPark[i]);
+                }
+                ++w;
+            }
+        }
+        _vramPark.resize(w);
+    }
+    expired.clear();
+    return hit;
+}
+
+- (void)parkVramBuffer:(NVMTLBuffer *)buffer {
+    if (!buffer || !vramParkEnabled() || !buffer.isVramBacked || buffer.isBar1Vram) {
+        return;
+    }
+    static constexpr size_t kVramParkMaxCount = 32u;
+    static constexpr uint64_t kVramParkMaxSingle = 256ull << 20;
+    static constexpr uint64_t kVramParkMaxTotal = 512ull << 20;
+    static constexpr uint64_t kVramParkAgeNs = 5000000000ull;
+    const uint64_t len = static_cast<uint64_t>([buffer length]);
+    if (len == 0u || len > kVramParkMaxSingle) {
+        return;
+    }
+    const uint64_t now = monotonicNowNs();
+    std::vector<NVMTLBuffer *> evicted;
+    {
+        std::lock_guard<std::mutex> lock(_vramParkLock);
+        while (!_vramPark.empty() &&
+               (_vramPark.size() >= kVramParkMaxCount || _vramParkBytes + len > kVramParkMaxTotal ||
+                (now > _vramPark.front().parkedNs && (now - _vramPark.front().parkedNs) > kVramParkAgeNs))) {
+            _vramParkBytes -= _vramPark.front().alignedLen;
+            evicted.push_back(_vramPark.front().buf);
+            _vramPark.erase(_vramPark.begin());
+        }
+        _vramPark.push_back(NVMTLParkedVramEntry {buffer, len, now});
+        _vramParkBytes += len;
+    }
+    evicted.clear();
+}
+
+- (void)drainVramPark {
+    std::vector<NVMTLBuffer *> drained;
+    {
+        std::lock_guard<std::mutex> lock(_vramParkLock);
+        drained.reserve(_vramPark.size());
+        for (auto &e : _vramPark) {
+            drained.push_back(e.buf);
+        }
+        _vramPark.clear();
+        _vramParkBytes = 0u;
+    }
+    drained.clear();
+}
+
+- (BOOL)descUsesBar1 {
+    [self ensureDescriptorPool];
+    return _descUsesBar1;
+}
 - (uint32_t)linearClampTscSlot {
     [self ensureDescriptorPool];
     return _linearClampTscSlot;
 }
-- (nullable NVMTLBuffer *)descriptorBuffer {
-    return [self ensureDescriptorPool] ? _descriptorBuffer : nil;
+- (nullable NVMTLBuffer *)descVramBuffer {
+    [self ensureDescriptorPool];
+    return _descVramBuffer;
+}
+- (nullable NVMTLBuffer *)descShadowBuffer {
+    [self ensureDescriptorPool];
+    return _descShadowBuffer;
+}
+
+- (void)recordDescPatchLockedOffset:(uint32_t)offset size:(uint32_t)size {
+    // Both direct placements publish CPU writes without a descriptor copy.
+    if (_descUsesBar1 || !_descVramBuffer) {
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
+        return;
+    }
+    if (size == 0u) {
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    uint64_t nextSeq = _descWriteSeq.load(std::memory_order_relaxed) + 1u;
+    if (_descPatches.size() >= kDescPatchHistoryMax) {
+        _descPatches.erase(_descPatches.begin(), _descPatches.begin() + (kDescPatchHistoryMax / 2u));
+    }
+    _descPatches.push_back({nextSeq, offset, size});
+    _descWriteSeq.store(nextSeq, std::memory_order_release);
+}
+
+- (void)collectDescCopySpansSinceSeq:(uint64_t)lastSeq
+                            outSpans:(std::vector<NVMTLDescCopySpan> *)outSpans
+                           outNewSeq:(uint64_t *)outNewSeq
+                       outTouchedTic:(nullable BOOL *)outTouchedTic
+                       outTouchedTsc:(nullable BOOL *)outTouchedTsc {
+    if (outSpans) {
+        outSpans->clear();
+    }
+    if (outTouchedTic)
+        *outTouchedTic = NO;
+    if (outTouchedTsc)
+        *outTouchedTsc = NO;
+    if (![self ensureDescriptorPool] || _descUsesBar1 || !_descVramBuffer) {
+        if (outNewSeq)
+            *outNewSeq = _descWriteSeq.load(std::memory_order_acquire);
+        return;
+    }
+    const uint64_t curSeq = _descWriteSeq.load(std::memory_order_acquire);
+    if (lastSeq >= curSeq) {
+        if (outNewSeq)
+            *outNewSeq = curSeq;
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(_poolLock);
+    const uint64_t lockedSeq = _descWriteSeq.load(std::memory_order_acquire);
+    if (outNewSeq)
+        *outNewSeq = lockedSeq;
+    if (lastSeq >= lockedSeq || !outSpans) {
+        return;
+    }
+
+    const bool historyCovers = (lastSeq > 0u && !_descPatches.empty() && _descPatches.front().seq <= lastSeq + 1u);
+    if (!historyCovers) {
+        outSpans->push_back({static_cast<uint32_t>(kZeroPageOffset), 0x2000u});
+        if (_nextTicSlot > 0u) {
+            outSpans->push_back({static_cast<uint32_t>(kTicPoolOffset), _nextTicSlot * NVMTL_TIC_SIZE});
+            if (outTouchedTic)
+                *outTouchedTic = YES;
+        }
+        if (_nextTscSlot > 0u) {
+            outSpans->push_back({static_cast<uint32_t>(kTscPoolOffset), _nextTscSlot * NVMTL_TSC_SIZE});
+            if (outTouchedTsc)
+                *outTouchedTsc = YES;
+        }
+        return;
+    }
+
+    std::vector<NVMTLDescCopySpan> rawSpans;
+    for (const auto &p : _descPatches) {
+        if (p.seq > lastSeq) {
+            rawSpans.push_back({p.offset, p.size});
+        }
+    }
+    if (rawSpans.empty()) {
+        return;
+    }
+    std::sort(rawSpans.begin(), rawSpans.end(), [](const NVMTLDescCopySpan &a, const NVMTLDescCopySpan &b) {
+        return a.offset < b.offset;
+    });
+    BOOL touchedTic = NO;
+    BOOL touchedTsc = NO;
+    for (const auto &s : rawSpans) {
+        const uint32_t sEnd = s.offset + s.size;
+        if (s.offset < kTscPoolOffset && sEnd > kTicPoolOffset) {
+            touchedTic = YES;
+        }
+        if (sEnd > kTscPoolOffset) {
+            touchedTsc = YES;
+        }
+        if (!outSpans->empty()) {
+            auto &back = outSpans->back();
+            uint32_t backEnd = back.offset + back.size;
+            if (s.offset <= backEnd) {
+                if (sEnd > backEnd) {
+                    back.size = sEnd - back.offset;
+                }
+                continue;
+            }
+        }
+        outSpans->push_back(s);
+    }
+    if (outTouchedTic)
+        *outTouchedTic = touchedTic;
+    if (outTouchedTsc)
+        *outTouchedTsc = touchedTsc;
 }
 
 - (uint32_t)allocTicSlotWithDescriptor:(const NVMTLTicDesc *)tic {
@@ -805,21 +1484,26 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return 0u;
     }
     std::lock_guard<std::mutex> lock(_poolLock);
-    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
+    if (![self ensureDescriptorPoolLocked] || !_descShadowCpu) {
         return 0u;
     }
     uint32_t slot = 0u;
+    BOOL reused = NO;
     if (!_freeTicSlots.empty()) {
         slot = _freeTicSlots.back();
         _freeTicSlots.pop_back();
+        reused = YES;
     } else if (_nextTicSlot < kTicPoolCapacity) {
         slot = _nextTicSlot++;
     } else {
         return 0u;
     }
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
-    memcpy(_descriptorCpu + off, tic, sizeof(*tic));
-    publishDescriptor(_ticPoolGeneration);
+    memcpy(_descShadowCpu + off, tic, sizeof(*tic));
+    [self recordDescPatchLockedOffset:off size:NVMTL_TIC_SIZE];
+    if (reused || _descUsesBar1 || !_descVramBuffer) {
+        _ticPoolGeneration.fetch_add(1u, std::memory_order_release);
+    }
     return slot;
 }
 
@@ -828,12 +1512,13 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
         return;
     }
     std::lock_guard<std::mutex> lock(_poolLock);
-    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
+    if (![self ensureDescriptorPoolLocked] || !_descShadowCpu) {
         return;
     }
     const uint32_t off = static_cast<uint32_t>(kTicPoolOffset) + slot * NVMTL_TIC_SIZE;
-    memcpy(_descriptorCpu + off, tic, sizeof(*tic));
-    publishDescriptor(_ticPoolGeneration);
+    memcpy(_descShadowCpu + off, tic, sizeof(*tic));
+    [self recordDescPatchLockedOffset:off size:NVMTL_TIC_SIZE];
+    _ticPoolGeneration.fetch_add(1u, std::memory_order_release);
 }
 
 - (void)freeTicSlot:(uint32_t)slot {
@@ -845,21 +1530,26 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 
 - (uint32_t)allocTscSlotLocked:(const NVMTLTscDesc *)tsc {
-    if (!tsc || !_descriptorCpu) {
+    if (!tsc || !_descShadowCpu) {
         return 0u;
     }
     uint32_t slot = 0u;
+    BOOL reused = NO;
     if (!_freeTscSlots.empty()) {
         slot = _freeTscSlots.back();
         _freeTscSlots.pop_back();
+        reused = YES;
     } else if (_nextTscSlot < kTscPoolCapacity) {
         slot = _nextTscSlot++;
     } else {
         return 0u;
     }
     const uint32_t off = static_cast<uint32_t>(kTscPoolOffset) + slot * NVMTL_TSC_SIZE;
-    memcpy(_descriptorCpu + off, tsc, sizeof(*tsc));
-    publishDescriptor(_tscPoolGeneration);
+    memcpy(_descShadowCpu + off, tsc, sizeof(*tsc));
+    [self recordDescPatchLockedOffset:off size:NVMTL_TSC_SIZE];
+    if (reused || _descUsesBar1 || !_descVramBuffer) {
+        _tscPoolGeneration.fetch_add(1u, std::memory_order_release);
+    }
     return slot;
 }
 
@@ -915,7 +1605,7 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
         return 0u;
     }
     std::lock_guard<std::mutex> lock(_poolLock);
-    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
+    if (![self ensureDescriptorPoolLocked] || !_descShadowCpu) {
         return 0u;
     }
     auto it = _inlineSamplerHandles.find(desc->raw_bits);
@@ -946,16 +1636,14 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     nvmtl_sampler_pack_tsc(&_hwInfo, &sd, &tsc);
     uint32_t slot = [self allocTscSlotLocked:&tsc];
     uint32_t handle = (slot & 0xfffu) << 20u;
-    if (handle)
-        _inlineSamplerHandles[desc->raw_bits] = handle;
+    _inlineSamplerHandles[desc->raw_bits] = handle;
     return handle;
 }
 
 - (uint32_t)resolveClampedSamplerHandle:(nullable id<MTLSamplerState>)sampler
                             lodMinClamp:(float)lodMin
                             lodMaxClamp:(float)lodMax
-                          transientSlot:(uint32_t *)transientSlot {
-    *transientSlot = 0;
+                                 cmdBuf:(nullable NVMTLCommandBuffer *)cmdBuf {
     if (!sampler || ![sampler isKindOfClass:[NVMTLSamplerState class]]) {
         return 0u;
     }
@@ -973,8 +1661,8 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     memcpy(key.bits, tsc.bits, sizeof(key.bits));
 
     std::lock_guard<std::mutex> lock(_poolLock);
-    if (![self ensureDescriptorPoolLocked] || !_descriptorCpu) {
-        return 0u;
+    if (![self ensureDescriptorPoolLocked] || !_descShadowCpu) {
+        return (nvSamp.tscSlot & 0xfffu) << 20u;
     }
     auto it = _clampedTscHandles.find(key);
     if (it != _clampedTscHandles.end()) {
@@ -982,13 +1670,16 @@ static NVMTLBorderColor mapAirInlineBorderColor(uint8_t bc) {
     }
     uint32_t slot = [self allocTscSlotLocked:&tsc];
     if (slot == 0u) {
-        return 0u;
+        return (nvSamp.tscSlot & 0xfffu) << 20u;
     }
     uint32_t handle = (slot & 0xfffu) << 20u;
     if (_clampedTscHandles.size() < kClampedTscCacheMax) {
         _clampedTscHandles[key] = handle;
+    } else if (cmdBuf) {
+        [cmdBuf deferFreeTscSlot:slot];
     } else {
-        *transientSlot = slot;
+        // Without a owning CB and cache full, recycle immediately next alloc rather than leaking permanently.
+        _freeTscSlots.push_back(slot);
     }
     return handle;
 }
@@ -1104,31 +1795,101 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     const size_t totalBytes = surfPitch * layout->height;
     const size_t rowBytes = layout->width * bpp;
 
-    NVMTLBuffer *stage = [[NVMTLBuffer alloc] initWithDevice:self
-                                                      length:totalBytes
-                                                     options:MTLResourceStorageModeShared
-                                                       bytes:nullptr
-                                                      noCopy:NO
-                                                 deallocator:nil];
+    BOOL pooledTransient = NO;
+    BOOL pooledReadback = NO;
+    NVMTLBuffer *stage = nil;
+    if (!toSysmem) {
+        stage = [self acquireTransientSlabMinBytes:totalBytes];
+        if (stage && [stage contents] && [stage gpuAddress] != 0u) {
+            pooledTransient = YES;
+        } else {
+            stage = nil;
+        }
+    } else {
+        // Reuse a cached-sysmem staging buffer across readbacks/screenshots to avoid per-frame
+        // IOAccel+RM allocation stalls while keeping full CPU cached memcpy throughput.
+        {
+            std::lock_guard<std::mutex> rbLock(_readbackPoolLock);
+            NSUInteger bestIdx = NSNotFound;
+            NSUInteger bestLen = NSUIntegerMax;
+            const NSUInteger count = _freeReadbackStages ? _freeReadbackStages.count : 0u;
+            for (NSUInteger i = 0u; i < count; ++i) {
+                NVMTLBuffer *cand = _freeReadbackStages[i];
+                const NSUInteger clen = cand.length;
+                if (clen >= totalBytes && clen < bestLen) {
+                    bestLen = clen;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx != NSNotFound) {
+                stage = _freeReadbackStages[bestIdx];
+                [_freeReadbackStages removeObjectAtIndex:bestIdx];
+                pooledReadback = YES;
+            }
+        }
+        if (!stage) {
+            const size_t allocBytes = (totalBytes + 65535u) & ~static_cast<size_t>(65535u);
+            stage = [[NVMTLBuffer alloc] initWithDevice:self
+                                                 length:allocBytes
+                                                options:MTLResourceStorageModeShared
+                                                  bytes:nullptr
+                                                 noCopy:NO
+                                            deallocator:nil];
+            if (stage && [stage contents] && [stage gpuAddress] != 0u && allocBytes <= (32u << 20)) {
+                pooledReadback = YES;
+            }
+        }
+    }
+    if (!stage) {
+        stage = [[NVMTLBuffer alloc] initWithDevice:self
+                                             length:totalBytes
+                                            options:MTLResourceStorageModeShared
+                                              bytes:nullptr
+                                             noCopy:NO
+                                        deallocator:nil];
+    }
     if (!stage || ![stage contents] || [stage gpuAddress] == 0u) {
         return NO;
     }
 
+    auto releaseStage = [&]() {
+        if (pooledTransient) {
+            [self recycleTransientSlab:stage];
+        } else if (pooledReadback && stage && stage.length <= (32u << 20)) {
+            std::lock_guard<std::mutex> rbLock(_readbackPoolLock);
+            if (_freeReadbackStages) {
+                if (_freeReadbackStages.count >= 2u) {
+                    [_freeReadbackStages removeObjectAtIndex:0u];
+                }
+                [_freeReadbackStages addObject:stage];
+            }
+        }
+    };
+
     uint8_t *staged = static_cast<uint8_t *>([stage contents]);
     if (!toSysmem && !copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, false)) {
+        releaseStage();
         return NO;
+    }
+    if (!toSysmem) {
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
     }
 
     std::lock_guard<std::mutex> uploadLock(_shaderUploadLock);
     if (!_shaderUploadQueue) {
         _shaderUploadQueue = [[NVMTLCommandQueue alloc] initAsyncCopyQueueWithDevice:self maxCommandBufferCount:64u];
         if (!_shaderUploadQueue) {
+            releaseStage();
             return NO;
         }
     }
     id<MTLCommandBuffer> cb = [_shaderUploadQueue commandBuffer];
     id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
     if (!cb || !blit) {
+        releaseStage();
         return NO;
     }
     if (toSysmem) {
@@ -1156,10 +1917,10 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     [cb commit];
     [cb waitUntilCompleted];
 
-    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
-        return NO;
-    }
-    return !toSysmem || copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, true);
+    const BOOL ok = (cb.status == MTLCommandBufferStatusCompleted && !cb.error) &&
+                    (!toSysmem || copySurfaceRows(surf, plane, staged, surfPitch, rowBytes, layout->height, true));
+    releaseStage();
+    return ok;
 }
 
 - (BOOL)uploadShaderBytesToPrivateSlab:(NVMTLBuffer *)dstSlab
@@ -1487,15 +2248,18 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!_persistentSlabs) {
         _persistentSlabs = [NSMutableArray array];
     }
-    if ((align & (align - 1u)) || _persistentCursor > SIZE_MAX - (align - 1u) || size > SIZE_MAX - 65535u) {
-        return out;
-    }
     size_t off = alignUp(_persistentCursor, align);
-    if (!_activePersistentSlab || off > _persistentCap || size > _persistentCap - off) {
+    if (!_activePersistentSlab || off + size > _persistentCap) {
         size_t slabBytes = alignUp(size > (256u * 1024u) ? size : (256u * 1024u), 65536u);
         NVMTLBuffer *slab = nil;
-        if (_staticBar1) {
+        const size_t maxPersistentBar1 = (_bar1WcRingCap >= (1ull << 30))          ? (64u * 1024u * 1024u)
+                                         : (_bar1WcRingCap > (64ull * 1024ull * 1024ull)) ? (8u * 1024u * 1024u)
+                                                                                         : kTransientBar1SlabBytes;
+        if (_bar1WcRingCap > 0u && _persistentBar1Bytes + slabBytes <= maxPersistentBar1) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:slabBytes];
+            if (slab) {
+                _persistentBar1Bytes += slabBytes;
+            }
         }
         if (!slab) {
             slab = [[NVMTLBuffer alloc]
@@ -1525,39 +2289,6 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return out;
 }
 
-- (uint64_t)publishComputeTemplate:(const NVAirIcbComputeTemplate *)data shader:(const NVAirShaderResult *)shader {
-    NVMTLGpuSlabAlloc slot = [self allocPersistentGpuBytes:sizeof(*data) align:256u];
-    if (!slot.valid) {
-        return 0u;
-    }
-    memcpy(slot.cpuPtr, data, sizeof(*data));
-    // GPU-written pipeline IDs can reference any template in these device-lifetime slabs.
-    std::lock_guard<std::mutex> lock(_poolLock);
-    _icbSlmBytesPerLane = MAX(_icbSlmBytesPerLane, shader->slm_size);
-    _icbCrsBytesPerWarp = MAX(_icbCrsBytesPerWarp, shader->crs_size);
-    return slot.gpuVa;
-}
-
-- (void)trackComputeTemplates:(NVMTLCommandBuffer *)commandBuffer {
-    NSArray<NVMTLBuffer *> *templates;
-    NSArray<NVMTLBuffer *> *shaders;
-    uint32_t slm, crs;
-    {
-        std::lock_guard<std::mutex> lock(_poolLock);
-        templates = [_persistentSlabs copy];
-        shaders = [_shaderSlabs copy];
-        slm = _icbSlmBytesPerLane;
-        crs = _icbCrsBytesPerWarp;
-    }
-    [commandBuffer recordSlmForBytesPerLane:slm crsBytesPerWarp:crs];
-    for (NVMTLBuffer *buffer in templates) {
-        [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
-    }
-    for (NVMTLBuffer *buffer in shaders) {
-        [commandBuffer trackResource:buffer access:kNVMTLResAccessRead];
-    }
-}
-
 - (NSArray<NVMTLBuffer *> *)persistentTemplateSlabs NS_RETURNS_RETAINED {
     std::lock_guard<std::mutex> lock(_poolLock);
     return _persistentSlabs ? [_persistentSlabs copy] : @[];
@@ -1569,11 +2300,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED {
-    if (minBytes > SIZE_MAX - 4095u) {
-        return nil;
-    }
-    const size_t defaultSlabBytes = _staticBar1 ? kTransientSlabBytes : kTransientBar1SlabBytes;
-    const size_t wantBytes = alignUp(std::max(minBytes, defaultSlabBytes), 4096u);
+    const BOOL smallBar1 = (_bar1WcRingCap > 0u && _bar1WcRingCap <= (64ULL << 20));
+    const size_t defaultSlabBytes = smallBar1 ? kTransientBar1SlabBytes : kTransientSlabBytes;
+    size_t wantBytes = alignUp(minBytes > defaultSlabBytes ? minBytes : defaultSlabBytes, 4096u);
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         NSUInteger bestIdx = NSNotFound;
@@ -1581,7 +2310,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
             NVMTLBuffer *candidate = _freeTransientSlabs[i - 1u];
             NSUInteger cap = [candidate length];
-            if (cap >= wantBytes && cap - wantBytes <= wantBytes && cap < bestCap) {
+            if (cap >= wantBytes && cap <= wantBytes * 2u && cap < bestCap) {
                 bestIdx = i - 1u;
                 bestCap = cap;
                 if (cap == wantBytes) {
@@ -1617,33 +2346,62 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return [slab contents] && [slab gpuAddress] ? slab : nil;
 }
 
-- (void)recycleTransientSlabLocked:(NVMTLBuffer *)slab {
-    const NSUInteger bytes = slab.length;
-    if (!bytes || bytes > kTransientBar1MaxSlabBytes) {
-        return;
-    }
-    const bool local = slab.isBar1Vram;
-    if (local && !_staticBar1 && !_inFlightCommandBuffers.load(std::memory_order_acquire)) {
-        return;
-    }
-    size_t &used = local ? _freeBar1TransientBytes : _freeTransientBytes;
-    if (bytes <= kTransientPoolMaxBytes - used) {
-        [_freeTransientSlabs addObject:slab];
-        used += bytes;
-    }
-}
-
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab {
-    if (slab) {
-        std::lock_guard<std::mutex> lock(_transientPoolLock);
-        [self recycleTransientSlabLocked:slab];
+    if (!slab) {
+        return;
+    }
+    const NSUInteger cap = [slab length];
+    if (cap == 0u || cap > kTransientBar1MaxSlabBytes) {
+        return;
+    }
+    size_t bar1PoolCap =
+        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(1ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
+    if (bar1PoolCap > kTransientPoolMaxBytes) {
+        bar1PoolCap = kTransientPoolMaxBytes;
+    }
+    std::lock_guard<std::mutex> lock(_transientPoolLock);
+    if (slab.isBar1Vram) {
+        if (_freeBar1TransientBytes + cap <= bar1PoolCap) {
+            [_freeTransientSlabs addObject:slab];
+            _freeBar1TransientBytes += cap;
+        }
+        return;
+    }
+    if (_freeTransientBytes + cap <= kTransientPoolMaxBytes) {
+        [_freeTransientSlabs addObject:slab];
+        _freeTransientBytes += cap;
     }
 }
 
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs {
+    if (!slabs || slabs.count == 0u) {
+        return;
+    }
+    // Cap per-process cached BAR1 slabs so concurrent apps share small non-ReBAR apertures fairly.
+    size_t bar1PoolCap =
+        (_bar1WcRingCap <= (64ULL << 20)) ? static_cast<size_t>(1ULL << 20) : static_cast<size_t>(_bar1WcRingCap / 4u);
+    if (bar1PoolCap > kTransientPoolMaxBytes) {
+        bar1PoolCap = kTransientPoolMaxBytes;
+    }
     std::lock_guard<std::mutex> lock(_transientPoolLock);
     for (NVMTLBuffer *slab in slabs) {
-        [self recycleTransientSlabLocked:slab];
+        NSUInteger cap = [slab length];
+        if (cap == 0u || cap > kTransientBar1MaxSlabBytes) {
+            continue;
+        }
+        if (slab.isBar1Vram) {
+            if (_freeBar1TransientBytes + cap > bar1PoolCap) {
+                continue;
+            }
+            [_freeTransientSlabs addObject:slab];
+            _freeBar1TransientBytes += cap;
+            continue;
+        }
+        if (_freeTransientBytes + cap > kTransientPoolMaxBytes) {
+            continue;
+        }
+        [_freeTransientSlabs addObject:slab];
+        _freeTransientBytes += cap;
     }
 }
 
@@ -1653,32 +2411,33 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (void)commandBufferDidComplete {
     const uint32_t prev = _inFlightCommandBuffers.fetch_sub(1u, std::memory_order_acq_rel);
-    if (prev != 1u || _staticBar1) {
+    if (prev != 1u) {
+        return;
+    }
+    if (_bar1WcRingCap == 0u || _bar1WcRingCap > (64ULL << 20)) {
         return;
     }
     NSMutableArray<NVMTLBuffer *> *evicted = nil;
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
-        if (_freeBar1TransientBytes <= kTransientBar1SlabBytes ||
-            _inFlightCommandBuffers.load(std::memory_order_acquire)) {
+        if (_freeBar1TransientBytes == 0u || _freeTransientSlabs.count == 0u) {
             return;
         }
-        size_t kept = 0u;
-        for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
-            NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
+        size_t keptBytes = 0u;
+        evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
+        for (NSInteger i = static_cast<NSInteger>(_freeTransientSlabs.count) - 1; i >= 0; --i) {
+            NVMTLBuffer *slab = _freeTransientSlabs[static_cast<NSUInteger>(i)];
             if (slab.isBar1Vram) {
-                if (kept < kIdleBar1Bytes && slab.length == kTransientBar1SlabBytes) {
-                    kept += kTransientBar1SlabBytes;
+                const NSUInteger cap = [slab length];
+                if (!keptBytes && cap <= kTransientBar1SlabBytes) {
+                    keptBytes += cap;
                     continue;
                 }
-                if (!evicted) {
-                    evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
-                }
                 [evicted addObject:slab];
-                [_freeTransientSlabs removeObjectAtIndex:i - 1u];
+                [_freeTransientSlabs removeObjectAtIndex:static_cast<NSUInteger>(i)];
             }
         }
-        _freeBar1TransientBytes = kept;
+        _freeBar1TransientBytes = keptBytes;
     }
     [evicted removeAllObjects];
     evicted = nil;
@@ -1747,6 +2506,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return _targetDeviceArchitecture;
 }
 - (unsigned long long)featureProfile {
+    installDebugResidencySetCompatIfLoaded();
     return 10002ull;
 }
 - (BOOL)metalAssertionsEnabled {
@@ -1845,7 +2605,17 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return NO;
 }
 - (BOOL)supportsDynamicAttributeStride {
-    return NO;
+    return YES;
+}
+- (BOOL)supportsCustomBorderColor {
+    return YES;
+}
+- (BOOL)supportsSamplerAddressModeClampToHalfBorder {
+    return YES;
+}
+- (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
+    const NSUInteger pt = static_cast<NSUInteger>(primitiveType);
+    return (pt <= 4u || pt == 6u) ? YES : NO;
 }
 - (BOOL)supportsMSAAStencilResolve {
     return NO;
@@ -1896,7 +2666,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return YES;
 }
 - (BOOL)supportsSIMDGroupMatrix {
-    return _hwInfo.matrix_k != 0u;
+    return !_disableTensorCores;
 }
 - (BOOL)supportsSIMDShuffleAndFill {
     return YES;
@@ -1909,6 +2679,63 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (BOOL)supportsInt64 {
     return YES;
+}
+- (BOOL)supportsResidencySets {
+    return YES;
+}
+- (BOOL)supportsMTL4CommandQueue {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4Compiler {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4ComputeCommandEncoder {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4RenderCommandEncoder {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4CommandAllocator {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4Counters {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4PSOSpecialization {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsMTL4LateBoundRenderTargets {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)supportsTensors {
+    if (@available(macOS 26.0, *)) {
+        return YES;
+    }
+    return NO;
 }
 - (BOOL)isLowPower {
     return NO;
@@ -1981,7 +2808,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (NSUInteger)maxThreadgroupMemoryLength {
-    return _hwInfo.metal_shared_bytes;
+    return (_hwInfo.sm >= 80u) ? 65536u : 49152u;
 }
 - (NSUInteger)maxComputeThreadgroupMemory {
     return [self maxThreadgroupMemoryLength];
@@ -1995,20 +2822,21 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
-    return 256u;
+    // NVIDIA Maxwell+/Ada pitch-linear TIC requires 32B pitch & address alignment (matches nil_image_init).
+    return 32u;
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
     return 16u;
 }
 - (NSUInteger)linearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes {
-    return 256u;
+    return 32u;
 }
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
     return 32u;
@@ -2149,6 +2977,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    installDebugResidencySetCompatIfLoaded();
     switch (static_cast<NSInteger>(gpuFamily)) {
     case MTLGPUFamilyCommon1:
     case MTLGPUFamilyCommon2:
@@ -2157,6 +2986,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     case MTLGPUFamilyMac2:
     case MTLGPUFamilyMetal3:
         return YES;
+    case 5002: // MTLGPUFamilyMetal4
+        if (@available(macOS 26.0, *)) {
+            return YES;
+        }
+        return NO;
     default:
         return NO;
     }
@@ -2195,6 +3029,37 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return static_cast<id<MTLCommandQueue>>([[NVMTLCommandQueue alloc] initWithDevice:self descriptor:descriptor]);
 }
 
+static bool eligibleAppBar1(uint64_t length, MTLResourceOptions options, uint64_t budget) {
+    if (options != (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined) || length < 4096ULL) {
+        return false;
+    }
+    if (budget >= (1ULL << 30)) {
+        return length <= (budget / 16 & ~65535ULL);
+    }
+    return length <= (4ULL << 20) && length <= (budget / 128 & ~65535ULL);
+}
+
+static bool eligibleSharedVram(uint64_t length, MTLResourceOptions options) {
+    const MTLStorageMode sm =
+        static_cast<MTLStorageMode>((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    if (sm != MTLStorageModeShared) {
+        return false;
+    }
+    if ((options & MTLResourceCPUCacheModeMask) != MTLResourceCPUCacheModeDefaultCache) {
+        return false;
+    }
+    static uint64_t sMin = 0u;
+    static uint64_t sMax = 0u;
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        const char *lo = getenv("NVMTL_SHARED_VRAM_MIN");
+        const char *hi = getenv("NVMTL_SHARED_VRAM_MAX");
+        sMin = (lo && *lo) ? strtoull(lo, nullptr, 0) : 4096ull;
+        sMax = (hi && *hi) ? strtoull(hi, nullptr, 0) : (4ull << 20);
+    });
+    return length >= sMin && length <= sMax;
+}
+
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [self newOwnedBufferWithLength:length options:options bytes:nullptr];
 }
@@ -2205,9 +3070,83 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     return [self newOwnedBufferWithLength:length options:options bytes:pointer];
 }
 
+static bool appBar1ForSharedEnabled() {
+    static const bool sOn = []() {
+        const char *e = getenv("NVMTL_APP_BAR1_SHARED");
+        if (!(e && e[0] == '1')) {
+            return false;
+        }
+        const char *pn = getprogname();
+        return !(pn && strcmp(pn, "WindowServer") == 0);
+    }();
+    return sOn;
+}
+
+static FILE *allocLogFile() {
+    static FILE *sFile = nullptr;
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        const char *p = getenv("NVMTL_ALLOC_LOG");
+        if (p && *p) {
+            sFile = fopen(p, "a");
+        }
+    });
+    return sFile;
+}
+
 - (nullable id<MTLBuffer>)newOwnedBufferWithLength:(NSUInteger)length
                                            options:(MTLResourceOptions)options
                                              bytes:(nullable const void *)pointer {
+    FILE *af = allocLogFile();
+    if (eligibleAppBar1(length, options, _bar1WcRingCap)) {
+        NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:length forApplication:YES];
+        if (buffer) {
+            if (pointer) {
+                memcpy([buffer contents], pointer, length);
+            }
+            if (af) fprintf(af, "BUF len=%lu opt=0x%lx kind=BAR1_WC\n", (unsigned long)length, (unsigned long)options);
+            return static_cast<id<MTLBuffer>>(buffer);
+        }
+    }
+    if (eligibleSharedVram(length, options) && appBar1ForSharedEnabled() && _bar1WcRingCap >= (1ULL << 30)) {
+        NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:length forApplication:YES];
+        if (buffer) {
+            if (pointer) {
+                memcpy([buffer contents], pointer, length);
+            }
+            if (af) fprintf(af, "BUF len=%lu opt=0x%lx kind=BAR1_SHARED\n", (unsigned long)length, (unsigned long)options);
+            return static_cast<id<MTLBuffer>>(buffer);
+        }
+    }
+    if (eligibleSharedVram(length, options) && [self sharedVramEnabled]) {
+        NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initSharedVramWithDevice:self
+                                                                     length:length
+                                                                    options:options
+                                                                      bytes:pointer];
+        if (buffer) {
+            if (af) fprintf(af, "BUF len=%lu opt=0x%lx kind=SWC\n", (unsigned long)length, (unsigned long)options);
+            return static_cast<id<MTLBuffer>>(buffer);
+        }
+    }
+    {
+        const MTLStorageMode sm =
+            static_cast<MTLStorageMode>((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+        static const uint64_t sInlineManagedMin = []() {
+            const char *e = getenv("NVMTL_INLINE_MANAGED_MIN");
+            return (e && *e) ? strtoull(e, nullptr, 0) : (512ull << 10);
+        }();
+        if (sm == MTLStorageModeManaged && length >= sInlineManagedMin && [self inlineManagedEnabled]) {
+            NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initInlineManagedWithDevice:self
+                                                                            length:length
+                                                                           options:options
+                                                                             bytes:pointer];
+            if (buffer) {
+                if (af) fprintf(af, "BUF len=%lu opt=0x%lx kind=INLINE_MANAGED\n", (unsigned long)length, (unsigned long)options);
+                return static_cast<id<MTLBuffer>>(buffer);
+            }
+        }
+    }
+    if (af) fprintf(af, "BUF len=%lu opt=0x%lx kind=PLAIN\n", (unsigned long)length, (unsigned long)options);
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:length
                                                                   options:options
@@ -2220,6 +3159,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                             length:(NSUInteger)length
                                            options:(MTLResourceOptions)options
                                        deallocator:(nullable void (^)(void *, NSUInteger))deallocator {
+    if (FILE *af = allocLogFile()) {
+        fprintf(af, "BUF_NOCOPY len=%lu opt=0x%lx\n", (unsigned long)length, (unsigned long)options);
+    }
     return static_cast<id<MTLBuffer>>([[NVMTLBuffer alloc] initWithDevice:self
                                                                    length:length
                                                                   options:options
@@ -2253,7 +3195,15 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    return static_cast<id<MTLTexture>>([[NVMTLTexture alloc] initWithDevice:self descriptor:descriptor]);
+    NVMTLTexture *tex = [[NVMTLTexture alloc] initWithDevice:self descriptor:descriptor];
+    if (FILE *af = allocLogFile()) {
+        fprintf(af, "TEX %lux%lu fmt=%lu sm=%lu usage=0x%lx comp=%d vram=%d lin=%d\n",
+                (unsigned long)descriptor.width, (unsigned long)descriptor.height,
+                (unsigned long)descriptor.pixelFormat, (unsigned long)descriptor.storageMode,
+                (unsigned long)descriptor.usage, tex ? (int)tex.isCompressedVram : -1,
+                tex ? (int)tex.isVramBacked : -1, tex ? (int)tex.usesLinearShadow : -1);
+    }
+    return static_cast<id<MTLTexture>>(tex);
 }
 
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -2439,6 +3389,176 @@ static NSData *extractLibraryContainerData(id<MTLLibrary> library) {
         return nil;
     }
     return static_cast<id<MTLResidencySet>>([[NVMTLResidencySet alloc] initWithDevice:self descriptor:desc]);
+}
+
+- (void)registerActiveResidencySet:(NVMTLResidencySet *)residencySet {
+    if (!residencySet) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (!_activeResidencySets) {
+        _activeResidencySets = [NSHashTable weakObjectsHashTable];
+    }
+    [_activeResidencySets addObject:residencySet];
+    _activeResidencySetCount.store(static_cast<uint32_t>(_activeResidencySets.count), std::memory_order_release);
+}
+
+- (void)unregisterActiveResidencySet:(NVMTLResidencySet *)residencySet {
+    if (!residencySet) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (_activeResidencySets) {
+        [_activeResidencySets removeObject:residencySet];
+        _activeResidencySetCount.store(static_cast<uint32_t>(_activeResidencySets.count), std::memory_order_release);
+    }
+}
+
+- (BOOL)hasActiveResidencySets {
+    return _activeResidencySetCount.load(std::memory_order_acquire) != 0u;
+}
+
+- (NSArray<NVMTLResidencySet *> *)activeResidencySetsSnapshot NS_RETURNS_RETAINED {
+    if (_activeResidencySetCount.load(std::memory_order_acquire) == 0u) {
+        return @[];
+    }
+    std::lock_guard<std::mutex> lock(_activeResidencyLock);
+    if (!_activeResidencySets || _activeResidencySets.count == 0u) {
+        _activeResidencySetCount.store(0u, std::memory_order_release);
+        return @[];
+    }
+    NSArray<NVMTLResidencySet *> *snap = _activeResidencySets.allObjects;
+    _activeResidencySetCount.store(static_cast<uint32_t>(snap.count), std::memory_order_release);
+    return snap ? snap : @[];
+}
+
+- (void)registerGpuVa:(uint64_t)gpuVa
+               length:(uint64_t)length
+             resource:(id)resource
+             priority:(uint8_t)priority
+               isHeap:(BOOL)isHeap {
+    if (gpuVa == 0u || length == 0u || !resource) {
+        return;
+    }
+    const uint64_t endVa = (UINT64_MAX - gpuVa >= length) ? (gpuVa + length) : UINT64_MAX;
+    void *rawPtr = (__bridge void *)resource;
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    auto &table = isHeap ? _gpuVaHeapMap : _gpuVaBufMap;
+    auto &head = table[gpuVa];
+    // Prune dead weak entries or replace an existing entry for the same object at this base VA.
+    std::unique_ptr<NVMTLGpuVaNode> *pp = &head;
+    while (*pp) {
+        NVMTLGpuVaNode *cur = pp->get();
+        if (cur->rawPtr == rawPtr) {
+            cur->endVa = endVa;
+            cur->length = length;
+            cur->priority = priority;
+            cur->weakRes = resource;
+            return;
+        }
+        id alive = cur->weakRes;
+        if (!alive) {
+            *pp = std::move(cur->next);
+            continue;
+        }
+        pp = &cur->next;
+    }
+    auto node = std::make_unique<NVMTLGpuVaNode>();
+    node->endVa = endVa;
+    node->length = length;
+    node->rawPtr = rawPtr;
+    node->weakRes = resource;
+    node->priority = priority;
+    node->next = std::move(head);
+    head = std::move(node);
+}
+
+- (void)unregisterGpuVa:(uint64_t)gpuVa resource:(id)resource isHeap:(BOOL)isHeap {
+    if (gpuVa == 0u || !resource) {
+        return;
+    }
+    void *rawPtr = (__bridge void *)resource;
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    auto &table = isHeap ? _gpuVaHeapMap : _gpuVaBufMap;
+    auto it = table.find(gpuVa);
+    if (it == table.end()) {
+        return;
+    }
+    std::unique_ptr<NVMTLGpuVaNode> *pp = &it->second;
+    while (*pp) {
+        NVMTLGpuVaNode *cur = pp->get();
+        if (cur->rawPtr == rawPtr) {
+            *pp = std::move(cur->next);
+            break;
+        }
+        pp = &cur->next;
+    }
+    if (!it->second) {
+        table.erase(it);
+    }
+}
+
+static id _Nullable lookupInGpuVaMap(std::map<uint64_t, std::unique_ptr<NVMTLGpuVaNode>> &table,
+                                     uint64_t gpuVa,
+                                     int maxBackSteps,
+                                     uint64_t *outOffset,
+                                     uint64_t *outRemaining) {
+    if (table.empty()) {
+        return nil;
+    }
+    auto it = table.upper_bound(gpuVa);
+    int steps = 0;
+    while (it != table.begin() && steps < maxBackSteps) {
+        --it;
+        ++steps;
+        const uint64_t baseVa = it->first;
+        id best = nil;
+        uint8_t bestPrio = 0u;
+        uint64_t bestEnd = 0u;
+        for (NVMTLGpuVaNode *cur = it->second.get(); cur != nullptr; cur = cur->next.get()) {
+            if (gpuVa >= baseVa && gpuVa < cur->endVa) {
+                id strong = cur->weakRes;
+                if (strong && (!best || cur->priority > bestPrio ||
+                               (cur->priority == bestPrio && cur->endVa < bestEnd))) {
+                    best = strong;
+                    bestPrio = cur->priority;
+                    bestEnd = cur->endVa;
+                }
+            }
+        }
+        if (best) {
+            if (outOffset) {
+                *outOffset = gpuVa - baseVa;
+            }
+            if (outRemaining) {
+                *outRemaining = bestEnd - gpuVa;
+            }
+            return best;
+        }
+    }
+    return nil;
+}
+
+- (nullable id)resolveResourceForGpuVa:(uint64_t)gpuVa
+                             outOffset:(nullable uint64_t *)outOffset
+                    outRemainingLength:(nullable uint64_t *)outRemaining {
+    if (outOffset) {
+        *outOffset = 0u;
+    }
+    if (outRemaining) {
+        *outRemaining = 0u;
+    }
+    if (gpuVa == 0u) {
+        return nil;
+    }
+    std::lock_guard<std::mutex> lock(_gpuVaMapLock);
+    // Check live buffers first (up to 8 overlapping sub-buffers/entries backwards).
+    id found = lookupInGpuVaMap(_gpuVaBufMap, gpuVa, 8, outOffset, outRemaining);
+    if (found) {
+        return found;
+    }
+    // Fallback to live heaps (handles raw GPUVAs inside placement/aliased heaps).
+    return lookupInGpuVaMap(_gpuVaHeapMap, gpuVa, 64, outOffset, outRemaining);
 }
 
 - (nullable id<MTLFence>)newFence {
@@ -2982,15 +4102,11 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                 options:(MTLPipelineOption)options
                              reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
                                   error:(NSError *_Nullable *_Nullable)error {
-    NVMTLComputePipelineState *pso = [[NVMTLComputePipelineState alloc] initWithDevice:self
-                                                                              function:computeFunction
-                                                                            descriptor:nil
-                                                                               options:options
-                                                                                 error:error];
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
     if (reflection) {
-        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, computeFunction, options, pso) : nil;
+        *reflection = pso ? NVMTLBuildComputePipelineReflection(self, computeFunction, options) : nil;
     }
-    return static_cast<id<MTLComputePipelineState>>(pso);
+    return pso;
 }
 
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -3006,15 +4122,16 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
                                   options:(MTLPipelineOption)options
                                reflection:(MTLAutoreleasedComputePipelineReflection *_Nullable)reflection
                                     error:(NSError *_Nullable *_Nullable)error {
-    NVMTLComputePipelineState *pso = [[NVMTLComputePipelineState alloc] initWithDevice:self
-                                                                              function:descriptor.computeFunction
-                                                                            descriptor:descriptor
-                                                                               options:options
-                                                                                 error:error];
+    id<MTLComputePipelineState> pso = static_cast<id<MTLComputePipelineState>>([[NVMTLComputePipelineState alloc]
+        initWithDevice:self
+              function:descriptor.computeFunction
+            descriptor:descriptor
+               options:options
+                 error:error]);
     if (reflection) {
-        *reflection = [pso reflectionWithOptions:options];
+        *reflection = [static_cast<NVMTLComputePipelineState *>(pso) reflectionWithOptions:options];
     }
-    return static_cast<id<MTLComputePipelineState>>(pso);
+    return pso;
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -3095,5 +4212,76 @@ static NVAirStage airStageFromMtlFunctionType(MTLFunctionType fnType) {
     (void)pipelineCache;
     [self newComputePipelineStateWithDescriptor:descriptor options:options completionHandler:completionHandler];
 }
+
+#if defined(__MAC_26_0)
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTLTensorSizeAndAlign(self, descriptor);
+}
+
+- (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                            error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTLCreateTensorFromDevice(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueue API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                             error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandQueue(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocator API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, nil, nullptr);
+}
+
+- (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                                 error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandAllocator(self, descriptor, error);
+}
+
+- (nullable id<MTL4CommandBuffer>)newCommandBuffer API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCommandBuffer(self);
+}
+
+- (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                           error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArgumentTable(self, descriptor, error);
+}
+
+- (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                                 error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCompiler(self, descriptor, error);
+}
+
+- (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+                                                       error:(NSError *_Nullable *_Nullable)error
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateCounterHeap(self, descriptor, error);
+}
+
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type API_AVAILABLE(macos(26.0)) {
+    return NVMTL4SizeOfCounterHeapEntry(type);
+}
+
+- (nullable id<MTL4Archive>)newArchiveWithURL:(NSURL *)url
+                                        error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreateArchive(self, url, error);
+}
+
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:
+    (MTL4PipelineDataSetSerializerDescriptor *)descriptor API_AVAILABLE(macos(26.0)) {
+    return NVMTL4CreatePipelineDataSetSerializer(self, descriptor);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
+    API_AVAILABLE(macos(26.0)) {
+    return NVMTL4FunctionHandleForBinaryFunction(self, function);
+}
+#endif
 
 @end

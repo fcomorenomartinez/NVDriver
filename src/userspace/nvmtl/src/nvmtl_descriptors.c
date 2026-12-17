@@ -14,7 +14,7 @@
 #include "cla097tex.h"
 #include "clb197tex.h"
 #include "drf.h"
-#include "../../nv_device_profile.h"
+#include "nv_device_info.h"
 #include "nil.h"
 #include "util/bitpack_helpers.h"
 #include "util/format/u_format.h"
@@ -69,25 +69,108 @@ bool nvmtl_device_info_init(uint8_t sm,
                             uint64_t vram_bytes,
                             const char *chip_name,
                             NVMTLDeviceInfo *out) {
-    const NVAirDeviceDesc desc = {
-        .sm = sm,
-        .chipset = chipset,
-        .cls_gpfifo = cls_gpfifo,
-        .cls_eng3d = cls_eng3d,
-        .cls_compute = cls_compute,
-        .cls_copy = cls_copy,
-        .vram_bytes = vram_bytes,
-    };
-    return nvmtl_device_info_from_desc(&desc, chip_name, out);
-}
-
-bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_name, NVMTLDeviceInfo *out) {
-    if (!desc || !out)
+    if (!out) {
         return false;
+    }
     memset(out, 0, sizeof(*out));
+
     struct nv_device_info dev;
-    if (!nv_build_device_info(desc, &dev, &out->matrix_k))
+    memset(&dev, 0, sizeof(dev));
+    dev.sm = sm;
+    dev.type = NV_DEVICE_TYPE_DIS;
+    dev.mp_per_tpc = 2;
+    dev.cls_eng2d = 0x902du;
+    dev.cls_m2mf = 0x9039u;
+    dev.vram_size_B = vram_bytes;
+
+    static const uint16_t kAmpereSmem[10] = {0, 8, 16, 32, 64, 100, 132, 164, 196, 228};
+
+    uint32_t qmd_size = 256u;
+    uint32_t default_tpc_count = 36u;
+    if (sm >= 120u) {
+        dev.chipset = 0x1b2u;
+        dev.max_warps_per_mp = 48;
+        dev.max_blocks_per_mp = 24;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xca6fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xce97u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xcec0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xcab5u;
+        memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6u * sizeof(uint16_t));
+        dev.sm_smem_size_count = 6;
+        dev.max_smem_per_wg_kB = 99;
+        qmd_size = 384u;
+        default_tpc_count = 96u;
+    } else if (sm >= 100u) {
+        dev.chipset = 0x1a0u;
+        dev.max_warps_per_mp = 64;
+        dev.max_blocks_per_mp = 32;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xc96fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xcd97u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xcdc0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xc9b5u;
+        memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 10u * sizeof(uint16_t));
+        dev.sm_smem_size_count = 10;
+        dev.max_smem_per_wg_kB = 228;
+        qmd_size = 384u;
+        default_tpc_count = 128u;
+    } else if (sm >= 89u) {
+        dev.chipset = 0x192u;
+        dev.max_warps_per_mp = 48;
+        dev.max_blocks_per_mp = 24;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xc56fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xc997u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xc9c0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xc7b5u;
+        memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6u * sizeof(uint16_t));
+        dev.sm_smem_size_count = 6;
+        dev.max_smem_per_wg_kB = 100;
+        default_tpc_count = 72u;
+    } else if (sm >= 86u) {
+        dev.chipset = 0x172u;
+        dev.max_warps_per_mp = 48;
+        dev.max_blocks_per_mp = 16;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xc56fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xc797u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xc7c0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xc7b5u;
+        memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 6u * sizeof(uint16_t));
+        dev.sm_smem_size_count = 6;
+        dev.max_smem_per_wg_kB = 100;
+        default_tpc_count = 42u;
+    } else if (sm >= 80u) {
+        dev.chipset = 0x170u;
+        dev.max_warps_per_mp = 64;
+        dev.max_blocks_per_mp = 32;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xc56fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xc697u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xc6c0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xc6b5u;
+        memcpy(dev.sm_smem_sizes_kB, kAmpereSmem, 8u * sizeof(uint16_t));
+        dev.sm_smem_size_count = 8;
+        dev.max_smem_per_wg_kB = 164;
+        default_tpc_count = 64u;
+    } else if (sm >= 75u) {
+        dev.chipset = 0x162u;
+        dev.max_warps_per_mp = 32;
+        dev.max_blocks_per_mp = 16;
+        dev.cls_gpfifo = cls_gpfifo ? cls_gpfifo : 0xc46fu;
+        dev.cls_eng3d = cls_eng3d ? cls_eng3d : 0xc597u;
+        dev.cls_compute = cls_compute ? cls_compute : 0xc5c0u;
+        dev.cls_copy = cls_copy ? cls_copy : 0xc5b5u;
+        dev.sm_smem_sizes_kB[0] = 32;
+        dev.sm_smem_sizes_kB[1] = 64;
+        dev.sm_smem_size_count = 2;
+        dev.max_smem_per_wg_kB = 64;
+        default_tpc_count = 36u;
+    } else {
         return false;
+    }
+
+    if (chipset != 0u) {
+        dev.chipset = chipset;
+    }
+    dev.tpc_count = (uint16_t)(default_tpc_count > 65535u ? 65535u : default_tpc_count);
+
     if (chip_name && chip_name[0]) {
         strncpy(out->chip_name, chip_name, sizeof(out->chip_name) - 1u);
         strncpy(dev.device_name, chip_name, sizeof(dev.device_name) - 1u);
@@ -95,7 +178,7 @@ bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_n
         strncpy(out->chip_name, "NVIDIA GPU", sizeof(out->chip_name) - 1u);
     }
 
-    out->sm = dev.sm;
+    out->sm = sm;
     out->chipset = dev.chipset;
     out->cls_gpfifo = dev.cls_gpfifo;
     out->cls_eng3d = dev.cls_eng3d;
@@ -103,11 +186,20 @@ bool nvmtl_device_info_from_desc(const NVAirDeviceDesc *desc, const char *chip_n
     out->cls_copy = dev.cls_copy;
     out->cls_eng2d = dev.cls_eng2d;
     out->cls_m2mf = dev.cls_m2mf;
-    out->metal_shared_bytes = 1024u * nv_gpu_profile(dev.sm)->limits.metal_shared_kib;
-    out->tpc_count = dev.tpc_count;
-    out->vram_bytes = dev.vram_size_B;
+    out->qmd_size = qmd_size;
+    out->tpc_count = default_tpc_count;
+    out->vram_bytes = vram_bytes;
     memcpy(out->nv_dev_raw, &dev, sizeof(dev));
     return true;
+}
+
+void nvmtl_device_info_set_tpc_count(NVMTLDeviceInfo *dev, uint32_t tpc_count) {
+    if (!dev || tpc_count == 0u) {
+        return;
+    }
+    dev->tpc_count = tpc_count;
+    struct nv_device_info *nvdev = (struct nv_device_info *)(void *)dev->nv_dev_raw;
+    nvdev->tpc_count = (uint16_t)(tpc_count > 65535u ? 65535u : tpc_count);
 }
 
 static inline uint64_t align64_pow2(uint64_t val, uint64_t align) { return (val + align - 1ull) & ~(align - 1ull); }
@@ -122,7 +214,7 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
         return false;
     }
 
-    const uint32_t max_slm_per_lane = nv_max_slm_per_lane(dev->cls_compute);
+    const uint32_t max_slm_per_lane = (dev->sm >= 100u) ? 0xffff0u : 0xfffff0u;
     if (slm_bytes_per_lane > max_slm_per_lane) {
         return false;
     }
@@ -141,10 +233,12 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
     }
 
     uint64_t warps_per_tpc = (uint64_t)nvdev->max_warps_per_mp * (uint64_t)nvdev->mp_per_tpc;
-    if (!warps_per_tpc || !nvdev->tpc_count)
-        return false;
+    if (warps_per_tpc == 0ull) {
+        warps_per_tpc = 64ull;
+    }
     uint64_t bytes_per_tpc = align64_pow2(bytes_per_warp * warps_per_tpc, 0x8000ull);
-    uint64_t total_bytes = align64_pow2(bytes_per_tpc * nvdev->tpc_count, 0x20000ull);
+    uint64_t tpc_count = dev->tpc_count ? (uint64_t)dev->tpc_count : 36ull;
+    uint64_t total_bytes = align64_pow2(bytes_per_tpc * tpc_count, 0x20000ull);
 
     *out_bytes_per_warp = bytes_per_warp;
     *out_bytes_per_tpc = bytes_per_tpc;
@@ -275,7 +369,12 @@ static bool nvmtl_validate_nil_image_info(const struct nv_device_info *dev, cons
             return false;
         }
         if (info->explicit_row_stride_B != 0u) {
-            uint64_t min_row = (uint64_t)w * (uint64_t)util_format_get_blocksize(info->format.p_format);
+            uint64_t bw = (uint64_t)util_format_get_blockwidth(info->format.p_format);
+            if (bw == 0u) {
+                bw = 1u;
+            }
+            uint64_t min_row =
+                (((uint64_t)w + bw - 1ull) / bw) * (uint64_t)util_format_get_blocksize(info->format.p_format);
             if ((uint64_t)info->explicit_row_stride_B < min_row || (info->explicit_row_stride_B & 0x1fu) != 0u) {
                 return false;
             }
@@ -926,6 +1025,8 @@ static uint32_t to_hw_addr_mode(NVMTLAddressMode m) {
     case NVMTL_ADDR_CLAMP_TO_ZERO:
     case NVMTL_ADDR_CLAMP_TO_BORDER:
         return NV9097_TEXSAMP0_ADDRESS_U_BORDER;
+    case NVMTL_ADDR_CLAMP_TO_HALF_BORDER:
+        return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_OGL;
     case NVMTL_ADDR_CLAMP_TO_EDGE:
     default:
         return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE;
@@ -1052,22 +1153,26 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     TSC_UF(out, NV9097, 2, MAX_LOD_CLAMP, max_lod);
 
     float border_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t border_u32[4] = {0u, 0u, 0u, 0u};
     bool clamp_zero = (desc->addr_u == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_v == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_w == NVMTL_ADDR_CLAMP_TO_ZERO);
     if (!clamp_zero) {
-        if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
-            border_f[3] = 1.0f;
-        } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
-            border_f[0] = 1.0f;
-            border_f[1] = 1.0f;
-            border_f[2] = 1.0f;
-            border_f[3] = 1.0f;
+        if (desc->border_color == NVMTL_BORDER_CUSTOM) {
+            memcpy(border_u32, desc->custom_border_u32, sizeof(border_u32));
+            memcpy(border_f, desc->custom_border_u32, sizeof(border_f));
+        } else {
+            if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
+                border_f[3] = 1.0f;
+            } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
+                border_f[0] = 1.0f;
+                border_f[1] = 1.0f;
+                border_f[2] = 1.0f;
+                border_f[3] = 1.0f;
+            }
+            memcpy(border_u32, border_f, sizeof(border_u32));
         }
     }
-
-    uint32_t border_u32[4];
-    memcpy(border_u32, border_f, sizeof(border_u32));
 
     uint8_t srgb_r = util_format_linear_float_to_srgb_8unorm(border_f[0]);
     uint8_t srgb_g = util_format_linear_float_to_srgb_8unorm(border_f[1]);

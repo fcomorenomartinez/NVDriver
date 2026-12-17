@@ -6,6 +6,7 @@
 //
 
 #include <string.h>
+#include <sys/proc.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
@@ -151,7 +152,7 @@ void NVDADisplayFramebuffer::finishTransition(const NVHeadTeardownHandles &td) {
 void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                                                  bool notifyListeners,
                                                  bool forceNotify,
-                                                 Scan scan) {
+                                                 Scan scan, const char *source) {
     // Serialize each head through registry publication without blocking framebuffer readers during discovery.
     auto refreshGuard = _topology.serializeRefresh();
     if (_stopping) {
@@ -172,8 +173,16 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     NVHeadTeardownHandles td {};
     IOService *retired = nullptr;
     NVScopedLock fbGuard(_fbLock);
+    const auto oldStd = _catalog.count(), oldDet = _catalog.diagnosticDetailedCount();
+    const auto oldDisplay = _topology.displayHandle();
     const bool identityChanged = _panel.internal() != snap->internal;
     const bool busChanged = _pmRegistered && _topology.signalFormat() != snap->signalFormat;
+    if (snap->connected) {
+        _catalog.invalidateOfflineMetadata();
+    } else if (oldDisplay && !_panel.internal() &&
+               _topology.signalFormat() == NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS) {
+        _catalog.retainOfflineMetadata();
+    }
     const auto delta = _topology.applySnapshot(*snap, filterDisplay && filterDisplay == snap->displayHandle);
     const bool panelChanged = _panel.applyPanel(snap->internal, hasBacklight, brightness, delta.newSink, retired);
     const bool changed = delta.changed || panelChanged;
@@ -184,6 +193,17 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     _head.updateOutput(snap->output);
     _catalog.replaceStandard(snap->modes, snap->modeCount);
     _head.syncFallbackAndDefaultSelection(_catalog);
+    const auto snapshotGen = ++_diagGen;
+    if (_diagBudget[0] < 48) {
+        const auto *pref = _catalog.preferredMode();
+        IOLog("NV028 h=%u q=%u ev=refresh g=%u src=%s scan=%u filter=%x old=%x dpy=%x port=%u sig=%u "
+              "on=%u new=%u changed=%u force=%u notify=%u std=%u>%u det=%u>%u pref=%ux%u cur=%x n=%u/48\n",
+              _headIndex, ++_diagSeq, snapshotGen, source, (unsigned)scan, (unsigned)filterDisplay,
+              (unsigned)oldDisplay, (unsigned)snap->displayHandle, snap->portId, (unsigned)snap->signalFormat,
+              (unsigned)snap->connected, (unsigned)delta.newSink, (unsigned)changed, (unsigned)forceNotify,
+              (unsigned)notifyListeners, oldStd, _catalog.count(), oldDet, _catalog.diagnosticDetailedCount(),
+              pref ? pref->width : 0U, pref ? pref->height : 0U, (unsigned)_head.modeId(), ++_diagBudget[0]);
+    }
     _head.setVrrSupported(snap->connected && snap->vrrSupported, delta.newSink);
     const bool connected = snap->connected || _head.usesFirmware();
     if (notifyListeners && !connected) {
@@ -221,6 +241,8 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (notifyListeners && (changed || forceNotify)) {
         fbGuard.lock();
         const auto callback = _topology.snapshotConnectInterrupt();
+        diagMode(callback.proc ? "notify" : "noCallback", _head.modeId(), _head.depth(),
+                 _head.current(), kIOReturnSuccess, false, snapshotGen);
         fbGuard.unlock();
         if (callback.proc) {
             callback.proc(callback.target, callback.ref);
@@ -230,7 +252,7 @@ void NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
 
 void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
                                              NvKmsKapiDisplay changedDisplay,
-                                             NVDADisplayFramebuffer *probe) {
+                                             NVDADisplayFramebuffer *probe, const char *source) {
     NVDADisplayFramebuffer *heads[NVKMS_KAPI_MAX_HEADS] {};
     {
         NVScopedLock guard(adapter->displayTopologyLock);
@@ -245,12 +267,12 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
     // Release stale assignments before any head can claim a sibling on the same socket.
     for (auto *fb : heads) {
         if (fb) {
-            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain);
+            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Retain, source);
         }
     }
     for (auto *fb : heads) {
         if (fb) {
-            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Assign);
+            fb->refreshDisplayState(changedDisplay, true, fb == probe, Scan::Assign, source);
             fb->release();
         }
     }
@@ -258,7 +280,7 @@ void NVDADisplayFramebuffer::refreshDisplays(NVRMOpenAdapter *adapter,
 
 void NVDADisplayFramebuffer::clearTopologyAssignment() { _topology.clearAssignment(_adapter, _headIndex); }
 void NVDADisplayFramebuffer::handleSystemWake() {
-    refreshDisplayState(0, true, true);
+    refreshDisplayState(0, true, true, Scan::All, "wake");
     replayHead();
 }
 
@@ -379,19 +401,55 @@ IODeviceMemory *NVDADisplayFramebuffer::getVRAMRange() {
 }
 
 const char *NVDADisplayFramebuffer::getPixelFormats() { return kNVPixelFormats; }
+void NVDADisplayFramebuffer::diagMode(const char *event, IODisplayModeID id, IOIndex depth,
+                                      const NVDisplayModeEntry *mode, IOReturn rc,
+                                      bool nullOut, uint32_t extra) {
+    // Independent limits: expected misses on high IDs must not hide a lost standard mode.
+    const bool pixel = !strcmp(event, "pixel");
+    const unsigned group = pixel ? (rc == 0 ? 1 : (unsigned)id > 0x7fffffffU && id != -1 ? 2 : 3) :
+        !strcmp(event, "info") ? 4 : !strcmp(event, "timing") ? 5 :
+        !strcmp(event, "detailed") ? 6 : !strcmp(event, "select") ? 7 :
+        (!strcmp(event, "notify") || !strcmp(event, "noCallback")) ? 8 : 9;
+    static constexpr unsigned limits[] = {48, 2, 96, 64, 32, 24, 32, 24, 32, 36};
+    if (_diagBudget[group] >= limits[group]) return;
+    const char *why = rc == 0 ? "ok" : "other";
+    if (pixel && rc) {
+        why = nullOut ? "null" : depth < 0 || depth > 2 ? "depth" :
+            id == 0 || id == -1 ? "id" : extra != kIOFBSystemAperture ? "aperture" :
+            !mode ? "missing" : !mode->hasKapiMode && depth != 0 ? "firmwareDepth" : "other";
+    }
+    IOLog("NV028 h=%u q=%u ev=%s g=%u pid=%d dpy=%x port=%u on=%u std=%u det=%u cg=%u lg=%u "
+          "id=%x depth=%d found=%u size=%ux%u cur=%x cd=%d rc=%x why=%s x=%u b=%u n=%u/%u\n",
+          _headIndex, ++_diagSeq, event, _diagGen, proc_selfpid(), (unsigned)_topology.displayHandle(),
+          _topology.portId(), (unsigned)_topology.connected(), _catalog.count(), _catalog.diagnosticDetailedCount(),
+          _diagCountGen, _diagListGen, (unsigned)id, (int)depth, (unsigned)(mode != nullptr),
+          mode ? mode->width : 0U, mode ? mode->height : 0U, (unsigned)_head.modeId(), (int)_head.depth(),
+          (unsigned)rc, why, extra, group, ++_diagBudget[group], limits[group]);
+}
+
 IOItemCount NVDADisplayFramebuffer::getDisplayModeCount() {
     NVScopedLock guard(_fbLock);
+    _diagCountGen = _diagGen;
+    diagMode("count", _head.modeId(), _head.depth(), _head.current(), 0, false);
     return _catalog.count() ? _catalog.count() : 1;
 }
 
 IOReturn NVDADisplayFramebuffer::getDisplayModes(IODisplayModeID *ids) {
     NVScopedLock guard(_fbLock);
-    return _catalog.copyModeIds(ids);
+    const auto rc = _catalog.copyModeIds(ids);
+    if (rc == kIOReturnSuccess) _diagListGen = _diagGen;
+    diagMode("list", _head.modeId(), _head.depth(), _head.current(), rc, !ids);
+    return rc;
 }
 
 IOReturn NVDADisplayFramebuffer::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) {
     NVScopedLock guard(_fbLock);
-    return _catalog.describeMode(id, _head.resolve(_catalog, id).mode, info);
+    const auto *mode = _head.resolve(_catalog, id).mode;
+    if (!mode && !_stopping && !_topology.connected())
+        mode = _catalog.offlineMetadata(id);
+    const auto rc = _catalog.describeMode(id, mode, info);
+    if (rc != kIOReturnSuccess) diagMode("info", id, 0, mode, rc, !info);
+    return rc;
 }
 
 UInt64 NVDADisplayFramebuffer::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) { return 0; }
@@ -401,8 +459,15 @@ IOReturn NVDADisplayFramebuffer::getPixelInformation(IODisplayModeID id,
                                                      IOPixelInformation *info) {
     NVScopedLock guard(_fbLock);
     const auto *mode = _head.resolve(_catalog, id).mode;
+    const bool liveMode = mode != nullptr;
+    if (!mode && !_stopping && !_topology.connected())
+        mode = _catalog.offlineMetadata(id);
     const auto rc = _catalog.pixelInfo(id, mode, depth, aperture, info);
-    if (rc == kIOReturnSuccess && mode && mode->hasKapiMode) {
+    if (rc != kIOReturnSuccess || _diagPixels < 2) {
+        if (rc == kIOReturnSuccess) ++_diagPixels;
+        diagMode("pixel", id, depth, mode, rc, !info, (unsigned)aperture);
+    }
+    if (rc == kIOReturnSuccess && liveMode && mode->hasKapiMode) {
         _head.applyScanoutPitch(_topology.displayHandle(), *mode, depth, *info);
     }
     return rc;
@@ -410,6 +475,7 @@ IOReturn NVDADisplayFramebuffer::getPixelInformation(IODisplayModeID id,
 
 IOReturn NVDADisplayFramebuffer::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth) {
     NVScopedLock guard(_fbLock);
+    diagMode("current", _head.modeId(), _head.depth(), _head.current(), 0, false);
     if (id) {
         *id = _head.modeId();
     }
@@ -425,7 +491,11 @@ IOReturn NVDADisplayFramebuffer::getStartupDisplayMode(IODisplayModeID *id, IOIn
 
 IOReturn NVDADisplayFramebuffer::setStartupDisplayMode(IODisplayModeID, IOIndex) { return kIOReturnSuccess; }
 IOReturn NVDADisplayFramebuffer::setDisplayMode(IODisplayModeID id, IOIndex depth) {
-    return transition([&](NVHeadTeardownHandles &td) { return _head.selectMode(sink(), _catalog, id, depth, td); });
+    return transition([&](NVHeadTeardownHandles &td) {
+        const auto rc = _head.selectMode(sink(), _catalog, id, depth, td);
+        diagMode("select", id, depth, _head.resolve(_catalog, id).mode, rc, false);
+        return rc;
+    });
 }
 
 IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) {
@@ -436,7 +506,9 @@ IOReturn NVDADisplayFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID id,
     if (ref.mode) {
         _head.describeOutput(_topology.displayHandle(), *ref.mode, encoding, bpc);
     }
-    return _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
+    const auto rc = _catalog.buildTimingInfo(id, ref, encoding, bpc, _head.hdrEnabled(), info);
+    if (rc != kIOReturnSuccess) diagMode("timing", id, 0, ref.mode, rc, !info);
+    return rc;
 }
 
 // On IC274K-4I, accepting this HDR10 timing in SDR can leave macOS without a default mode.
@@ -478,7 +550,11 @@ IOReturn NVDADisplayFramebuffer::setDetailedTimings(OSArray *array) {
         removeProperty(kIOFBDetailedTimingsKey);
     }
     NVScopedLock guard(_fbLock);
-    return _stopping ? kIOReturnNotReady : _catalog.replaceDetailed(array, _adapter->nvkmsResInfo);
+    if (_stopping) return kIOReturnNotReady;
+    const auto rc = _catalog.replaceDetailed(array, _adapter->nvkmsResInfo);
+    ++_diagGen;
+    diagMode("detailed", _head.modeId(), _head.depth(), _head.current(), rc, false, array ? array->getCount() : 0U);
+    return rc;
 }
 
 bool NVDADisplayFramebuffer::hasDDCConnect(IOIndex connectIndex) {

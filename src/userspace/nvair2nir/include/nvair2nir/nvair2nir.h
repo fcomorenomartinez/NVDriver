@@ -104,17 +104,8 @@ extern "C" {
 #define NV_ICB_OFF_TG_MEM_LENS 0x260u
 #define NV_ICB_OFF_VTX_STRIDES 0x2E0u
 
-typedef struct NVAirIcbComputeTemplate {
-    uint32_t qmd[96];
-    uint32_t smem;
-    uint32_t max_threads;
-    uint64_t rodata;
-    uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
-    uint32_t fixed_size[3];
-    uint32_t smem_limit;
-    uint32_t tg_mask;
-} NVAirIcbComputeTemplate;
-
+#define NV_ICB_COMPUTE_TMPL_BYTES 512u
+#define NV_ICB_COMPUTE_TMPL_SMEM_OFF 384u
 #define NV_ICB_COMPUTE_PUSH_DWORDS 8u
 
 #define NV_ICB_RENDER_TMPL_BYTES 2048u
@@ -145,7 +136,7 @@ typedef struct NVAirIcbComputePrepParams {
     uint32_t hw_inv_cache;
     uint32_t hw_pcas_a_hdr;
     uint32_t hw_pcas_b_immd;
-    uint32_t box_shift;
+    uint32_t _pad;
 } NVAirIcbComputePrepParams;
 
 typedef struct NVAirIcbRenderPrepParams {
@@ -268,6 +259,7 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    uint8_t max_buffer_align;
     const char *cache_dir;
 } NVAirCompileOptions;
 
@@ -332,6 +324,7 @@ typedef struct NVAirReflection {
     bool writes_depth;
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
+    uint8_t hw_cbuf_only_bits;
     uint16_t max_threads_per_threadgroup;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
 } NVAirReflection;
@@ -361,17 +354,9 @@ typedef struct NVAirMetallibEntry {
     uint8_t sha256[32];
 } NVAirMetallibEntry;
 
-enum {
-    NVAIR_MATRIX_NONE = 0,
-    NVAIR_MATRIX_REQUIRED = 1,
-    NVAIR_MATRIX_UNKNOWN = 2,
-};
-
 typedef struct NVAirShaderResult {
     NVAirStatus status;
     uint8_t sm;
-    uint8_t matrix_usage;
-    bool prefer_unsplit_single_warp;
     NVAirStage stage;
     uint8_t num_gprs;
     uint8_t num_control_barriers;
@@ -434,7 +419,6 @@ typedef struct NVAirDeviceDesc {
     uint16_t cls_compute;
     uint16_t cls_copy;
     uint16_t tpc_count;
-    bool disable_tensor_cores;
     uint64_t vram_bytes;
 } NVAirDeviceDesc;
 
@@ -531,6 +515,34 @@ NVAIR_API NVAirStatus nvair_reflect_arg_buffer(const void *data,
                                                NVAirArgBufferReflection **out_reflection);
 NVAIR_API void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl);
 
+#define NVAIR_MAX_STITCHABLE_ARGS 32u
+
+typedef struct NVAirStitchableParam {
+    char name[64];
+    char struct_name[128];
+    uint32_t data_type;
+    uint32_t access;
+    uint32_t index;
+    uint32_t addr_space;
+    uint32_t tex_type;
+    uint32_t tex_data_type;
+    uint32_t tex_access;
+    uint32_t array_len;
+    bool is_depth_texture;
+} NVAirStitchableParam;
+
+typedef struct NVAirStitchableReflection {
+    NVAirStitchableParam return_type;
+    NVAirStitchableParam args[NVAIR_MAX_STITCHABLE_ARGS];
+    uint32_t num_args;
+} NVAirStitchableReflection;
+
+NVAIR_API NVAirStatus nvair_reflect_stitchable_function(const void *data,
+                                                        size_t size,
+                                                        bool is_metallib,
+                                                        const char *entry_name,
+                                                        NVAirStitchableReflection *out_reflection);
+
 NVAIR_API void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]);
 
 NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
@@ -539,6 +551,24 @@ NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                               bool is_metallib,
                                               const NVAirCompileOptions *options,
                                               uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
+                                                           const void *payload,
+                                                           size_t payload_size,
+                                                           bool is_metallib,
+                                                           const NVAirCompileOptions *options,
+                                                           uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_v3_archive_key(NVAirCompiler *compiler,
+                                                   const void *payload,
+                                                   size_t payload_size,
+                                                   bool is_metallib,
+                                                   const NVAirCompileOptions *options,
+                                                   uint8_t out_key[32]);
+NVAIR_API NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
+                                                   const void *payload,
+                                                   size_t payload_size,
+                                                   bool is_metallib,
+                                                   const NVAirCompileOptions *options,
+                                                   uint8_t out_key[32]);
 
 NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
                                              const uint8_t key[32],
@@ -548,7 +578,6 @@ NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
 NVAIR_API NVAirStatus nvair_result_deserialize(
     const void *data, size_t size, const uint8_t *expected_key, uint8_t expected_sm, NVAirShaderResult **out_result);
 
-NVAIR_API uint8_t nvair_blob_matrix_usage(const void *data, size_t size);
 NVAIR_API void nvair_free_blob(void *blob);
 
 NVAIR_API uint64_t nvair_visible_function_id(const char *name,

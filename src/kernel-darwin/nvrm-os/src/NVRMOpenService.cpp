@@ -2205,7 +2205,9 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
     if (!__atomic_load_n(&adapter->numHeads, __ATOMIC_ACQUIRE)) {
         self->startDisplayClients(false);
     }
-    NVDADisplayFramebuffer::refreshDisplays(adapter, changed);
+    NVDADisplayFramebuffer::refreshDisplays(adapter, changed, nullptr,
+        event->type == NVKMS_EVENT_TYPE_DPY_CHANGED ? "changed" :
+        event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED ? "connect" : "disconnect");
 }
 
 void NVRMOpen::populateConnectorTopology() {

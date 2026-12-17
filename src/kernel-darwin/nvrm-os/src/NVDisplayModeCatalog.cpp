@@ -10,6 +10,7 @@
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 
@@ -22,6 +23,7 @@ bool NVDisplayModeCatalog::init() {
 }
 
 void NVDisplayModeCatalog::destroy() {
+    invalidateOfflineMetadata();
     if (_standard) {
         IOFree(_standard, sizeof(*_standard) * kMaxDisplayModes);
         _standard = nullptr;
@@ -71,6 +73,7 @@ uint32_t NVDisplayModeCatalog::collectStandard(const NvKmsKapiFunctionsTable &ka
 void NVDisplayModeCatalog::replaceStandard(const NVDisplayModeEntry *modes, uint32_t count) {
     _count = count < kMaxDisplayModes ? count : kMaxDisplayModes;
     if (_count) {
+        invalidateOfflineMetadata();
         memcpy(_standard, modes, sizeof(*_standard) * _count);
     }
 }
@@ -130,6 +133,28 @@ const NVDisplayModeEntry *NVDisplayModeCatalog::startupMode(const IOTimingInform
         if (mode.hasKapiMode && sameSignalTimings(mode.kapiMode.timings, saved.kapiMode.timings)) {
             return &mode;
         }
+    }
+    return nullptr;
+}
+
+// NV029: _fbLock protects both arrays. Clearing a count leaves the entries intact.
+// Retire this view before either array is written, or on any reconnect.
+void NVDisplayModeCatalog::retainOfflineMetadata() {
+    _oldStandard = _count;
+    _oldDetailed = _detailedCount;
+    clock_interval_to_deadline(2000, kMillisecondScale, &_offlineUntil);
+}
+
+const NVDisplayModeEntry *NVDisplayModeCatalog::offlineMetadata(IODisplayModeID id) const {
+    if (!_offlineUntil || _count || _detailedCount || id == 0 || id == -1 || id == kOfflineModeId)
+        return nullptr;
+    uint64_t now;
+    clock_get_uptime(&now);
+    if (now >= _offlineUntil) return nullptr;
+    if (id > 0 && static_cast<uint32_t>(id) <= _oldStandard)
+        return &_standard[id - 1];
+    for (uint32_t i = 0; i < _oldDetailed; ++i) {
+        if (_detailed[i].mode.modeId == id) return &_detailed[i].mode;
     }
     return nullptr;
 }
@@ -412,6 +437,7 @@ IOReturn NVDisplayModeCatalog::replaceDetailed(OSArray *array, const NvKmsKapiDe
         if (bytes == nullptr) {
             continue;
         }
+        invalidateOfflineMetadata();
         NVDetailedModeEntry &dst = _detailed[_detailedCount];
         memset(&dst, 0, sizeof(dst));
         memcpy(&dst.timing, bytes, sizeof(IODetailedTimingInformationV2));

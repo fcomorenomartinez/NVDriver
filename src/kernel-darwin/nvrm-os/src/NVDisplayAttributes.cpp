@@ -296,7 +296,7 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
         return kIOReturnSuccess;
     case kConnectionHandleDisplayPortEvent:
         if (value == kIODPEventStart || value == kIODPEventForceRetrain) {
-            refreshDisplays(_adapter, 0);
+            refreshDisplays(_adapter, 0, nullptr, value == kIODPEventStart ? "dpStart" : "dpRetrain");
         }
         return kIOReturnSuccess;
     case kConnectionColorMode:

@@ -83,6 +83,7 @@ public:
     void destroy();
     void replaceStandard(const NVDisplayModeEntry *modes, uint32_t count);
     IOReturn replaceDetailed(OSArray *array, const NvKmsKapiDeviceResourcesInfo *resources);
+    uint32_t diagnosticDetailedCount() const { return _detailedCount; }
     void clearDetailed() { _detailedCount = 0; }
     uint32_t count() const { return _count; }
     IOReturn copyModeIds(IODisplayModeID *ids) const;
@@ -90,6 +91,9 @@ public:
     const NVDisplayModeEntry *startupMode(const IOTimingInformation &timing, const NVDisplayModeEntry *initial) const;
     static bool sameSignalTimings(const NvKmsKapiDisplayModeTimings &a, const NvKmsKapiDisplayModeTimings &b);
     NVDisplayModeRef find(IODisplayModeID id) const;
+    void retainOfflineMetadata();
+    void invalidateOfflineMetadata() { _offlineUntil = 0; }
+    const NVDisplayModeEntry *offlineMetadata(IODisplayModeID id) const;
     static bool decodeTiming(const IODetailedTimingInformationV2 &dt,
                              NVDisplayModeEntry &mode,
                              const NvKmsKapiDeviceResourcesInfo *resources);
@@ -115,6 +119,8 @@ private:
     uint32_t _count = 0;
     NVDetailedModeEntry *_detailed = nullptr;
     uint32_t _detailedCount = 0;
+    uint32_t _oldStandard = 0, _oldDetailed = 0;
+    uint64_t _offlineUntil = 0;
 };
 
 class NVDisplayVblankController {
@@ -405,6 +411,12 @@ private:
     uint32_t _wsaaState = 0U;
     NVDisplayTopologyController _topology;
     NVDisplayModeCatalog _catalog;
+    // NV028: guarded by _fbLock, separate budgets per framebuffer.
+    uint32_t _diagGen = 0, _diagCountGen = 0, _diagListGen = 0;
+    uint32_t _diagSeq = 0, _diagPixels = 0, _diagBudget[10] {};
+    void diagMode(const char *event, IODisplayModeID id, IOIndex depth,
+                  const NVDisplayModeEntry *mode, IOReturn rc, bool nullOut,
+                  uint32_t extra = 0);
     NVDisplayHeadController _head;
     NVDisplayPanelController _panel;
     NVDisplayVblankController _vblank;
@@ -414,7 +426,7 @@ private:
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                              bool notifyListeners,
                              bool forceNotify = false,
-                             Scan scan = Scan::All);
+                             Scan scan = Scan::All, const char *source = "init");
     void stopControllers();
     IOReturn replayHead();
     void finishTransition(const NVHeadTeardownHandles &td);
@@ -442,7 +454,7 @@ public:
     void prepareDisplay();
     static void refreshDisplays(NVRMOpenAdapter *adapter,
                                 NvKmsKapiDisplay changedDisplay,
-                                NVDADisplayFramebuffer *probe = nullptr);
+                                NVDADisplayFramebuffer *probe = nullptr, const char *source = "probe");
     void clearTopologyAssignment();
     void handleSystemWake();
 

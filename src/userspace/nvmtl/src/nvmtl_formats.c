@@ -158,6 +158,11 @@ static enum pipe_format mtl_to_pipe_format(uint64_t fmt) {
     case 153:
         return PIPE_FORMAT_BPTC_SRGBA;
 
+    case 240:
+        return PIPE_FORMAT_G8B8_G8R8_422_UNORM;
+    case 241:
+        return PIPE_FORMAT_B8G8_R8G8_422_UNORM;
+
     case 250:
         return PIPE_FORMAT_Z16_UNORM;
     case 252:
