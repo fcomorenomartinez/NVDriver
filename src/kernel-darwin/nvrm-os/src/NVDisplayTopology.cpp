@@ -273,12 +273,27 @@ NVDisplayTopologyController::Delta NVDisplayTopologyController::applySnapshot(co
                                                                               bool hotplug) {
     const auto length =
         snap.edidLength <= sizeof(_edidData) ? snap.edidLength : static_cast<uint32_t>(sizeof(_edidData));
-    const bool newSink = _displayHandle != snap.displayHandle ||
-                         _connectorHandle != snap.connectorHandle ||
-                         _signalFormat != snap.signalFormat ||
-                         _edidLength != length ||
-                         memcmp(_edidData, snap.edidData, length) ||
-                         (hotplug && snap.connected);
+    // NV-033: NVKMS emits DPY_CHANGED for HDMI HPD pulses and FRL retrains while the
+    // same sink stays attached (nvkms-event.c). Like nvidia-drm, treat it as a request
+    // to re-query, and only reset the sink when its identity changes or it was offline.
+    unsigned reason = 0;
+    if (_displayHandle != snap.displayHandle) reason |= 1U << 0;
+    if (_connectorHandle != snap.connectorHandle) reason |= 1U << 1;
+    if (_signalFormat != snap.signalFormat) reason |= 1U << 2;
+    if (_edidLength != length || memcmp(_edidData, snap.edidData, length)) reason |= 1U << 3;
+    if (hotplug && snap.connected && !_connected) reason |= 1U << 4;
+    const bool newSink = reason != 0;
+    if (hotplug && snap.connected) {
+        static uint32_t budget;
+        if (__atomic_fetch_add(&budget, 1, __ATOMIC_RELAXED) < 64) {
+            uint32_t edidHash = 2166136261U;
+            for (uint32_t i = 0; i < length; ++i) {
+                edidHash = (edidHash ^ snap.edidData[i]) * 16777619U;
+            }
+            IOLog("NV033 dpy=%x was=%u new=%u why=%x edid=%u/%08x\n", (unsigned)snap.displayHandle,
+                  (unsigned)_connected, (unsigned)newSink, reason, (unsigned)length, edidHash);
+        }
+    }
     const bool changed = newSink || _connected != snap.connected;
     _connected = snap.connected;
     _displayHandle = snap.displayHandle;
