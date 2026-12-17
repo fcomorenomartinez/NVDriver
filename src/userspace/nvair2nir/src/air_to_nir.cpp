@@ -908,7 +908,7 @@ void AirToNirConverter::init_and_eval_const_globals() {
                                                 std::memcmp(fnit->second.data(), fc.name, fnit->second.size()) == 0)
                                              : (fc.index == fcit->second);
                     if (matched) {
-                        const size_t copy_n = std::min<size_t>(sz, fc.byte_size);
+                        const size_t copy_n = std::min<size_t>({sz, fc.byte_size, sizeof(fc.data)});
                         if (copy_n > 0) {
                             std::memcpy(bytes.data(), fc.data, copy_n);
                         }

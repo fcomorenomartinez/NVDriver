@@ -1060,26 +1060,46 @@ void AirToNirConverter::lower_memory_call(const AirInst &inst, bool fill, bool m
         auto src_rhait = root_handle_array_ptrs.find(args[2]);
         if (src_rhait != root_handle_array_ptrs.end()) {
             const uint64_t len = length->int_val;
+            const AirValue *legacy = args.size() >= 6 ? get_value(mod, &fn, args[4]) : nullptr;
+            const uint32_t legacy_align = legacy && legacy->kind == ValueKind::ConstInt
+                                              ? static_cast<uint32_t>(std::min<uint64_t>(legacy->int_val, 16u))
+                                              : 0u;
+            const uint32_t known_dst_align = std::max(
+                {legacy_align, mod.get_param_attr(inst.param_attr_id, 1).align, get_known_ptr_align(args[1])});
+            const uint32_t dst_align = normalize_align_mul(std::min(known_dst_align, get_ptr_max_align(args[1])), 8u);
+            auto emit_dst_store = [&](nir_def *val, nir_def *addr, uint32_t al) {
+                if (dst == kAddrSpaceObjectPayload) {
+                    emit_store_task_payload(&b, val, addr, al);
+                } else if (dst == kAddrSpaceThreadgroup) {
+                    emit_store_shared(&b, val, addr, al);
+                } else if (dst == kAddrSpacePrivate) {
+                    emit_store_scratch(&b, val, addr, al);
+                } else {
+                    emit_store_global(&b, val, addr, al);
+                }
+            };
             nir_def *to = coerce_bits(&b, get_val(args[1]), is_32bit_addrspace(dst) ? 32u : 64u, false);
             nir_def *src_off32 = coerce_bits(&b, get_val(args[2]), 32u, false);
             for (uint64_t off = 0; off < len; off += 8ULL) {
                 const uint64_t rem = len - off;
+                const uint32_t entry_bytes = static_cast<uint32_t>(std::min<uint64_t>(rem, 8ULL));
                 nir_def *saddr = nir_iadd_imm(&b, src_off32, static_cast<int64_t>(off));
                 nir_def *h32 = emit_load_root_handle_array(src_rhait->second, saddr, 1u, 32u);
-                nir_def *daddr = nir_iadd_imm(&b, to, static_cast<int64_t>(off));
-                const bool store64 = (rem >= 8ULL);
-                nir_def *st_val = store64 ? nir_u2u64(&b, h32) : h32;
-                const uint32_t st_al = store64 ? 8u : 4u;
-                if (rem >= 4ULL) {
-                    if (dst == kAddrSpaceObjectPayload) {
-                        emit_store_task_payload(&b, st_val, daddr, st_al);
-                    } else if (dst == kAddrSpaceThreadgroup) {
-                        emit_store_shared(&b, st_val, daddr, st_al);
-                    } else if (dst == kAddrSpacePrivate) {
-                        emit_store_scratch(&b, st_val, daddr, st_al);
-                    } else {
-                        emit_store_global(&b, st_val, daddr, st_al);
+                if (entry_bytes == 8u && dst_align >= 8u) {
+                    emit_dst_store(nir_u2u64(&b, h32), nir_iadd_imm(&b, to, static_cast<int64_t>(off)), 8u);
+                    continue;
+                }
+                nir_def *h64 = nir_u2u64(&b, h32);
+                uint32_t sub = 0u;
+                while (sub < entry_bytes) {
+                    uint32_t w = std::min<uint32_t>(dst_align, 4u);
+                    while (w > entry_bytes - sub || (sub & (w - 1u)) != 0u) {
+                        w >>= 1u;
                     }
+                    nir_def *shifted = (sub > 0u) ? nir_ushr_imm(&b, h64, sub * 8u) : h64;
+                    nir_def *chunk = nir_u2uN(&b, shifted, w * 8u);
+                    emit_dst_store(chunk, nir_iadd_imm(&b, to, static_cast<int64_t>(off + sub)), w);
+                    sub += w;
                 }
             }
             return;
@@ -2461,14 +2481,39 @@ void AirToNirConverter::lower_call(const AirInst &inst) {
                     }
                     if (ci->type == nir_instr_type_intrinsic) {
                         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ci);
-                        if (intr->intrinsic == nir_intrinsic_load_deref) {
+                        if (intr->intrinsic == nir_intrinsic_load_deref &&
+                            ci->block == nir_cursor_current_block(b.cursor)) {
                             nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
                             if (deref && deref->deref_type == nir_deref_type_var && deref->var) {
-                                auto vit = local_var_last_def.find(deref->var);
-                                if (vit != local_var_last_def.end() &&
-                                    vit->second.first == nir_cursor_current_block(b.cursor) &&
-                                    vit->second.second) {
-                                    cur = vit->second.second;
+                                // Resolve the most recent store before this load_deref (not local_var_last_def,
+                                // which may reflect a later overwrite in the same block).
+                                nir_def *found_def = nullptr;
+                                for (nir_instr *pi = nir_instr_prev(ci); pi != nullptr; pi = nir_instr_prev(pi)) {
+                                    if (pi->type == nir_instr_type_call) {
+                                        break;
+                                    }
+                                    if (pi->type != nir_instr_type_intrinsic) {
+                                        continue;
+                                    }
+                                    nir_intrinsic_instr *pintr = nir_instr_as_intrinsic(pi);
+                                    if (pintr->intrinsic == nir_intrinsic_store_deref) {
+                                        nir_deref_instr *sd = nir_src_as_deref(pintr->src[0]);
+                                        if (!sd || sd->deref_type != nir_deref_type_var) {
+                                            break;
+                                        }
+                                        if (sd->var == deref->var) {
+                                            if (nir_intrinsic_write_mask(pintr) == 1u) {
+                                                found_def = pintr->src[1].ssa;
+                                            }
+                                            break;
+                                        }
+                                    } else if (pintr->intrinsic == nir_intrinsic_copy_deref ||
+                                               pintr->intrinsic == nir_intrinsic_store_scratch) {
+                                        break;
+                                    }
+                                }
+                                if (found_def) {
+                                    cur = found_def;
                                     continue;
                                 }
                             }

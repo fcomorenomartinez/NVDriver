@@ -43,7 +43,7 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kCacheFormatVersion = 45u;
-static constexpr uint32_t kDiskCacheVersion = 111u;
+static constexpr uint32_t kDiskCacheVersion = 112u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -521,6 +521,21 @@ void compute_compile_cache_key(uint8_t sm,
     if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && uro[0] == '1') {
         static const uint8_t kUroTag[4] {'U', 'R', 'O', 1u};
         sha256_update(ctx, kUroTag, sizeof(kUroTag));
+    }
+    if (const char *smem = std::getenv("NVMTL_MAX_SMEM_SCRATCH"); smem && *smem) {
+        static const uint8_t kSmemTag[4] {'S', 'M', 'S', 1u};
+        sha256_update(ctx, kSmemTag, sizeof(kSmemTag));
+        sha256_update(ctx, smem, strlen(smem));
+    }
+    if (const char *pie = std::getenv("NVMTL_POST_IF_ELSE"); pie && *pie) {
+        static const uint8_t kPieTag[4] {'P', 'I', 'E', 1u};
+        sha256_update(ctx, kPieTag, sizeof(kPieTag));
+        sha256_update(ctx, pie, strlen(pie));
+    }
+    if (const char *hcd = std::getenv("NVMTL_HW_CBUF_DEVICE_RO"); hcd && *hcd) {
+        static const uint8_t kHcdTag[4] {'H', 'C', 'D', 1u};
+        sha256_update(ctx, kHcdTag, sizeof(kHcdTag));
+        sha256_update(ctx, hcd, strlen(hcd));
     }
     sha256_final(ctx, out_key);
 }

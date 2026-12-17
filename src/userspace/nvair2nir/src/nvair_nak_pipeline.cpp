@@ -234,7 +234,7 @@ static nir_mem_access_size_align sub4_global_access_size_align_cb(nir_intrinsic_
                               : 1u;
     r.num_components = comps;
     r.bit_size = bit_size;
-    r.align = static_cast<uint16_t>(align);
+    r.align = static_cast<uint16_t>(std::min<uint32_t>(align ? align : 1u, 32768u));
     return r;
 }
 
@@ -1453,27 +1453,9 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
         const bool dump_asm = opts ? opts->dump_asm : false;
 
-        // On SM70+, BAR.SYNC guarantees CTA-level shared-memory visibility across warps
-        // (matching CUDA __syncthreads). Drop redundant membar.sc.cta on pure shared-memory
-        // workgroup barriers only after all NIR optimization passes have completed.
-        if (compiler->dev.sm >= 70u && mesa_shader_stage_is_compute(cand->info.stage)) {
-            nir_foreach_function_impl(bimpl, cand) {
-                nir_foreach_block(bblk, bimpl) {
-                    nir_foreach_instr(binstr, bblk) {
-                        if (binstr->type != nir_instr_type_intrinsic) {
-                            continue;
-                        }
-                        nir_intrinsic_instr *bintrin = nir_instr_as_intrinsic(binstr);
-                        if (bintrin->intrinsic == nir_intrinsic_barrier &&
-                            nir_intrinsic_execution_scope(bintrin) == SCOPE_WORKGROUP &&
-                            nir_intrinsic_memory_scope(bintrin) <= SCOPE_WORKGROUP &&
-                            nir_intrinsic_memory_modes(bintrin) == nir_var_mem_shared) {
-                            nir_intrinsic_set_memory_scope(bintrin, SCOPE_NONE);
-                        }
-                    }
-                }
-            }
-        }
+        // Preserve memory_scope on shared-memory workgroup barriers because nak_compile_shader()
+        // runs nak_postprocess_nir() (including nir_opt_load_store_vectorize on nir_var_mem_shared),
+        // which ignores barriers whose memory_scope is SCOPE_NONE.
 
         // Split sub-4-byte aligned wide global/SSBO accesses BEFORE nak_postprocess_nir runs
         // nir_lower_bit_size so any 16-bit/8-bit shifts emitted by nir_extract_bits are cleanly
@@ -1488,8 +1470,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         if (cand->info.stage == MESA_SHADER_FRAGMENT && compiler->dev.sm >= 73u) {
             // Vectorize naturally-aligned 32/64-bit fragment global loads before converting them to
             // predicated load_global_nv (which blocks nak_postprocess_nir's late vectorization pass).
+            uint32_t frag_max_buf_align =
+                (opts && opts->max_buffer_align) ? static_cast<uint32_t>(opts->max_buffer_align) : 0u;
             nir_load_store_vectorize_options vec_opts {};
             vec_opts.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_ssbo);
+            vec_opts.cb_data = &frag_max_buf_align;
             vec_opts.callback = [](unsigned align_mul,
                                    unsigned align_offset,
                                    unsigned bit_size,
@@ -1498,8 +1483,13 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                    nir_intrinsic_instr *low,
                                    nir_intrinsic_instr *high,
                                    void *cb_data) -> bool {
-                (void)cb_data;
                 if (hole_size > 0 || !low || !high || low->intrinsic != high->intrinsic) {
+                    return false;
+                }
+                if ((nir_intrinsic_has_access(low) &&
+                     (nir_intrinsic_access(low) & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u) ||
+                    (nir_intrinsic_has_access(high) &&
+                     (nir_intrinsic_access(high) & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u)) {
                     return false;
                 }
                 if (low->intrinsic != nir_intrinsic_load_global &&
@@ -1516,7 +1506,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 if (byte_load > 16u || !util_is_power_of_two_nonzero(byte_load)) {
                     return false;
                 }
-                const unsigned combined_align = nir_combined_align(align_mul, align_offset);
+                unsigned combined_align = nir_combined_align(align_mul, align_offset);
+                const uint32_t max_buf_align = cb_data ? *static_cast<const uint32_t *>(cb_data) : 0u;
+                if (max_buf_align != 0u) {
+                    combined_align = std::min<unsigned>(combined_align, max_buf_align);
+                }
                 return combined_align >= 4u && byte_load <= combined_align;
             };
             if (nir_opt_load_store_vectorize(cand, &vec_opts)) {
