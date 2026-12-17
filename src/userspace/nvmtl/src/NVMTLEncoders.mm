@@ -183,7 +183,7 @@ static bool texturesAliasSameBacking(NVMTLTexture *a, NVMTLTexture *b) {
     if (ra.surfaceRef && rb.surfaceRef) {
         const IOSurfaceID idA = IOSurfaceGetID(ra.surfaceRef);
         const IOSurfaceID idB = IOSurfaceGetID(rb.surfaceRef);
-        if (idA != 0u && idA == idB) {
+        if (idA != 0u && idA == idB && [ra iosurfacePlane] == [rb iosurfacePlane]) {
             return true;
         }
     }
@@ -2472,11 +2472,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     if (outSeed) {
         *outSeed = curSeed;
     }
-    const uint64_t bKey =
-        root.surfaceRef && IOSurfaceGetID(root.surfaceRef) != 0u
-            ? ((1ull << 62) | static_cast<uint64_t>(IOSurfaceGetID(root.surfaceRef)))
-            : (root.subRectBackingGpuVa != 0ull ? ((2ull << 62) | (root.subRectBackingGpuVa & ((1ull << 62) - 1ull)))
-                                                : reinterpret_cast<uintptr_t>((__bridge const void *)root));
+    const uint64_t bKey = nvmtlSubRectBackingKey(root);
     const void *rPtr = (__bridge const void *)root;
     for (const auto &entry : _detPulledSubRectRoots) {
         if (std::get<0>(entry) == bKey && std::get<1>(entry) == rPtr) {
@@ -2496,11 +2492,7 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     }
     root.subRectShadowSynced = YES;
     root.subRectLastSeed = seed;
-    const uint64_t bKey =
-        root.surfaceRef && IOSurfaceGetID(root.surfaceRef) != 0u
-            ? ((1ull << 62) | static_cast<uint64_t>(IOSurfaceGetID(root.surfaceRef)))
-            : (root.subRectBackingGpuVa != 0ull ? ((2ull << 62) | (root.subRectBackingGpuVa & ((1ull << 62) - 1ull)))
-                                                : reinterpret_cast<uintptr_t>((__bridge const void *)root));
+    const uint64_t bKey = nvmtlSubRectBackingKey(root);
     const void *rPtr = (__bridge const void *)root;
     bool updated = false;
     for (auto it = _detPulledSubRectRoots.begin(); it != _detPulledSubRectRoots.end();) {
@@ -8439,10 +8431,12 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
                 NVMTLTexture *root = nvTex.rootTexture;
                 if (root && root.subRectShadowTex) {
+                    [_cmdBuf retainDriverObject:root.subRectShadowTex];
                     uint32_t curSeed = 0u;
                     // Always pull before compute access (including write-only), because a compute shader may
                     // write only a partial dirty sub-rect while endEncoding copies the entire shadow back!
                     if (subRectIOSurfaceNeedsPull(_cmdBuf, root, &curSeed)) {
+                        [_cmdBuf trackResource:root access:kNVMTLResAccessRead];
                         NVMTLPushBuf *pullPb = [_cmdBuf ensurePushSpaceDwords:96u];
                         emitSubRectIOSurfaceCopyOnPushBuf(_nvDevice.hwInfo, pullPb, root, false);
                         nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pullPb);
@@ -9075,6 +9069,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
             NVMTLTexture *root = nvTex.rootTexture;
             if (root && root.subRectShadowTex) {
+                [_cmdBuf retainDriverObject:root.subRectShadowTex];
                 uint32_t curSeed = 0u;
                 if (subRectIOSurfaceNeedsPull(_cmdBuf, root, &curSeed)) {
                     NVMTLPushBuf *pullPb = [_cmdBuf ensurePushSpaceDwords:96u];
@@ -9315,6 +9310,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
             NVMTLTexture *root = nvTex.rootTexture;
             if (root && root.subRectShadowTex) {
+                [_cmdBuf retainDriverObject:root.subRectShadowTex];
                 uint32_t curSeed = 0u;
                 if (subRectIOSurfaceNeedsPull(_cmdBuf, root, &curSeed)) {
                     NVMTLPushBuf *pullPb = [_cmdBuf ensurePushSpaceDwords:96u];

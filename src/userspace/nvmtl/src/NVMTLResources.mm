@@ -2109,6 +2109,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
     NVMTLTextureLayout layout {};
     bool needsLinearSubRectShadow = false;
+    bool requireLinearSubRectShadow = false;
     if (!nvmtl_texture_layout_init(device.hwInfo, &td, &layout)) {
         NVMTLFormatInfo linFi {};
         if ((rowBytes & 0x1fu) != 0u &&
@@ -2135,6 +2136,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
             layout.size_bytes = static_cast<uint64_t>(rowBytes) * td.height;
             layout.array_stride_bytes = layout.size_bytes;
             needsLinearSubRectShadow = true;
+            requireLinearSubRectShadow = true;
         } else {
             return nil;
         }
@@ -2172,11 +2174,13 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     _baseGpuVa = [super gpuAddress];
 
     NVMTLFormatInfo fi {};
+    bool hasFlatColorFi = false;
     if (nvmtl_format_lookup(static_cast<uint64_t>(descriptor.pixelFormat), &fi) &&
         !fi.is_compressed &&
         fi.block_width == 1u &&
         fi.block_height == 1u) {
         _surfaceBpp = fi.block_bytes;
+        hasFlatColorFi = (!fi.is_depth && !fi.is_stencil && _surfaceBpp > 0u);
     }
 
     const NVMTLDynamicABI *abi = nvmtl_get_abi();
@@ -2279,45 +2283,66 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
             }
         }
     }
+    if (!needsLinearSubRectShadow &&
+        !_isVramBacked &&
+        !_subRectShadowTex &&
+        layout.is_linear &&
+        hasFlatColorFi &&
+        (descriptor.usage & MTLTextureUsageShaderWrite) != 0u) {
+        // Multi-planar YUV and sysmem-only IOSurfaces remain pitch-linear in SYS_COH host memory.
+        // Strided shader writes (e.g. VideoToolbox's 4x2-pixel-per-thread VTMTSComputeFunction to
+        // x420/xf20/420f/420v) trigger uncoalesced partial-sector PCIe write-through storms (~50 ms
+        // for 720p x420) and can stall concurrent NVDEC decode. Shadow into a pooled block-linear
+        // VRAM texture and flush back via Copy Engine.
+        needsLinearSubRectShadow = true;
+    }
     if (needsLinearSubRectShadow) {
         if (_baseGpuVa == 0u) {
-            return nil;
-        }
-        MTLTextureDescriptor *shDesc = [descriptor copy];
-        shDesc.storageMode = MTLStorageModePrivate;
-        shDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
-        shDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        shDesc.allowGPUOptimizedContents = NO;
-        shDesc.usage = (shDesc.usage ? shDesc.usage : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) |
-                       MTLTextureUsagePixelFormatView;
-        NVMTLTexture *shadow = nil;
-        if (shDesc.textureType == MTLTextureType2D && shDesc.mipmapLevelCount <= 1u &&
-            shDesc.arrayLength <= 1u && shDesc.sampleCount <= 1u) {
-            shadow = [device acquireExactShadowTextureWithFormat:shDesc.pixelFormat
-                                                           width:static_cast<uint32_t>(shDesc.width)
-                                                          height:static_cast<uint32_t>(shDesc.height)
-                                                     textureType:MTLTextureType2D
-                                                       needUsage:shDesc.usage];
-        }
-        if (!shadow) {
-            id<MTLTexture> pooled = [device newTextureWithDescriptor:shDesc];
-            if (pooled && [pooled isKindOfClass:[NVMTLTexture class]]) {
-                shadow = static_cast<NVMTLTexture *>(pooled);
+            if (requireLinearSubRectShadow) {
+                return nil;
+            }
+        } else {
+            MTLTextureDescriptor *shDesc = [descriptor copy];
+            shDesc.storageMode = MTLStorageModePrivate;
+            shDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+            shDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            shDesc.allowGPUOptimizedContents = NO;
+            shDesc.usage = (shDesc.usage ? shDesc.usage : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) |
+                           MTLTextureUsagePixelFormatView;
+            NVMTLTexture *shadow = nil;
+            if (shDesc.textureType == MTLTextureType2D && shDesc.mipmapLevelCount <= 1u &&
+                shDesc.arrayLength <= 1u && shDesc.sampleCount <= 1u) {
+                shadow = [device acquireExactShadowTextureWithFormat:shDesc.pixelFormat
+                                                               width:static_cast<uint32_t>(shDesc.width)
+                                                              height:static_cast<uint32_t>(shDesc.height)
+                                                         textureType:MTLTextureType2D
+                                                           needUsage:shDesc.usage];
+            }
+            if (!shadow) {
+                id<MTLTexture> pooled = [device newTextureWithDescriptor:shDesc];
+                if (pooled && [pooled isKindOfClass:[NVMTLTexture class]]) {
+                    shadow = static_cast<NVMTLTexture *>(pooled);
+                }
+            }
+            const bool usable = shadow && shadow.hwLayout && !shadow.hwLayout->is_linear && shadow.textureGpuVa != 0u &&
+                                (requireLinearSubRectShadow || shadow.isVramBacked);
+            if (!usable) {
+                if (requireLinearSubRectShadow) {
+                    return nil;
+                }
+            } else {
+                _subRectShadowTex = shadow;
+                _subRectBackingGpuVa = _baseGpuVa;
+                _subRectBackingLayout = layout;
+                _baseGpuVa = shadow.textureGpuVa;
+                _layout = *shadow.hwLayout;
+                _usesLockedSurfaceAccess = false;
+                _isVramBacked = NO;
+                _isCompressedVram = shadow.isCompressedVram;
+                _subRectShadowSynced = NO;
+                _subRectLastSeed = 0u;
             }
         }
-        if (!shadow || !shadow.hwLayout || shadow.hwLayout->is_linear || shadow.textureGpuVa == 0u) {
-            return nil;
-        }
-        _subRectShadowTex = shadow;
-        _subRectBackingGpuVa = _baseGpuVa;
-        _subRectBackingLayout = layout;
-        _baseGpuVa = shadow.textureGpuVa;
-        _layout = *shadow.hwLayout;
-        _usesLockedSurfaceAccess = false;
-        _isVramBacked = NO;
-        _isCompressedVram = shadow.isCompressedVram;
-        _subRectShadowSynced = NO;
-        _subRectLastSeed = 0u;
     }
 
     [self registerTicWithDevice:device

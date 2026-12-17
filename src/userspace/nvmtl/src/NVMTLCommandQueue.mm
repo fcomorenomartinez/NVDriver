@@ -575,7 +575,8 @@ uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     if (root.surfaceRef) {
         const IOSurfaceID sid = IOSurfaceGetID(root.surfaceRef);
         if (sid != 0u) {
-            return (1ull << 62) | static_cast<uint64_t>(sid);
+            const uint64_t plane = static_cast<uint64_t>([root iosurfacePlane] & 0xFFFFu);
+            return (1ull << 62) | (plane << 32) | static_cast<uint64_t>(sid);
         }
     }
     if (root.subRectBackingGpuVa != 0ull) {
