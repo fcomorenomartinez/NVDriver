@@ -393,12 +393,14 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
             }
         }
     }
+    bool emittedSlm = false;
     if (slm.buffer) {
         const bool slmUnchanged = !needInit && state.slmGpuVa == slm.gpuVa && state.slmSizeBytes == slm.sizeBytes &&
                                   state.slmBytesPerTpc == slm.bytesPerTpc &&
                                   (isComputeOnly || state.slmBytesPerWarp == slm.bytesPerWarp) &&
                                   ![_nvDevice hasSharedFallbackChannel];
         if (!slmUnchanged) {
+            emittedSlm = true;
             const bool slmOk =
                 isComputeOnly
                     ? nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc)
@@ -450,8 +452,16 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     }
     outEntry->gpu_va = slice.gpuVa;
     outEntry->dword_count = static_cast<uint32_t>(dw);
-    // Always sync-wait prior GPFIFO work before running NO_WFI cache invalidations on recycled transient slabs.
-    outEntry->flags = NVMTL_GPFIFO_FLAG_SYNC;
+    // Steady-state dedicated-queue CBs are already separated by kernel epilogue WFI and
+    // sync-marked prologues (barriers, sysmem reads, inter-segment WFI); drop redundant
+    // GP_ENTRY1_SYNC_WAIT unless init/sysmem/gen-bump/SLM/shared-channel applies (NVMTL_CB_NO_SYNC=0 forces sync).
+    static const bool sRelaxCbSync = []() {
+        const char *e = getenv("NVMTL_CB_NO_SYNC");
+        return !(e && e[0] == '0');
+    }();
+    const bool needSync = !sRelaxCbSync || needInit || needSysmemRead || needIcache || needTic || needTsc ||
+                          emittedSlm || [_nvDevice hasSharedFallbackChannel];
+    outEntry->flags = needSync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
     return YES;
 }
 
@@ -2458,6 +2468,9 @@ static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
     }
     if (_needSysmemWrite) {
         submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
+    }
+    if (!_usedComputeEngine) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
     }
     static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
     const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
