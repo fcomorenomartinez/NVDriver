@@ -689,6 +689,16 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
                             bool inval_tic,
                             bool inval_tsc);
 
+bool nvmtl_emit_cb_prologue_scoped(const NVMTLDeviceInfo *dev,
+                                   NVMTLPushBuf *pb,
+                                   bool inval_sked,
+                                   bool inval_data,
+                                   bool inval_const,
+                                   bool inval_icache,
+                                   bool inval_tic,
+                                   bool inval_tsc,
+                                   bool inval_compute);
+
 bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
                                     NVMTLPushBuf *pb,
                                     bool inval_sked,
@@ -840,6 +850,14 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                              uint32_t depth_or_layers);
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
+
+bool nvmtl_emit_render_to_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data);
+
+bool nvmtl_emit_render_to_render_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data);
+
+bool nvmtl_emit_render_to_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data);
+
+bool nvmtl_emit_copy_to_render_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool inval_const);
 
 bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,

@@ -162,6 +162,13 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
     _computeChannel = NVMTLChannelState {};
     _graphicsReadyResetGen.store(UINT64_MAX, std::memory_order_relaxed);
     _computeReadyResetGen.store(UINT64_MAX, std::memory_order_relaxed);
+    if (device) {
+        [device commandQueueDidInit];
+    }
+}
+
+- (void)dealloc {
+    [_nvDevice commandQueueDidDealloc];
 }
 
 - (void)setIsOpenGLQueue:(BOOL)isOpenGL {
@@ -326,6 +333,7 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
 - (BOOL)emitQueuePrologueLockedIntoSlice:(NVMTLGpuSlabAlloc)slice
                                  scratch:(const NVMTLSlmAllocation &)slm
                       usedGraphicsEngine:(BOOL)usedGraphicsEngine
+                       usedComputeEngine:(BOOL)usedComputeEngine
                           needSysmemRead:(BOOL)needSysmemRead
                                 outEntry:(NVMTLGpfifoWireEntry *)outEntry {
     if (!outEntry || !slice.valid || !slice.cpuPtr || slice.gpuVa == 0u) {
@@ -373,7 +381,7 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
         const bool slmUnchanged = !needInit && state.slmGpuVa == slm.gpuVa && state.slmSizeBytes == slm.sizeBytes &&
                                   state.slmBytesPerTpc == slm.bytesPerTpc &&
                                   (isComputeOnly || state.slmBytesPerWarp == slm.bytesPerWarp) &&
-                                  [_nvDevice createdCommandQueueCount] <= 8u;
+                                  ![_nvDevice hasSharedFallbackChannel];
         if (!slmUnchanged) {
             const bool slmOk =
                 isComputeOnly
@@ -400,8 +408,15 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
         isComputeOnly
             ? nvmtl_emit_cb_prologue_compute(
                   _nvDevice.hwInfo, &prologue, invalSked, invalData, invalConst, needIcache, needTic, needTsc)
-            : nvmtl_emit_cb_prologue(
-                  _nvDevice.hwInfo, &prologue, invalSked, invalData, invalConst, needIcache, needTic, needTsc);
+            : nvmtl_emit_cb_prologue_scoped(_nvDevice.hwInfo,
+                                            &prologue,
+                                            invalSked,
+                                            invalData,
+                                            invalConst,
+                                            needIcache,
+                                            needTic,
+                                            needTsc,
+                                            usedComputeEngine ? true : false);
     const size_t dw = nvmtl_push_dwords(&prologue);
     if (!proOk || prologue.overflowed || !dw) {
         return NO;
@@ -543,6 +558,20 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     return reinterpret_cast<uintptr_t>((__bridge const void *)root);
 }
 
+static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
+
+struct NVMTLPendingRtKey {
+    uint64_t key;
+    uint32_t fmt;
+    uint16_t level;
+    uint16_t slice;
+};
+
+static inline bool nvmtlIsXrPixelFormatQueue(MTLPixelFormat fmt) {
+    const uint64_t v = static_cast<uint64_t>(fmt);
+    return v >= 552u && v <= 555u;
+}
+
 @implementation NVMTLCommandBuffer {
     NVMTLDevice *_nvDevice;
     NVMTLCommandQueue *_nvQueue;
@@ -554,6 +583,15 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     BOOL _lastComputeWasConcurrent;
     BOOL _usedNonCopyEngine;
     BOOL _usedGraphicsEngine;
+    BOOL _usedComputeEngine;
+    NVMTLPendingRtKey _pendingWrittenRt[kNVMTLMaxPendingRtKeys];
+    uint32_t _pendingWrittenRtCount;
+    NVMTLPendingRtKey _curRenderWrittenRt[10u];
+    uint32_t _curRenderWrittenRtCount;
+    BOOL _curRenderHazardUnknown;
+    uint64_t _pendingSampledRtKeys[kNVMTLMaxPendingRtKeys];
+    uint32_t _pendingSampledRtCount;
+    BOOL _pendingRtHazardUnknown;
     BOOL _needSysmemRead;
     BOOL _needSysmemWrite;
     BOOL _pbOverflowError;
@@ -623,6 +661,9 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 - (void)markRenderStorageWrite {
     _hadRenderStorageWrites = YES;
 }
+- (BOOL)hasPendingRenderStorageWrite {
+    return _hadRenderStorageWrites;
+}
 - (void)markComputePipelineError {
     _computePipelineError = YES;
 }
@@ -658,6 +699,108 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 - (void)markUsedGraphicsEngine {
     _usedGraphicsEngine = YES;
     _usedNonCopyEngine = YES;
+}
+- (void)markUsedComputeEngine {
+    _usedComputeEngine = YES;
+    _usedNonCopyEngine = YES;
+}
+- (void)clearPendingRenderHazardState {
+    _pendingWrittenRtCount = 0u;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
+}
+- (void)promoteCurrentRenderPassHazards {
+    if (_curRenderHazardUnknown) {
+        _pendingRtHazardUnknown = YES;
+    } else if (_curRenderWrittenRtCount > 0u) {
+        for (uint32_t i = 0u; i < _curRenderWrittenRtCount; ++i) {
+            const NVMTLPendingRtKey &cw = _curRenderWrittenRt[i];
+            bool matched = false;
+            for (uint32_t j = 0u; j < _pendingWrittenRtCount; ++j) {
+                const NVMTLPendingRtKey &pw = _pendingWrittenRt[j];
+                if (pw.key == cw.key) {
+                    if (pw.fmt != cw.fmt || pw.level != cw.level || pw.slice != cw.slice) {
+                        _pendingRtHazardUnknown = YES;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                if (_pendingWrittenRtCount < kNVMTLMaxPendingRtKeys) {
+                    _pendingWrittenRt[_pendingWrittenRtCount++] = cw;
+                } else {
+                    _pendingRtHazardUnknown = YES;
+                }
+            }
+        }
+    }
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
+}
+- (void)markPendingRenderHazardUnknown {
+    _pendingRtHazardUnknown = YES;
+}
+- (BOOL)flushPendingRenderBarrierIfNeeded {
+    if (_pendingWrittenRtCount == 0u && !_pendingRtHazardUnknown && !_hadRenderStorageWrites) {
+        return NO;
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+    if (pb) {
+        nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+    }
+    _hadRenderStorageWrites = NO;
+    [self clearPendingRenderHazardState];
+    return YES;
+}
+- (BOOL)noteAndFlushRenderReadTexture:(nullable id)texture {
+    if (!texture) {
+        return NO;
+    }
+    if (![texture isKindOfClass:[NVMTLTexture class]]) {
+        const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
+        _pendingRtHazardUnknown = YES;
+        return flushed;
+    }
+    NVMTLTexture *tex = static_cast<NVMTLTexture *>(texture);
+    NVMTLTexture *root = tex.rootTexture;
+    const BOOL hasZeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
+    if (root.parentHeap || root.backingBuffer || hasZeroSid) {
+        const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
+        _pendingRtHazardUnknown = YES;
+        return flushed;
+    }
+    const uint64_t key = nvmtlSubRectBackingKey(root);
+    if (key == 0ull) {
+        const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
+        _pendingRtHazardUnknown = YES;
+        return flushed;
+    }
+    BOOL needFlush = _pendingRtHazardUnknown || _hadRenderStorageWrites;
+    for (uint32_t i = 0u; !needFlush && i < _pendingWrittenRtCount; ++i) {
+        if (_pendingWrittenRt[i].key == key) {
+            needFlush = YES;
+        }
+    }
+    BOOL flushed = NO;
+    if (needFlush) {
+        flushed = [self flushPendingRenderBarrierIfNeeded];
+    }
+    bool found = false;
+    for (uint32_t i = 0u; i < _pendingSampledRtCount; ++i) {
+        if (_pendingSampledRtKeys[i] == key) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (_pendingSampledRtCount < kNVMTLMaxPendingRtKeys) {
+            _pendingSampledRtKeys[_pendingSampledRtCount++] = key;
+        } else {
+            _pendingRtHazardUnknown = YES;
+        }
+    }
+    return flushed;
 }
 - (NVMTLComputeHazardState *)computeHazardState {
     return &_computeHazardState;
@@ -832,6 +975,12 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     _countedInFlight.store(false, std::memory_order_relaxed);
     _usedNonCopyEngine = NO;
     _usedGraphicsEngine = NO;
+    _usedComputeEngine = NO;
+    _pendingWrittenRtCount = 0u;
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
     _needEndOfSegmentFlush = NO;
     _hadRenderStorageWrites = NO;
     _lastComputeWasConcurrent = NO;
@@ -1088,6 +1237,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     for (NVMTLTexture *cand in _copyStagingTexs) {
         if (cand.pixelFormat == fmt && cand.sampleCount == sc && cand.textureType == ttype &&
             cand.width >= width && cand.height >= effH && cand.width <= maxW && cand.height <= maxH) {
+            [self flushPendingRenderBarrierIfNeeded];
             return cand;
         }
     }
@@ -1152,6 +1302,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
             if (cand.pixelFormat == fmt && cand.sampleCount == 1u && cand.textureType == ttype &&
                 cand.width == width && cand.height == effH && cand.mipmapLevelCount == mipLevels &&
                 (!needStorageWrite || (cand.usage & MTLTextureUsageShaderWrite) != 0u)) {
+                [self flushPendingRenderBarrierIfNeeded];
                 [_freeExactStagingTexs removeObjectAtIndex:i - 1u];
                 [self trackResource:cand access:kNVMTLResAccessReadWrite];
                 return cand;
@@ -1165,6 +1316,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         if (!e.inUse && e.fullDirty && e.snap && e.snap.pixelFormat == fmt && e.snap.sampleCount == 1u &&
             e.snap.textureType == ttype && e.snapW == width && e.snapH == effH && e.mips == mipLevels &&
             (!needStorageWrite || (e.snap.usage & MTLTextureUsageShaderWrite) != 0u)) {
+            [self flushPendingRenderBarrierIfNeeded];
             NVMTLTexture *cand = e.snap;
             _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
             [self trackResource:cand access:kNVMTLResAccessReadWrite];
@@ -2065,6 +2217,8 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         _needEndOfSegmentFlush = NO;
         _hadRenderStorageWrites = NO;
     }
+    [self promoteCurrentRenderPassHazards];
+    [self clearPendingRenderHazardState];
     [self flushPushBufferToGpfifoWithSync:NO];
     if (_pendingGpfifo.empty()) {
         return;
@@ -2175,6 +2329,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
             if (![queue emitQueuePrologueLockedIntoSlice:packet.prologue
                                                  scratch:packet.slm
                                       usedGraphicsEngine:_usedGraphicsEngine
+                                       usedComputeEngine:_usedComputeEngine
                                           needSysmemRead:_needSysmemRead
                                                 outEntry:&entry]) {
                 return NO;
@@ -2221,14 +2376,121 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
-    const BOOL hadEntryBarrier = _hasEncodedWork ? YES : NO;
-    if (_hasEncodedWork) {
-        NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
-        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
-            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+    // Idempotently promote the prior render pass's outputs before checking hazards.
+    [self promoteCurrentRenderPassHazards];
+    static const bool sLazyRpBarrier = []() {
+        const char *e = getenv("NVMTL_LAZY_RP_BARRIER");
+        return !(e && e[0] == '0');
+    }();
+    NVMTLPendingRtKey curWritten[10u] {};
+    uint32_t curWrittenCount = 0u;
+    BOOL curUnknown = NO;
+    if (sLazyRpBarrier && renderPassDescriptor) {
+        if (renderPassDescriptor.visibilityResultBuffer != nil || [_nvDevice hasActiveResidencySets] ||
+            [_nvQueue hasResidencySets] || (_cbResidencySets && _cbResidencySets.count > 0u)) {
+            curUnknown = YES;
         }
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+        auto recordAtt = [&](MTLRenderPassAttachmentDescriptor *att) {
+            if (!att) {
+                return;
+            }
+            if (att.resolveTexture != nil) {
+                curUnknown = YES;
+            }
+            id raw = att.texture ? nvmtlUnwrapProxy(att.texture) : nil;
+            if (!raw) {
+                return;
+            }
+            if (![raw isKindOfClass:[NVMTLTexture class]]) {
+                curUnknown = YES;
+                return;
+            }
+            NVMTLTexture *tex = static_cast<NVMTLTexture *>(raw);
+            NVMTLTexture *root = tex.rootTexture;
+            const BOOL zeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
+            if (root.usesLinearShadow || root.subRectShadowTex || (root.hwLayout && root.hwLayout->is_linear) ||
+                nvmtlIsXrPixelFormatQueue(tex.pixelFormat) || root.backingBuffer || root.parentHeap || zeroSid) {
+                curUnknown = YES;
+                return;
+            }
+            const uint64_t key = nvmtlSubRectBackingKey(root);
+            if (key == 0ull || curWrittenCount >= 10u) {
+                curUnknown = YES;
+                return;
+            }
+            const uint32_t lvl = static_cast<uint32_t>(att.level + tex.ticBaseLevel);
+            const uint32_t slc = (tex.textureType == MTLTextureType3D)
+                                     ? static_cast<uint32_t>(att.depthPlane)
+                                     : static_cast<uint32_t>(att.slice + tex.ticBaseSlice);
+            curWritten[curWrittenCount++] = {key,
+                                             static_cast<uint32_t>(tex.pixelFormat),
+                                             static_cast<uint16_t>(lvl > UINT16_MAX ? UINT16_MAX : lvl),
+                                             static_cast<uint16_t>(slc > UINT16_MAX ? UINT16_MAX : slc)};
+        };
+        for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
+            recordAtt(renderPassDescriptor.colorAttachments[i]);
+        }
+        recordAtt(renderPassDescriptor.depthAttachment);
+        recordAtt(renderPassDescriptor.stencilAttachment);
+        if (!curUnknown && [renderPassDescriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
+            MTLRenderPassSampleBufferAttachmentDescriptorArray *sba = renderPassDescriptor.sampleBufferAttachments;
+            for (NSUInteger i = 0u; i < 4u && sba; ++i) {
+                if (sba[i].sampleBuffer != nil) {
+                    curUnknown = YES;
+                    break;
+                }
+            }
+        }
+    } else {
+        curUnknown = YES;
     }
+
+    BOOL hadEntryBarrier = NO;
+    if (_hasEncodedWork) {
+        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+            [self clearPendingRenderHazardState];
+            hadEntryBarrier = YES;
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+            [self clearPendingRenderHazardState];
+            hadEntryBarrier = YES;
+        } else {
+            BOOL needBarrier = !sLazyRpBarrier || _hadRenderStorageWrites || _pendingRtHazardUnknown || curUnknown;
+            for (uint32_t i = 0u; !needBarrier && i < curWrittenCount; ++i) {
+                const NVMTLPendingRtKey &cw = curWritten[i];
+                for (uint32_t j = 0u; j < _pendingSampledRtCount; ++j) {
+                    if (_pendingSampledRtKeys[j] == cw.key) {
+                        needBarrier = YES;
+                        break;
+                    }
+                }
+                for (uint32_t j = 0u; !needBarrier && j < _pendingWrittenRtCount; ++j) {
+                    const NVMTLPendingRtKey &pw = _pendingWrittenRt[j];
+                    if (pw.key == cw.key && (pw.fmt != cw.fmt || pw.level != cw.level || pw.slice != cw.slice)) {
+                        needBarrier = YES;
+                        break;
+                    }
+                }
+            }
+            if (needBarrier) {
+                NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+                nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+                _hadRenderStorageWrites = NO;
+                [self clearPendingRenderHazardState];
+                hadEntryBarrier = YES;
+            }
+        }
+    }
+    _curRenderWrittenRtCount = curWrittenCount;
+    for (uint32_t i = 0u; i < curWrittenCount; ++i) {
+        _curRenderWrittenRt[i] = curWritten[i];
+    }
+    _curRenderHazardUnknown = curUnknown;
     _computeHazardState.resetAll();
     _hasEncodedWork = YES;
     _needEndOfSegmentFlush = YES;
@@ -2267,8 +2529,11 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
         nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, true, true, true);
     } else {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+        nvmtl_emit_render_to_compute_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+        _hadRenderStorageWrites = NO;
     }
+    [self promoteCurrentRenderPassHazards];
+    [self clearPendingRenderHazardState];
     _computeHazardState.resetAll();
 }
 
@@ -2283,6 +2548,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     _needEndOfSegmentFlush = YES;
     _lastComputeWasConcurrent = (dispatchType == MTLDispatchTypeConcurrent);
     _usedNonCopyEngine = YES;
+    _usedComputeEngine = YES;
     _lastEncoderKind = NVMTLEncoderKind::Compute;
     NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
                                                                                    dispatchType:dispatchType];
@@ -2301,6 +2567,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     _needEndOfSegmentFlush = YES;
     _lastComputeWasConcurrent = (dt == MTLDispatchTypeConcurrent);
     _usedNonCopyEngine = YES;
+    _usedComputeEngine = YES;
     _lastEncoderKind = NVMTLEncoderKind::Compute;
     NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
                                                                                      descriptor:computePassDescriptor];
@@ -2322,8 +2589,11 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
             nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
         } else {
-            nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_render_to_copy_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
         }
+        [self promoteCurrentRenderPassHazards];
+        [self clearPendingRenderHazardState];
     }
     _computeHazardState.resetAll();
     _hasEncodedWork = YES;
@@ -2347,9 +2617,19 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
         NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
         if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
             nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+        } else {
+            nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
         }
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+        [self promoteCurrentRenderPassHazards];
+        [self clearPendingRenderHazardState];
     }
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = YES;
     _computeHazardState.resetAll();
     [self invalidateAllRtSnapshots];
     _hasEncodedWork = YES;
@@ -2371,9 +2651,22 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     return nil;
 }
 
+- (void)didEndCommandEncoder {
+    if (_lastEncoderKind == NVMTLEncoderKind::Render) {
+        [self promoteCurrentRenderPassHazards];
+    }
+    static const bool sCoalesceEncoders = []() {
+        const char *e = getenv("NVMTL_COALESCE_ENCODERS");
+        return !(e && e[0] == '0');
+    }();
+    if (!sCoalesceEncoders || _pendingGpfifo.size() >= 64u) {
+        [self flushPendingGpfifoToStorage];
+        [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    }
+}
+
 - (void)commitEncoder {
-    [self flushPendingGpfifoToStorage];
-    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    [self didEndCommandEncoder];
     [super commitEncoder];
 }
 
@@ -2410,6 +2703,7 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     if (drawable) {
         [self retainDriverObject:drawable];
     }
@@ -2452,6 +2746,12 @@ static uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     _lastComputeWasConcurrent = NO;
     _usedNonCopyEngine = NO;
     _usedGraphicsEngine = NO;
+    _usedComputeEngine = NO;
+    _pendingWrittenRtCount = 0u;
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
     _needSysmemRead = NO;
     _needSysmemWrite = NO;
     _pbOverflowError = NO;

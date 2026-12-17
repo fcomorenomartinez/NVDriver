@@ -1002,6 +1002,7 @@ struct NVMTLShaderUpload {
     std::map<uint64_t, NVMTLGpuVaNode *> _gpuVaBufMap;
     std::map<uint64_t, NVMTLGpuVaNode *> _gpuVaHeapMap;
     std::atomic<uint32_t> _createdQueueCount;
+    std::atomic<uint32_t> _liveQueueCount;
     std::mutex _bufPoolLock[3];
     NSMutableArray<NVMTLHeap *> *_bufPoolHeaps[3];
     NVMTLPrivatePoolSlab *_activePrivSlab;
@@ -1382,6 +1383,7 @@ extern "C" Class _Nullable gNVMTLCbClass = Nil;
     _activeResidencySets = [NSHashTable weakObjectsHashTable];
     _activeResidencySetCount.store(0u, std::memory_order_relaxed);
     _createdQueueCount.store(0u, std::memory_order_relaxed);
+    _liveQueueCount.store(0u, std::memory_order_relaxed);
     for (int i = 0; i < 3; ++i) {
         _bufPoolHeaps[i] = [[NSMutableArray alloc] initWithCapacity:4];
     }
@@ -4071,6 +4073,27 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
 
 - (uint32_t)createdCommandQueueCount {
     return _createdQueueCount.load(std::memory_order_relaxed);
+}
+
+- (void)commandQueueDidInit {
+    _liveQueueCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+- (void)commandQueueDidDealloc {
+    uint32_t cur = _liveQueueCount.load(std::memory_order_relaxed);
+    while (cur > 0u && !_liveQueueCount.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed)) {
+    }
+}
+
+- (BOOL)hasSharedFallbackChannel {
+    const NVSharedStatusPage *sp = _statusPage;
+    if (sp != nullptr) {
+        const uint32_t flags = __atomic_load_n(&sp->flags, __ATOMIC_ACQUIRE);
+        if ((flags & kNVStatusPageFlagHasFallbackInfo) != 0u) {
+            return (flags & kNVStatusPageFlagFallbackChannelActive) != 0u ? YES : NO;
+        }
+    }
+    return (_liveQueueCount.load(std::memory_order_relaxed) > 8u) ? YES : NO;
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {

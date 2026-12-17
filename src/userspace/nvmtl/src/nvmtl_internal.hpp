@@ -387,6 +387,9 @@ struct NVMTLGpuSlabAlloc {
 - (NSArray<NVMTLResidencySet *> *)activeResidencySetsSnapshot NS_RETURNS_RETAINED;
 @property(nonatomic, strong, nullable) id tensorConvContext;
 - (uint32_t)createdCommandQueueCount;
+- (void)commandQueueDidInit;
+- (void)commandQueueDidDealloc;
+- (BOOL)hasSharedFallbackChannel;
 - (void *_Nullable)registerGpuVa:(uint64_t)gpuVa length:(uint64_t)length resource:(id)resource priority:(uint8_t)priority isHeap:(BOOL)isHeap;
 - (void)unregisterGpuVaNode:(void *_Nullable)node isHeap:(BOOL)isHeap;
 - (nullable id)resolveResourceForGpuVa:(uint64_t)gpuVa
@@ -1316,8 +1319,15 @@ static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
 - (void)markRenderStorageWrite;
+- (BOOL)hasPendingRenderStorageWrite;
 - (void)markUsedNonCopyEngine;
 - (void)markUsedGraphicsEngine;
+- (void)markUsedComputeEngine;
+- (BOOL)noteAndFlushRenderReadTexture:(nullable id)texture;
+- (BOOL)flushPendingRenderBarrierIfNeeded;
+- (void)clearPendingRenderHazardState;
+- (void)markPendingRenderHazardUnknown;
+- (void)didEndCommandEncoder;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;
 - (BOOL)subRectNeedsPullForRoot:(NVMTLTexture *)root outSeed:(uint32_t *)outSeed;

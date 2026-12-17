@@ -3280,14 +3280,15 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
     return true;
 }
 
-bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
-                            NVMTLPushBuf *pb,
-                            bool inval_sked,
-                            bool inval_data,
-                            bool inval_const,
-                            bool inval_icache,
-                            bool inval_tic,
-                            bool inval_tsc) {
+bool nvmtl_emit_cb_prologue_scoped(const NVMTLDeviceInfo *dev,
+                                   NVMTLPushBuf *pb,
+                                   bool inval_sked,
+                                   bool inval_data,
+                                   bool inval_const,
+                                   bool inval_icache,
+                                   bool inval_tic,
+                                   bool inval_tsc,
+                                   bool inval_compute) {
     (void)dev;
     if (!pb) {
         return false;
@@ -3301,7 +3302,7 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
         return false;
     }
 
-    if (inval_sked) {
+    if (inval_compute && inval_sked) {
         P_IMMD(&p, NVB1C0, INVALIDATE_SKED_CACHES, 0u);
     }
     if (inval_data || inval_const) {
@@ -3310,21 +3311,27 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
                INVALIDATE_SHADER_CACHES_NO_WFI,
                {
                    .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+                   .constant = inval_const ? CONSTANT_TRUE : CONSTANT_FALSE,
                });
-        P_IMMD(&p,
-               NVA0C0,
-               INVALIDATE_SHADER_CACHES_NO_WFI,
-               {
-                   .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
-               });
+        if (inval_compute) {
+            P_IMMD(&p,
+                   NVA0C0,
+                   INVALIDATE_SHADER_CACHES_NO_WFI,
+                   {
+                       .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
+                       .constant = inval_const ? CONSTANT_TRUE : CONSTANT_FALSE,
+                   });
+        }
     }
     if (inval_data) {
         P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
-        P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+        if (inval_compute) {
+            P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {.lines = LINES_ALL});
+        }
     }
 
+    // Always invalidate both 3D and compute descriptor/instruction caches when generations advance
+    // so a subsequent compute CB on the same queue does not observe stale TIC/TSC/ICACHE entries.
     if (inval_tic) {
         P_IMMD(&p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
         P_IMMD(&p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {.lines = LINES_ALL});
@@ -3340,6 +3347,18 @@ bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
 
     push_end(pb, &p);
     return true;
+}
+
+bool nvmtl_emit_cb_prologue(const NVMTLDeviceInfo *dev,
+                            NVMTLPushBuf *pb,
+                            bool inval_sked,
+                            bool inval_data,
+                            bool inval_const,
+                            bool inval_icache,
+                            bool inval_tic,
+                            bool inval_tsc) {
+    return nvmtl_emit_cb_prologue_scoped(
+        dev, pb, inval_sked, inval_data, inval_const, inval_icache, inval_tic, inval_tsc, true);
 }
 
 bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
@@ -3372,7 +3391,7 @@ bool nvmtl_emit_cb_prologue_compute(const NVMTLDeviceInfo *dev,
                INVALIDATE_SHADER_CACHES_NO_WFI,
                {
                    .global_data = inval_data ? GLOBAL_DATA_TRUE : GLOBAL_DATA_FALSE,
-                   .constant = (inval_data || inval_const) ? CONSTANT_TRUE : CONSTANT_FALSE,
+                   .constant = inval_const ? CONSTANT_TRUE : CONSTANT_FALSE,
                });
     }
     if (inval_data) {
@@ -3554,6 +3573,136 @@ bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb) {
            });
     P_IMMD(&p,
            NVA0C0,
+           INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+           {
+               .lines = LINES_ALL,
+           });
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_render_to_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 8u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p, NV9097, FLUSH_PENDING_WRITES, 0u);
+    P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
+    if (flush_shader_data) {
+        P_IMMD(&p,
+               NV9097,
+               INVALIDATE_SHADER_CACHES,
+               {
+                   .data = DATA_TRUE,
+                   .flush_data = FLUSH_DATA_TRUE,
+               });
+    }
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_render_to_render_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 10u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p, NV9097, FLUSH_PENDING_WRITES, 0u);
+    P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
+    if (flush_shader_data) {
+        P_IMMD(&p,
+               NV9097,
+               INVALIDATE_SHADER_CACHES,
+               {
+                   .data = DATA_TRUE,
+                   .constant = CONSTANT_TRUE,
+                   .flush_data = FLUSH_DATA_TRUE,
+               });
+    }
+    P_IMMD(&p,
+           NV9097,
+           INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+           {
+               .lines = LINES_ALL,
+           });
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_render_to_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_shader_data) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 12u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p, NV9097, FLUSH_PENDING_WRITES, 0u);
+    P_IMMD(&p, NV9097, WAIT_FOR_IDLE, 0u);
+    if (flush_shader_data) {
+        P_IMMD(&p,
+               NV9097,
+               INVALIDATE_SHADER_CACHES,
+               {
+                   .data = DATA_TRUE,
+                   .flush_data = FLUSH_DATA_TRUE,
+               });
+    }
+    P_IMMD(&p,
+           NVA0C0,
+           INVALIDATE_SHADER_CACHES_NO_WFI,
+           {
+               .global_data = GLOBAL_DATA_TRUE,
+               .constant = CONSTANT_TRUE,
+           });
+    P_IMMD(&p,
+           NVA0C0,
+           INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+           {
+               .lines = LINES_ALL,
+           });
+
+    push_end(pb, &p);
+    return true;
+}
+
+bool nvmtl_emit_copy_to_render_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool inval_const) {
+    (void)dev;
+    if (!pb) {
+        return false;
+    }
+
+    struct nv_push p;
+    if (!push_begin(pb, 6u, &p)) {
+        return false;
+    }
+
+    P_IMMD(&p,
+           NV9097,
+           INVALIDATE_SHADER_CACHES,
+           {
+               .data = DATA_TRUE,
+               .constant = inval_const ? CONSTANT_TRUE : CONSTANT_FALSE,
+           });
+    P_IMMD(&p,
+           NV9097,
            INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
            {
                .lines = LINES_ALL,
