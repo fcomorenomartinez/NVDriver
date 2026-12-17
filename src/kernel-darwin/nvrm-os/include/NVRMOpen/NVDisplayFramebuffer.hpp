@@ -329,6 +329,7 @@ public:
     uint32_t cursorDimension() const;
     IOReturn setCursorImage(uint32_t cursorDim, const uint8_t *staging, uint32_t width, uint32_t height);
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
+    void drainCursorWorker();
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
@@ -393,6 +394,17 @@ private:
     bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
     uint16_t _pixelEncoding = kIOPixelEncodingRGB444;
+    IOSimpleLock *_cursorLock = nullptr;
+    thread_call_t _cursorCall = nullptr;
+    bool _cursorStopping = false;
+    bool _cursorQueued = false;
+    uint32_t _cursorInFlight = 0U;
+    bool _pendingCursorDirty = false;
+    NvS16 _pendingCursorX = 0;
+    NvS16 _pendingCursorY = 0;
+    bool _pendingCursorVisible = false;
+    static void cursorCommitTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+    void cursorCommitWorker();
 };
 
 // CoreDisplay identifies the GPU vendor from the IOFramebuffer class name.

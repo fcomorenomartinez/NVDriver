@@ -63,10 +63,11 @@ static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
 static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
-static constexpr uint32_t kNVResFlagAppBar1 = (1U << 12);
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
 static constexpr uint32_t kNVStatusPageVersion = 1u;
+static constexpr uint32_t kNVStatusPageFlagHasFallbackInfo = (1u << 0);
+static constexpr uint32_t kNVStatusPageFlagFallbackChannelActive = (1u << 1);
 
 typedef struct NVSharedStatusPage {
     uint32_t magic;
@@ -74,11 +75,13 @@ typedef struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t vramPressureTier;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
+    uint32_t flags;
+    uint32_t reserved0;
 } NVSharedStatusPage;
-static_assert(sizeof(NVSharedStatusPage) == 40u, "NVSharedStatusPage must be 40 bytes");
+static_assert(sizeof(NVSharedStatusPage) == 48u, "NVSharedStatusPage must be 48 bytes");
 
 typedef struct NVAccelNewResourceArgs {
     IOAccelNewResourceArgs base;
@@ -386,6 +389,8 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
 - (void)commit;
 - (void)commitAndReset;
+- (BOOL)commitAndWaitUntilSubmitted;
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
 - (void)commitEncoder;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
@@ -431,6 +436,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (uint64_t)resourceID;
 - (BOOL)isWriteComplete;
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
+- (nullable id<MTLHeap>)heap;
+- (BOOL)isAliasable;
+- (void)makeAliasable;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @property(readonly) MTLStorageMode storageMode;

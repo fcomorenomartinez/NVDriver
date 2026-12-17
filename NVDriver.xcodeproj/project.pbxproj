@@ -101,6 +101,7 @@
 				include/NVRMOpen/NVRMOpenKPI.h,
 				include/NVRMOpen/NVRMOpenService.hpp,
 				Info.plist,
+				src/nvrm_tgp_bridge.c,
 			);
 			target = CCF435D730C6459900B7FB76 /* NVRMOpen */;
 		};
@@ -573,6 +574,7 @@
 			);
 			inputPaths = (
 				"$(PROJECT_DIR)/tools/build_ogkm_core.py",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/src/nvrm_tgp_bridge.c",
 				"$(OGKM_ROOT)/version.mk",
 				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
 				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",

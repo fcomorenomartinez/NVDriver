@@ -104,8 +104,17 @@ extern "C" {
 #define NV_ICB_OFF_TG_MEM_LENS 0x260u
 #define NV_ICB_OFF_VTX_STRIDES 0x2E0u
 
-#define NV_ICB_COMPUTE_TMPL_BYTES 512u
-#define NV_ICB_COMPUTE_TMPL_SMEM_OFF 384u
+typedef struct NVAirIcbComputeTemplate {
+    uint32_t qmd[96];
+    uint32_t smem;
+    uint32_t max_threads;
+    uint64_t rodata;
+    uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
+    uint32_t fixed_size[3];
+    uint32_t smem_limit;
+    uint32_t tg_mask;
+} NVAirIcbComputeTemplate;
+
 #define NV_ICB_COMPUTE_PUSH_DWORDS 8u
 
 #define NV_ICB_RENDER_TMPL_BYTES 2048u
@@ -136,7 +145,7 @@ typedef struct NVAirIcbComputePrepParams {
     uint32_t hw_inv_cache;
     uint32_t hw_pcas_a_hdr;
     uint32_t hw_pcas_b_immd;
-    uint32_t _pad;
+    uint32_t box_shift;
 } NVAirIcbComputePrepParams;
 
 typedef struct NVAirIcbRenderPrepParams {
@@ -225,6 +234,8 @@ typedef struct NVAirFunctionConstant {
     uint32_t index;
     uint32_t byte_size;
     uint8_t data[16];
+    uint8_t is_named;
+    char name[64];
 } NVAirFunctionConstant;
 
 typedef struct NVAirLinkedFunction {
@@ -234,6 +245,7 @@ typedef struct NVAirLinkedFunction {
     const NVAirFunctionConstant *function_constants;
     uint32_t num_function_constants;
     uint64_t function_id;
+    const char *entry_name;
 } NVAirLinkedFunction;
 
 typedef struct NVAirStageIO NVAirStageIO;
@@ -259,6 +271,7 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    bool disable_unwritten_readonly_opt;
     uint8_t max_buffer_align;
     const char *cache_dir;
 } NVAirCompileOptions;
@@ -300,6 +313,7 @@ typedef struct NVAirInlineSampler {
     uint8_t border_color;
     uint8_t max_anisotropy;
     bool normalized_coords;
+    uint8_t compare_func;
     float lod_min_clamp;
     float lod_max_clamp;
 } NVAirInlineSampler;
@@ -324,9 +338,13 @@ typedef struct NVAirReflection {
     bool writes_depth;
     uint8_t num_hw_cbufs;
     uint8_t hw_cbuf_slots[NV_MAX_HW_CBUFS];
-    uint8_t hw_cbuf_only_bits;
     uint16_t max_threads_per_threadgroup;
+    uint8_t hw_cbuf_only_bits;
     uint32_t hw_cbuf_max_bytes[NV_MAX_HW_CBUFS];
+    // Fragment-stage bitmask of root texture slots whose only texel reads in the shader
+    // are 2D non-array txf fetches at exact int2/uint2(frag_pos.xy) LOD 0 (no offset or
+    // untraceable handle reads), allowing barrier-synchronized in-place RT self-sampling.
+    uint64_t same_pixel_tex_mask[2];
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
@@ -354,9 +372,17 @@ typedef struct NVAirMetallibEntry {
     uint8_t sha256[32];
 } NVAirMetallibEntry;
 
+enum {
+    NVAIR_MATRIX_NONE = 0,
+    NVAIR_MATRIX_REQUIRED = 1,
+    NVAIR_MATRIX_UNKNOWN = 2,
+};
+
 typedef struct NVAirShaderResult {
     NVAirStatus status;
     uint8_t sm;
+    uint8_t matrix_usage;
+    bool prefer_unsplit_single_warp;
     NVAirStage stage;
     uint8_t num_gprs;
     uint8_t num_control_barriers;
@@ -419,6 +445,7 @@ typedef struct NVAirDeviceDesc {
     uint16_t cls_compute;
     uint16_t cls_copy;
     uint16_t tpc_count;
+    bool disable_tensor_cores;
     uint64_t vram_bytes;
 } NVAirDeviceDesc;
 
@@ -454,6 +481,14 @@ typedef enum NVAirBuiltinShader {
     NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS = 7,
     NVAIR_BUILTIN_BUFFER_COPY_CS = 8,
     NVAIR_BUILTIN_BUFFER_FILL_CS = 9,
+    NVAIR_BUILTIN_TEX_COPY_F32_FS = 10,
+    NVAIR_BUILTIN_TEX_COPY_U32_FS = 11,
+    NVAIR_BUILTIN_TEX_COPY_I32_FS = 12,
+    NVAIR_BUILTIN_XR_UNPACK_FS = 13,
+    NVAIR_BUILTIN_XR_PACK_FS = 14,
+    NVAIR_BUILTIN_TEX_COPY_2D_F32_CS = 15,
+    NVAIR_BUILTIN_TEX_COPY_2D_U32_CS = 16,
+    NVAIR_BUILTIN_TEX_COPY_2D_I32_CS = 17,
 } NVAirBuiltinShader;
 
 NVAIR_API NVAirStatus nvair_compile_builtin_shader(NVAirCompiler *compiler,
@@ -551,24 +586,6 @@ NVAIR_API NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                               bool is_metallib,
                                               const NVAirCompileOptions *options,
                                               uint8_t out_key[32]);
-NVAIR_API NVAirStatus nvair_compute_compatible_archive_key(NVAirCompiler *compiler,
-                                                           const void *payload,
-                                                           size_t payload_size,
-                                                           bool is_metallib,
-                                                           const NVAirCompileOptions *options,
-                                                           uint8_t out_key[32]);
-NVAIR_API NVAirStatus nvair_compute_v3_archive_key(NVAirCompiler *compiler,
-                                                   const void *payload,
-                                                   size_t payload_size,
-                                                   bool is_metallib,
-                                                   const NVAirCompileOptions *options,
-                                                   uint8_t out_key[32]);
-NVAIR_API NVAirStatus nvair_compute_v2_archive_key(NVAirCompiler *compiler,
-                                                   const void *payload,
-                                                   size_t payload_size,
-                                                   bool is_metallib,
-                                                   const NVAirCompileOptions *options,
-                                                   uint8_t out_key[32]);
 
 NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
                                              const uint8_t key[32],
@@ -578,6 +595,7 @@ NVAIR_API NVAirStatus nvair_result_serialize(const NVAirShaderResult *result,
 NVAIR_API NVAirStatus nvair_result_deserialize(
     const void *data, size_t size, const uint8_t *expected_key, uint8_t expected_sm, NVAirShaderResult **out_result);
 
+NVAIR_API uint8_t nvair_blob_matrix_usage(const void *data, size_t size);
 NVAIR_API void nvair_free_blob(void *blob);
 
 NVAIR_API uint64_t nvair_visible_function_id(const char *name,

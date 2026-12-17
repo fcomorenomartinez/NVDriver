@@ -8,10 +8,12 @@
 #import "nvmtl_internal.hpp"
 
 #include <objc/message.h>
+#include <os/lock.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -281,8 +283,8 @@ API_AVAILABLE(macos(26.0))
 - (MTLStorageMode)storageMode { return _backingBuffer.storageMode; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return _backingBuffer.hazardTrackingMode; }
 - (MTLResourceOptions)resourceOptions { return _backingBuffer.resourceOptions; }
-- (nullable id<MTLHeap>)heap { return static_cast<id<MTLHeap>>(_backingBuffer.parentHeap); }
-- (NSUInteger)heapOffset { return _backingBuffer.heapOffset + _bufferOffset; }
+- (nullable id<MTLHeap>)heap { return _backingBuffer.heap; }
+- (NSUInteger)heapOffset { return _backingBuffer.heap ? (_backingBuffer.heapOffset + _bufferOffset) : 0u; }
 - (NSUInteger)allocatedSize { return static_cast<NSUInteger>((_totalBytes + 255u) & ~255ull); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return [_backingBuffer setPurgeableState:state]; }
 - (void)makeAliasable {}
@@ -504,14 +506,18 @@ API_AVAILABLE(macos(26.0))
 // ============================================================================
 
 struct NVMTL4ArgTableSnapshot {
-    uint64_t bufferAddresses[NV_ROOT_CBUF_MAX_BUFFERS];
-    uint32_t bufferStrides[NV_ROOT_CBUF_MAX_BUFFERS];
-    uint32_t boundBufferMask;
-    uint32_t textureHandles[NV_ROOT_CBUF_MAX_TEXTURES];
-    uint64_t boundTextureMask[2];
-    uint32_t samplerHandles[NV_ROOT_CBUF_MAX_SAMPLERS];
-    uint32_t boundSamplerMask;
-    bool valid;
+    uint64_t bufferAddresses[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint32_t bufferStrides[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    __strong id bufferResolvedRes[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint64_t bufferResolvedOff[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint64_t bufferResolvedRem[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint32_t boundBufferMask = 0u;
+    uint32_t textureHandles[NV_ROOT_CBUF_MAX_TEXTURES] {};
+    __strong NVMTLTexture *textureResolved[NV_ROOT_CBUF_MAX_TEXTURES] {};
+    uint64_t boundTextureMask[2] {};
+    uint32_t samplerHandles[NV_ROOT_CBUF_MAX_SAMPLERS] {};
+    uint32_t boundSamplerMask = 0u;
+    bool valid = false;
 };
 
 API_AVAILABLE(macos(26.0))
@@ -519,7 +525,7 @@ API_AVAILABLE(macos(26.0))
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(MTL4ArgumentTableDescriptor *)descriptor
                                   error:(NSError *_Nullable *_Nullable)error;
-- (NVMTL4ArgTableSnapshot)snapshot;
+- (std::shared_ptr<const NVMTL4ArgTableSnapshot>)snapshotShared;
 - (uint64_t)generation;
 @end
 
@@ -530,8 +536,10 @@ API_AVAILABLE(macos(26.0))
     NSUInteger _maxTextures;
     NSUInteger _maxSamplers;
     BOOL _supportStrides;
+    os_unfair_lock _lock;
     uint64_t _generation;
     NVMTL4ArgTableSnapshot _state;
+    std::shared_ptr<const NVMTL4ArgTableSnapshot> _cachedSnap;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
@@ -555,33 +563,57 @@ API_AVAILABLE(macos(26.0))
     _maxTextures = std::min<NSUInteger>(descriptor.maxTextureBindCount, NV_ROOT_CBUF_MAX_TEXTURES);
     _maxSamplers = std::min<NSUInteger>(descriptor.maxSamplerStateBindCount, NV_ROOT_CBUF_MAX_SAMPLERS);
     _supportStrides = descriptor.supportAttributeStrides;
-    memset(&_state, 0, sizeof(_state));
+    _lock = OS_UNFAIR_LOCK_INIT;
+    _state = NVMTL4ArgTableSnapshot {};
     for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
         _state.bufferStrides[i] = 0xffffffffu;
     }
     _state.valid = true;
     _generation = 1u;
+    _cachedSnap.reset();
     return self;
 }
 
 - (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
 - (nullable NSString *)label { return _label; }
-- (uint64_t)generation { return _generation; }
+- (uint64_t)generation {
+    os_unfair_lock_lock(&_lock);
+    const uint64_t g = _generation;
+    os_unfair_lock_unlock(&_lock);
+    return g;
+}
 
 - (void)setAddress:(MTLGPUAddress)gpuAddress atIndex:(NSUInteger)bindingIndex {
     if (bindingIndex >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
     const uint32_t bit = (1u << bindingIndex);
-    if ((_state.boundBufferMask & bit) != 0u &&
-        _state.bufferAddresses[bindingIndex] == gpuAddress &&
+    id rRes = nil;
+    uint64_t rOff = 0u;
+    uint64_t rRem = 0u;
+    if (gpuAddress != 0u) {
+        rRes = [_nvDevice resolveResourceForGpuVa:gpuAddress outOffset:&rOff outRemainingLength:&rRem];
+    }
+
+    os_unfair_lock_lock(&_lock);
+    const bool wasBound = (_state.boundBufferMask & bit) != 0u;
+    if (wasBound && _state.bufferAddresses[bindingIndex] == gpuAddress &&
+        _state.bufferResolvedRes[bindingIndex] == rRes &&
+        _state.bufferResolvedOff[bindingIndex] == rOff &&
+        _state.bufferResolvedRem[bindingIndex] == rRem &&
         _state.bufferStrides[bindingIndex] == 0xffffffffu) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
     _state.bufferAddresses[bindingIndex] = gpuAddress;
     _state.bufferStrides[bindingIndex] = 0xffffffffu;
+    _state.bufferResolvedRes[bindingIndex] = rRes;
+    _state.bufferResolvedOff[bindingIndex] = rOff;
+    _state.bufferResolvedRem[bindingIndex] = rRem;
     _state.boundBufferMask |= bit;
+    _cachedSnap.reset();
     ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setAddress:(MTLGPUAddress)gpuAddress
@@ -592,15 +624,32 @@ API_AVAILABLE(macos(26.0))
     }
     const uint32_t s = (stride == MTLAttributeStrideStatic) ? 0xffffffffu : static_cast<uint32_t>(stride);
     const uint32_t bit = (1u << bindingIndex);
-    if ((_state.boundBufferMask & bit) != 0u &&
-        _state.bufferAddresses[bindingIndex] == gpuAddress &&
+    id rRes = nil;
+    uint64_t rOff = 0u;
+    uint64_t rRem = 0u;
+    if (gpuAddress != 0u) {
+        rRes = [_nvDevice resolveResourceForGpuVa:gpuAddress outOffset:&rOff outRemainingLength:&rRem];
+    }
+
+    os_unfair_lock_lock(&_lock);
+    const bool wasBound = (_state.boundBufferMask & bit) != 0u;
+    if (wasBound && _state.bufferAddresses[bindingIndex] == gpuAddress &&
+        _state.bufferResolvedRes[bindingIndex] == rRes &&
+        _state.bufferResolvedOff[bindingIndex] == rOff &&
+        _state.bufferResolvedRem[bindingIndex] == rRem &&
         _state.bufferStrides[bindingIndex] == s) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
     _state.bufferAddresses[bindingIndex] = gpuAddress;
     _state.bufferStrides[bindingIndex] = s;
+    _state.bufferResolvedRes[bindingIndex] = rRes;
+    _state.bufferResolvedOff[bindingIndex] = rOff;
+    _state.bufferResolvedRem[bindingIndex] = rRem;
     _state.boundBufferMask |= bit;
+    _cachedSnap.reset();
     ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
@@ -613,12 +662,20 @@ API_AVAILABLE(macos(26.0))
     }
     const uint32_t h = static_cast<uint32_t>(resourceID._impl & 0xffffffffull);
     const uint64_t bit = (1ull << (bindingIndex & 63u));
-    if ((_state.boundTextureMask[bindingIndex >> 6] & bit) != 0ull && _state.textureHandles[bindingIndex] == h) {
+    NVMTLTexture *rTex = (h != 0u && _nvDevice) ? [_nvDevice resolveTextureForTicHandle:h] : nil;
+    os_unfair_lock_lock(&_lock);
+    if ((_state.boundTextureMask[bindingIndex >> 6] & bit) != 0ull &&
+        _state.textureHandles[bindingIndex] == h &&
+        _state.textureResolved[bindingIndex] == rTex) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
     _state.textureHandles[bindingIndex] = h;
+    _state.textureResolved[bindingIndex] = rTex;
     _state.boundTextureMask[bindingIndex >> 6] |= bit;
+    _cachedSnap.reset();
     ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
@@ -627,16 +684,26 @@ API_AVAILABLE(macos(26.0))
     }
     const uint32_t h = static_cast<uint32_t>(resourceID._impl & 0xffffffffull);
     const uint32_t bit = (1u << bindingIndex);
+    os_unfair_lock_lock(&_lock);
     if ((_state.boundSamplerMask & bit) != 0u && _state.samplerHandles[bindingIndex] == h) {
+        os_unfair_lock_unlock(&_lock);
         return;
     }
     _state.samplerHandles[bindingIndex] = h;
     _state.boundSamplerMask |= bit;
+    _cachedSnap.reset();
     ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
-- (NVMTL4ArgTableSnapshot)snapshot {
-    return _state;
+- (std::shared_ptr<const NVMTL4ArgTableSnapshot>)snapshotShared {
+    os_unfair_lock_lock(&_lock);
+    if (!_cachedSnap) {
+        _cachedSnap = std::make_shared<NVMTL4ArgTableSnapshot>(_state);
+    }
+    auto snap = _cachedSnap;
+    os_unfair_lock_unlock(&_lock);
+    return snap;
 }
 
 @end
@@ -869,9 +936,19 @@ static id<MTLFunction> _Nullable resolveMTL4FunctionDescriptor(MTL4FunctionDescr
             if (!lib || !lfd.name) {
                 return nil;
             }
-            id<MTLFunction> fn = sfd.constantValues
-                                     ? [lib newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error]
-                                     : [lib newFunctionWithName:lfd.name];
+            id<MTLFunction> fn = nil;
+            if ((sfd.specializedName.length > 0u || sfd.constantValues) &&
+                [lib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
+                MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+                fd.name = lfd.name;
+                fd.specializedName = sfd.specializedName;
+                fd.constantValues = sfd.constantValues;
+                fn = [lib newFunctionWithDescriptor:fd error:error];
+            } else {
+                fn = sfd.constantValues
+                         ? [lib newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error]
+                         : [lib newFunctionWithName:lfd.name];
+            }
             return static_cast<id<MTLFunction>>(nvmtlUnwrapProxy(fn));
         }
         return resolveMTL4FunctionDescriptor(inner, error);
@@ -1527,18 +1604,71 @@ typedef void (^NVMTL4ComputeOpBlock)(NVMTLComputeCommandEncoder *enc);
 typedef void (^NVMTL4BlitOpBlock)(NVMTLBlitCommandEncoder *enc);
 typedef void (^NVMTL4CmdBufPassBlock)(NVMTLCommandBuffer *cb);
 
+struct NVMTL4AppliedSlotMasks {
+    uint32_t bufMask = 0u;
+    uint64_t texMask[2] {};
+    uint32_t samMask = 0u;
+};
+
 static void applyArgTableToRenderEncoder(NVMTLRenderCommandEncoder *enc,
                                          const NVMTL4ArgTableSnapshot &snap,
-                                         MTLRenderStages stages) {
+                                         MTLRenderStages stages,
+                                         NVMTL4AppliedSlotMasks *prevMasks) {
     if (!snap.valid || stages == 0u) {
         return;
+    }
+    if (prevMasks) {
+        uint32_t clearBm = prevMasks->bufMask & ~snap.boundBufferMask;
+        while (clearBm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearBm));
+            clearBm &= clearBm - 1u;
+            [enc nvApplyResolvedBufferVa:0u
+                        resolvedResource:nil
+                          resolvedOffset:0u
+                       resolvedRemaining:0u
+                                  length:0u
+                         attributeStride:MTLAttributeStrideStatic
+                                 atIndex:i
+                                   stage:stages];
+        }
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            uint64_t clearTm = prevMasks->texMask[w] & ~snap.boundTextureMask[w];
+            while (clearTm != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(clearTm));
+                clearTm &= clearTm - 1ull;
+                const uint32_t i = (w << 6) | bit;
+                [enc nvApplyRawTextureHandle:0u atIndex:i stage:stages];
+            }
+        }
+        uint32_t clearSm = prevMasks->samMask & ~snap.boundSamplerMask;
+        while (clearSm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearSm));
+            clearSm &= clearSm - 1u;
+            [enc nvApplyRawSamplerHandle:0u atIndex:i stage:stages];
+        }
+        prevMasks->bufMask = snap.boundBufferMask;
+        prevMasks->texMask[0] = snap.boundTextureMask[0];
+        prevMasks->texMask[1] = snap.boundTextureMask[1];
+        prevMasks->samMask = snap.boundSamplerMask;
     }
     uint32_t bm = snap.boundBufferMask;
     while (bm != 0u) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
         bm &= bm - 1u;
         const NSUInteger st = (snap.bufferStrides[i] == 0xffffffffu) ? MTLAttributeStrideStatic : snap.bufferStrides[i];
-        [enc nvApplyRawBufferVa:snap.bufferAddresses[i] length:0u attributeStride:st atIndex:i stage:stages];
+        const uint64_t va = snap.bufferAddresses[i];
+        if (va == 0u || snap.bufferResolvedRes[i] != nil) {
+            [enc nvApplyResolvedBufferVa:va
+                        resolvedResource:snap.bufferResolvedRes[i]
+                          resolvedOffset:snap.bufferResolvedOff[i]
+                       resolvedRemaining:snap.bufferResolvedRem[i]
+                                  length:0u
+                         attributeStride:st
+                                 atIndex:i
+                                   stage:stages];
+        } else {
+            [enc nvApplyRawBufferVa:va length:0u attributeStride:st atIndex:i stage:stages];
+        }
     }
     for (uint32_t w = 0u; w < 2u; ++w) {
         uint64_t tm = snap.boundTextureMask[w];
@@ -1546,7 +1676,24 @@ static void applyArgTableToRenderEncoder(NVMTLRenderCommandEncoder *enc,
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tm));
             tm &= tm - 1ull;
             const uint32_t i = (w << 6) | bit;
-            [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i stage:stages];
+            NVMTLTexture *rTex = snap.textureResolved[i];
+            if (rTex != nil) {
+                id<MTLTexture> texObj = static_cast<id<MTLTexture>>(rTex);
+                if (stages & MTLRenderStageVertex) {
+                    [enc setVertexTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageFragment) {
+                    [enc setFragmentTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageObject) {
+                    [enc setObjectTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageMesh) {
+                    [enc setMeshTexture:texObj atIndex:i];
+                }
+            } else {
+                [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i stage:stages];
+            }
         }
     }
     uint32_t sm = snap.boundSamplerMask;
@@ -1557,15 +1704,59 @@ static void applyArgTableToRenderEncoder(NVMTLRenderCommandEncoder *enc,
     }
 }
 
-static void applyArgTableToComputeEncoder(NVMTLComputeCommandEncoder *enc, const NVMTL4ArgTableSnapshot &snap) {
+static void applyArgTableToComputeEncoder(NVMTLComputeCommandEncoder *enc,
+                                          const NVMTL4ArgTableSnapshot &snap,
+                                          NVMTL4AppliedSlotMasks *prevMasks) {
     if (!snap.valid) {
         return;
+    }
+    if (prevMasks) {
+        uint32_t clearBm = prevMasks->bufMask & ~snap.boundBufferMask;
+        while (clearBm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearBm));
+            clearBm &= clearBm - 1u;
+            [enc nvApplyResolvedBufferVa:0u
+                        resolvedResource:nil
+                          resolvedOffset:0u
+                       resolvedRemaining:0u
+                                  length:0u
+                                 atIndex:i];
+        }
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            uint64_t clearTm = prevMasks->texMask[w] & ~snap.boundTextureMask[w];
+            while (clearTm != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(clearTm));
+                clearTm &= clearTm - 1ull;
+                const uint32_t i = (w << 6) | bit;
+                [enc nvApplyRawTextureHandle:0u atIndex:i];
+            }
+        }
+        uint32_t clearSm = prevMasks->samMask & ~snap.boundSamplerMask;
+        while (clearSm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearSm));
+            clearSm &= clearSm - 1u;
+            [enc nvApplyRawSamplerHandle:0u atIndex:i];
+        }
+        prevMasks->bufMask = snap.boundBufferMask;
+        prevMasks->texMask[0] = snap.boundTextureMask[0];
+        prevMasks->texMask[1] = snap.boundTextureMask[1];
+        prevMasks->samMask = snap.boundSamplerMask;
     }
     uint32_t bm = snap.boundBufferMask;
     while (bm != 0u) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
         bm &= bm - 1u;
-        [enc nvApplyRawBufferVa:snap.bufferAddresses[i] length:0u atIndex:i];
+        const uint64_t va = snap.bufferAddresses[i];
+        if (va == 0u || snap.bufferResolvedRes[i] != nil) {
+            [enc nvApplyResolvedBufferVa:va
+                        resolvedResource:snap.bufferResolvedRes[i]
+                          resolvedOffset:snap.bufferResolvedOff[i]
+                       resolvedRemaining:snap.bufferResolvedRem[i]
+                                  length:0u
+                                 atIndex:i];
+        } else {
+            [enc nvApplyRawBufferVa:va length:0u atIndex:i];
+        }
     }
     for (uint32_t w = 0u; w < 2u; ++w) {
         uint64_t tm = snap.boundTextureMask[w];
@@ -1573,7 +1764,12 @@ static void applyArgTableToComputeEncoder(NVMTLComputeCommandEncoder *enc, const
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tm));
             tm &= tm - 1ull;
             const uint32_t i = (w << 6) | bit;
-            [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i];
+            NVMTLTexture *rTex = snap.textureResolved[i];
+            if (rTex != nil) {
+                [enc setTexture:static_cast<id<MTLTexture>>(rTex) atIndex:i];
+            } else {
+                [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i];
+            }
         }
     }
     uint32_t sm = snap.boundSamplerMask;
@@ -1720,15 +1916,15 @@ API_AVAILABLE(macos(26.0))
     NSUInteger _tileWidth;
     NSUInteger _tileHeight;
     std::vector<NVMTL4RenderOp> _ops;
-    std::vector<NVMTL4ArgTableSnapshot> _snaps;
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> _snaps;
     __strong NVMTL4ArgumentTable *_vsTable;
     __strong NVMTL4ArgumentTable *_fsTable;
     __strong NVMTL4ArgumentTable *_objTable;
     __strong NVMTL4ArgumentTable *_meshTable;
-    __unsafe_unretained NVMTL4ArgumentTable *_snapVsTable;
-    __unsafe_unretained NVMTL4ArgumentTable *_snapFsTable;
-    __unsafe_unretained NVMTL4ArgumentTable *_snapObjTable;
-    __unsafe_unretained NVMTL4ArgumentTable *_snapMeshTable;
+    __strong NVMTL4ArgumentTable *_snapVsTable;
+    __strong NVMTL4ArgumentTable *_snapFsTable;
+    __strong NVMTL4ArgumentTable *_snapObjTable;
+    __strong NVMTL4ArgumentTable *_snapMeshTable;
     uint64_t _snapVsGen;
     uint64_t _snapFsGen;
     uint64_t _snapObjGen;
@@ -1784,16 +1980,31 @@ API_AVAILABLE(macos(26.0))
 
 - (void)snapshotArgTablesBeforeDraw {
     auto maybeSnap = [&](NVMTL4ArgumentTable *tbl,
-                         __unsafe_unretained NVMTL4ArgumentTable *&lastTbl,
+                         __strong NVMTL4ArgumentTable *&lastTbl,
                          uint64_t &lastGen,
                          MTLRenderStages stage) {
-        if (!tbl) return;
+        if (!tbl) {
+            if (lastTbl != nil) {
+                lastTbl = nil;
+                lastGen = 0u;
+                auto emptySnap = std::make_shared<NVMTL4ArgTableSnapshot>();
+                emptySnap->valid = true;
+                const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+                _snaps.push_back(std::move(emptySnap));
+                NVMTL4RenderOp op {};
+                op.kind = NVMTL4RenderOpKind::ApplyArgTable;
+                op.snapIdx = idx;
+                op.stages = stage;
+                _ops.push_back(op);
+            }
+            return;
+        }
         const uint64_t gen = [tbl generation];
         if (tbl == lastTbl && gen == lastGen) return;
         lastTbl = tbl;
         lastGen = gen;
         const uint32_t idx = static_cast<uint32_t>(_snaps.size());
-        _snaps.push_back([tbl snapshot]);
+        _snaps.push_back([tbl snapshotShared]);
         NVMTL4RenderOp op {};
         op.kind = NVMTL4RenderOpKind::ApplyArgTable;
         op.snapIdx = idx;
@@ -2045,16 +2256,36 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile { (void)threadsPerTile; }
 
+static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderStages fallback) {
+    MTLRenderStages out = 0u;
+    if (stages & MTLStageVertex) {
+        out |= MTLRenderStageVertex;
+    }
+    if (stages & MTLStageFragment) {
+        out |= MTLRenderStageFragment;
+    }
+    if (stages & MTLStageObject) {
+        out |= MTLRenderStageObject;
+    }
+    if (stages & MTLStageMesh) {
+        out |= MTLRenderStageMesh;
+    }
+    if (stages & MTLStageTile) {
+        out |= MTLRenderStageTile;
+    }
+    return out ? out : fallback;
+}
+
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    (void)afterQueueStages;
-    (void)beforeStages;
     (void)visibilityOptions;
+    const MTLRenderStages afterSt = mapMTL4StagesToRenderStages(afterQueueStages, MTLRenderStageFragment);
+    const MTLRenderStages beforeSt = mapMTL4StagesToRenderStages(beforeStages, MTLRenderStageVertex);
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        [enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
-                        afterStages:MTLRenderStageFragment
-                       beforeStages:MTLRenderStageVertex];
+        [enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)
+                        afterStages:afterSt
+                       beforeStages:beforeSt];
     }];
 }
 - (void)barrierAfterStages:(MTLStages)afterStages
@@ -2106,10 +2337,14 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    _snapVsTable = nil;
+    _snapFsTable = nil;
+    _snapObjTable = nil;
+    _snapMeshTable = nil;
     NVMTL4CommandBuffer *cb = _cmdBuf;
     MTLRenderPassDescriptor *rp = _rpDesc;
     std::vector<NVMTL4RenderOp> ops = std::move(_ops);
-    std::vector<NVMTL4ArgTableSnapshot> snaps = std::move(_snaps);
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> snaps = std::move(_snaps);
     NSString *lbl = [_label copy];
     const uint64_t est = 256u + ops.size() * 64u;
     if (cb) {
@@ -2122,13 +2357,21 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
             }
             NVMTLRenderCommandEncoder *enc = static_cast<NVMTLRenderCommandEncoder *>(unwrappedEnc);
             if (lbl) enc.label = lbl;
+            NVMTL4AppliedSlotMasks stageMasks[4] {};
             for (const NVMTL4RenderOp &op : ops) {
                 switch (op.kind) {
                 case NVMTL4RenderOpKind::SetPipeline:
                     [enc setRenderPipelineState:op.pso];
                     break;
                 case NVMTL4RenderOpKind::ApplyArgTable:
-                    applyArgTableToRenderEncoder(enc, snaps[op.snapIdx], op.stages);
+                    if (snaps[op.snapIdx]) {
+                        NVMTL4AppliedSlotMasks *pm = nullptr;
+                        if (op.stages == MTLRenderStageVertex) pm = &stageMasks[0];
+                        else if (op.stages == MTLRenderStageFragment) pm = &stageMasks[1];
+                        else if (op.stages == MTLRenderStageObject) pm = &stageMasks[2];
+                        else if (op.stages == MTLRenderStageMesh) pm = &stageMasks[3];
+                        applyArgTableToRenderEncoder(enc, *snaps[op.snapIdx], op.stages, pm);
+                    }
                     break;
                 case NVMTL4RenderOpKind::Draw:
                     [enc drawPrimitives:op.prim
@@ -2272,11 +2515,11 @@ API_AVAILABLE(macos(26.0))
     __weak NVMTL4CommandBuffer *_cmdBuf;
     NSString *_label;
     std::vector<NVMTL4UnifiedOp> _ops;
-    std::vector<NVMTL4ArgTableSnapshot> _snaps;
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> _snaps;
     __strong id<MTLComputePipelineState> _currentPipeline;
     __strong NVMTL4ArgumentTable *_currentArgTable;
-    __unsafe_unretained id<MTLComputePipelineState> _snapPipeline;
-    __unsafe_unretained NVMTL4ArgumentTable *_snapArgTable;
+    __strong id<MTLComputePipelineState> _snapPipeline;
+    __strong NVMTL4ArgumentTable *_snapArgTable;
     uint64_t _snapArgGen;
     uint32_t _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
     uint32_t _tgMemMask;
@@ -2352,13 +2595,25 @@ API_AVAILABLE(macos(26.0))
             _snapArgTable = _currentArgTable;
             _snapArgGen = gen;
             const uint32_t idx = static_cast<uint32_t>(_snaps.size());
-            _snaps.push_back([_currentArgTable snapshot]);
+            _snaps.push_back([_currentArgTable snapshotShared]);
             NVMTL4UnifiedOp op {};
             op.kind = NVMTL4UnifiedSubKind::ComputeApplyArgTable;
             op.snapIdx = idx;
             _ops.push_back(op);
             appliedArgTable = YES;
         }
+    } else if (_snapArgTable != nil) {
+        _snapArgTable = nil;
+        _snapArgGen = 0u;
+        auto emptySnap = std::make_shared<NVMTL4ArgTableSnapshot>();
+        emptySnap->valid = true;
+        const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+        _snaps.push_back(std::move(emptySnap));
+        NVMTL4UnifiedOp op {};
+        op.kind = NVMTL4UnifiedSubKind::ComputeApplyArgTable;
+        op.snapIdx = idx;
+        _ops.push_back(op);
+        appliedArgTable = YES;
     }
     if (_toolsBufMask != 0u && (_snapToolsGen != _toolsGen || appliedArgTable)) {
         _snapToolsGen = _toolsGen;
@@ -2817,19 +3072,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    _snapPipeline = nil;
+    _snapArgTable = nil;
     NVMTL4CommandBuffer *cb = _cmdBuf;
     std::vector<NVMTL4UnifiedOp> ops = std::move(_ops);
-    std::vector<NVMTL4ArgTableSnapshot> snaps = std::move(_snaps);
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> snaps = std::move(_snaps);
     NSString *lbl = [_label copy];
     const uint64_t est = 256u + ops.size() * 64u;
     if (cb) {
         [cb appendPassBlock:^(NVMTLCommandBuffer *backingCb) {
             NVMTLComputeCommandEncoder *compEnc = nil;
             NVMTLBlitCommandEncoder *blitEnc = nil;
+            NVMTL4AppliedSlotMasks compMasks {};
             auto closeActive = [&]() {
                 if (compEnc) {
                     [compEnc endEncoding];
                     compEnc = nil;
+                    compMasks = {};
                 }
                 if (blitEnc) {
                     [blitEnc endEncoding];
@@ -2859,7 +3118,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                         [compEnc setComputePipelineState:op.pso];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeApplyArgTable:
-                        applyArgTableToComputeEncoder(compEnc, snaps[op.snapIdx]);
+                        if (snaps[op.snapIdx]) {
+                            applyArgTableToComputeEncoder(compEnc, *snaps[op.snapIdx], &compMasks);
+                        }
                         break;
                     case NVMTL4UnifiedSubKind::ComputeSetToolsBuf:
                         [compEnc nvApplyRawBufferVa:op.addr0 length:0u atIndex:op.tgIndex];
@@ -3146,7 +3407,6 @@ API_AVAILABLE(macos(26.0))
     dispatch_queue_t _feedbackQueue;
     std::mutex _queueLock;
     NSMutableArray<id<MTLResidencySet>> *_residencySets;
-    __weak NVMTLCommandBuffer *_lastCommittedBackingCb;
     __weak id<MTL4CommandBuffer> _lastCommittedCb4;
     uint64_t _lastCommittedGen;
 }
@@ -3181,7 +3441,6 @@ API_AVAILABLE(macos(26.0))
                          ? descriptor.feedbackQueue
                          : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     _residencySets = [[NSMutableArray alloc] initWithCapacity:8];
-    _lastCommittedBackingCb = nil;
     _lastCommittedCb4 = nil;
     _lastCommittedGen = 0u;
     return self;
@@ -3285,7 +3544,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
             });
         }];
     }
-    _lastCommittedBackingCb = backingCb;
     [backingCb commit];
 }
 
@@ -3293,10 +3551,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     id unwrappedEv = nvmtlUnwrapProxy(event);
     if (!unwrappedEv) return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    NVMTLCommandBuffer *prevCb = _lastCommittedBackingCb;
-    if (prevCb) {
-        [prevCb markSignaledExternalEvent];
-    }
     id<MTLCommandBuffer> cb = [_backingQueue commandBuffer];
     [cb encodeSignalEvent:unwrappedEv value:value];
     [cb commit];
@@ -3315,7 +3569,7 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     if (!drawable) return;
     SEL sigSel = sel_registerName("signalOnCommandQueue:");
     if ([drawable respondsToSelector:sigSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(drawable, sigSel, self);
+        ((void (*)(id, SEL, id))objc_msgSend)(drawable, sigSel, _backingQueue);
         return;
     }
     std::lock_guard<std::mutex> lock(_queueLock);
@@ -3328,7 +3582,7 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     if (!drawable) return;
     SEL waitSel = sel_registerName("waitOnCommandQueue:");
     if ([drawable respondsToSelector:waitSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(drawable, waitSel, self);
+        ((void (*)(id, SEL, id))objc_msgSend)(drawable, waitSel, _backingQueue);
     }
 }
 

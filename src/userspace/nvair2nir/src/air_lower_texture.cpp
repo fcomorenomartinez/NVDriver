@@ -90,16 +90,6 @@ bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out) {
     return true;
 }
 
-bool uses_air_texture_operations(const AirModule &module) {
-    AirTexCallInfo info;
-    for (const auto &fn : module.functions) {
-        if (parse_air_texture_call(fn.name, info)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc) {
     const bool is_sample_cmp = (tc.op == AirTexCallOp::SampleCompare);
     const bool is_gather_cmp = (tc.op == AirTexCallOp::GatherCompare || tc.op == AirTexCallOp::GatherCompareOffsets);
@@ -197,16 +187,17 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
                 nir_def *type = opencl_channel(inst.operands[1], false);
                 const uint32_t saved_fp = b.fp_math_ctrl;
                 b.fp_math_ctrl = nir_fp_no_fast_math;
-                // Round before the formatted store truncates to the destination precision.
                 nir_def *u8 = nir_ieq_imm(&b, type, clUNorm8);
                 nir_def *u16 = nir_ieq_imm(&b, type, clUNorm16);
                 nir_def *scale = nir_bcsel(&b, u8, nir_imm_float(&b, 255.0f), nir_imm_float(&b, 65535.0f));
                 nir_def *inverse =
                     nir_bcsel(&b, u8, nir_imm_float(&b, 1.0f / 255.0f), nir_imm_float(&b, 1.0f / 65535.0f));
                 nir_def *code = nir_fround_even(&b, nir_fmul(&b, nir_fsat(&b, val4), scale));
+                // A quarter step stays inside the same code for both truncating and nearest UNORM stores.
+                nir_def *unorm = nir_fsat(&b, nir_fmul(&b, nir_fadd_imm(&b, code, 0.25f), inverse));
                 nir_def *half = nir_f2f32(&b, nir_f2f16_rtne(&b, val4));
                 val4 = nir_bcsel(&b, nir_ieq_imm(&b, type, clHalf), half, val4);
-                val4 = nir_bcsel(&b, nir_ior(&b, u8, u16), nir_fmul(&b, code, inverse), val4);
+                val4 = nir_bcsel(&b, nir_ior(&b, u8, u16), unorm, val4);
                 b.fp_math_ctrl = saved_fp;
             }
         }
@@ -427,12 +418,19 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
     };
 
     auto parse_optional_offset = [&](size_t &next_arg) {
-        if (next_arg < inst.operands.size()) {
+        // Cube / cube-array sample intrinsics never take an integer texel offset; only consume
+        // a leading i1 flag if it is actually followed by an integer offset operand (otherwise
+        // it is is_lvl preceding the float lod/bias operand).
+        if (dim == GLSL_SAMPLER_DIM_CUBE) {
+            return;
+        }
+        if (next_arg + 1u < inst.operands.size()) {
             const AirValue *flag0 = get_value(mod, &fn, inst.operands[next_arg]);
             if (flag0 &&
                 flag0->type_id < mod.types.size() &&
                 mod.types[flag0->type_id].kind == TypeKind::Integer &&
-                mod.types[flag0->type_id].bit_width == 1) {
+                mod.types[flag0->type_id].bit_width == 1 &&
+                is_int_offset_operand(inst.operands[next_arg + 1u])) {
                 ++next_arg;
             }
         }
@@ -791,12 +789,16 @@ void AirToNirConverter::lower_texture_call(const AirInst &inst, const std::strin
             if (is_ms && next_arg < inst.operands.size()) {
                 ms_idx = resize_vec(&b, coerce_bits(&b, get_val(inst.operands[next_arg++]), 32, false), 1);
             } else if (dim != GLSL_SAMPLER_DIM_BUF) {
-                if (next_arg + 1 < inst.operands.size() && is_int_offset_operand(inst.operands[next_arg])) {
+                // For 1D textures, scalar i32 lod is indistinguishable by type from a 1D int offset;
+                // only consume an int offset when either coord is >= 2D or both offset and lod precede sparse.
+                if ((base_coord_comps > 1u ? (next_arg + 1 < inst.operands.size())
+                                           : (next_arg + 2 < inst.operands.size())) &&
+                    is_int_offset_operand(inst.operands[next_arg])) {
                     if (!is_known_zero_int(inst.operands[next_arg])) {
-                        nir_def *off_v = resize_vec(
-                            &b, coerce_bits(&b, get_val(inst.operands[next_arg]), 32, true),
-                            read_cube_as_2d_array ? 2u : base_coord_comps);
-                        coord = nir_iadd(&b, resize_vec(&b, coord, read_cube_as_2d_array ? 2u : base_coord_comps), off_v);
+                        const unsigned off_comps = read_cube_as_2d_array ? 2u : base_coord_comps;
+                        nir_def *off_v =
+                            resize_vec(&b, coerce_bits(&b, get_val(inst.operands[next_arg]), 32, true), off_comps);
+                        coord = nir_iadd(&b, resize_vec(&b, coord, off_comps), off_v);
                     }
                     ++next_arg;
                 }

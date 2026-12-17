@@ -255,7 +255,6 @@ void AirToNirConverter::populate_entry_args() {
     std::snprintf(refl.entry_name, sizeof(refl.entry_name), "%s", ep.name.c_str());
     std::memcpy(refl.workgroup_size, ep.workgroup_size, sizeof(refl.workgroup_size));
     refl.has_fixed_workgroup_size = ep.has_fixed_workgroup_size;
-    refl.max_threads_per_threadgroup = ep.max_threads_per_threadgroup;
     refl.max_vertices = ep.max_vertices;
     refl.max_primitives = ep.max_primitives;
 
@@ -356,19 +355,19 @@ void AirToNirConverter::populate_entry_args() {
                 ptr_known_align[vid] = std::max(ptr_known_align[vid], clamped);
             }
             // Allow ACCESS_CAN_REORDER / LDG.CONSTANT for constant-space buffers, zero-write kernels,
-            // explicit noalias+unwritten params, unwritten params whose reads strictly precede all global writes,
-            // or opt-in Metal `device const` (air.read) unwritten params (NVMTL_RO_CONST=1).
-            static const bool sRoConstEnabled = []() {
-                const char *e = std::getenv("NVMTL_RO_CONST");
-                return (e != nullptr && e[0] == '1');
-            }();
+            // explicit noalias+unwritten params, unwritten params whose reads precede all global writes,
+            // and (for compute) unwritten non-escaping params guarded at dispatch time against VA overlap.
             bool is_ro_seed = (ptr_addrspace[vid] == kAddrSpaceConstant) || zero_global_writes;
             if (!is_ro_seed) {
                 std::unordered_set<uint64_t> active_pairs;
-                const bool air_read_const = sRoConstEnabled && !(opts && opts->opencl_mode) &&
-                                            ad && ad->access == NVAIR_ACCESS_READ;
+                static const bool sUnwrittenRo = []() {
+                    const char *e = std::getenv("NVMTL_UNWRITTEN_RO");
+                    return e != nullptr && e[0] == '1';
+                }();
+                const bool allow_unwritten_ro = sUnwrittenRo && nir->info.stage == MESA_SHADER_COMPUTE &&
+                                                !(opts && opts->disable_unwritten_readonly_opt);
                 if (!fn_param_may_be_written_or_escape(fn, vid, active_pairs, 0) &&
-                    (pa.is_noalias || air_read_const || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
+                    (allow_unwritten_ro || pa.is_noalias || fn_param_reads_precede_all_global_writes(fn, vid, entry_aspaces))) {
                     is_ro_seed = true;
                 }
             }
@@ -727,6 +726,23 @@ void AirToNirConverter::populate_entry_args() {
             }
             break;
         }
+        case ArgSemantic::ColorInput:
+            if (ad && ad->unused) {
+                arg_def = make_zero_def(&b, mod, ty_id);
+                break;
+            }
+            {
+                // Emit a side-effect-free load_output (CAN_ELIMINATE) so function-constant-guarded
+                // [[color(n)]] inputs (e.g. RenderBox) are dropped by DCE before preflight rejects live uses.
+                nir_def *shape = make_zero_def(&b, mod, ty_id);
+                nir_intrinsic_instr *lo = nir_intrinsic_instr_create(nir, nir_intrinsic_load_output);
+                lo->num_components = shape->num_components;
+                lo->src[0] = nir_src_for_ssa(nir_imm_int(&b, 0));
+                nir_def_init(&lo->instr, &lo->def, shape->num_components, shape->bit_size);
+                nir_builder_instr_insert(&b, &lo->instr);
+                arg_def = &lo->def;
+            }
+            break;
         default:
             arg_def = make_zero_def(&b, mod, ty_id);
             break;
@@ -831,6 +847,10 @@ nir_variable *AirToNirConverter::get_or_create_output_var(uint32_t out_idx, uint
             }
         }
         break;
+    case OutSemantic::Stencil:
+        err = "fragment [[stencil]] output is not supported";
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        return nullptr;
     case OutSemantic::SampleMask:
         gt = glsl_uint_type();
         location = FRAG_RESULT_SAMPLE_MASK;
@@ -891,6 +911,13 @@ void AirToNirConverter::emit_return_outputs(const AirInst &inst) {
         ep.stage == NVAIR_STAGE_OBJECT ||
         ep.stage == NVAIR_STAGE_MESH) {
         return;
+    }
+    for (const auto &od : ep.outputs) {
+        if (od.semantic == OutSemantic::Stencil) {
+            err = "fragment [[stencil]] output is not supported";
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            return;
+        }
     }
     const uint32_t rv = inst.operands[0];
     const AirValue *v = get_value(mod, &fn, rv);

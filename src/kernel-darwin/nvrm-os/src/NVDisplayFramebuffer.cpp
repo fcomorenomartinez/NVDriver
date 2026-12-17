@@ -104,6 +104,7 @@ bool NVDADisplayFramebuffer::start(IOService *provider) {
 }
 
 void NVDADisplayFramebuffer::stopControllers() {
+    _head.drainCursorWorker();
     NVHeadTeardownHandles td {};
     {
         auto refreshGuard = _topology.serializeRefresh();
@@ -644,8 +645,7 @@ IOReturn NVDADisplayFramebuffer::setCursorImage(void *cursorImage) {
 }
 
 IOReturn NVDADisplayFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {
-    NVScopedLock guard(_fbLock);
-    return _stopping ? kIOReturnNotReady : _head.setCursorState(x, y, visible);
+    return _head.setCursorState(x, y, visible);
 }
 
 IOReturn NVDADisplayFramebuffer::registerForInterruptType(

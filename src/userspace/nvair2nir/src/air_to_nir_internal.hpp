@@ -177,6 +177,34 @@ struct AirToNirConverter {
 
     std::unordered_map<uint32_t, nir_def *> ssa_map;
 
+    struct InvTrigOrigin {
+        enum Kind : uint8_t { Acos = 0, Asin = 1, Atan2 = 2 } kind = Acos;
+        nir_block *def_block = nullptr;
+        nir_def *a = nullptr;
+        nir_def *b = nullptr;
+    };
+    std::unordered_map<nir_def *, InvTrigOrigin> inv_trig_origins;
+    struct InvTrigScKey {
+        nir_def *base;
+        int k;
+        bool operator==(const InvTrigScKey &o) const { return base == o.base && k == o.k; }
+    };
+    struct InvTrigScKeyHash {
+        size_t operator()(const InvTrigScKey &x) const {
+            return std::hash<const void *>()(x.base) ^ (static_cast<size_t>(x.k) * 0x9e3779b9u);
+        }
+    };
+    std::unordered_map<InvTrigScKey, std::pair<nir_def *, nir_def *>, InvTrigScKeyHash> inv_trig_sc_cache;
+    std::unordered_map<nir_variable *, std::pair<nir_block *, nir_def *>> local_var_last_def;
+
+    struct SharedMatrixTile {
+        nir_def *base;
+        uint32_t row_bytes;
+        nir_def *left[4] {};
+        nir_def *right[8] {};
+    };
+    std::unordered_map<nir_def *, SharedMatrixTile> shared_matrix_tiles;
+
     std::unordered_map<uint32_t, AggValue> agg_map;
 
     std::unordered_map<uint32_t, nir_variable *> cross_vars;
@@ -196,6 +224,8 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, const AirInst *> def_inst_map;
 
     std::unordered_set<uint32_t> readonly_ptrs;
+
+    nir_if *last_load_guard = nullptr;
 
     struct HwCbufPtr {
         uint8_t bank = 0;
@@ -363,6 +393,8 @@ struct AirToNirConverter {
 
     std::unordered_map<uint32_t, uint32_t> const_global_rodata_offsets;
 
+    std::unordered_set<uint32_t> const_global_force_rodata;
+
     std::vector<uint8_t> *rodata_pool = nullptr;
 
     struct ConstGlobalPtr {
@@ -435,11 +467,15 @@ struct AirToNirConverter {
 
     void init_and_eval_const_globals();
     bool is_const_global_temp(uint32_t gid) const {
+        if (const_global_force_rodata.count(gid)) {
+            return false;
+        }
         auto git = const_global_bytes.find(gid);
         return git != const_global_bytes.end() && git->second.size() <= 64u;
     }
 
     nir_def *ensure_const_global_backing(uint32_t gid, bool &out_is_temp_var);
+    nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr, nir_variable *&lut);
     nir_def *load_from_const_temp_var(
         nir_variable *var, nir_def *byte_off, unsigned comps, unsigned bits, uint32_t align);
     bool decode_const_gep(const AirValue &v, uint32_t &out_base_vid, uint64_t &out_byte_off) const;
@@ -541,6 +577,11 @@ struct AirToNirConverter {
         auto vit = cross_vars.find(vid);
         if (vit != cross_vars.end()) {
             store_var_typed(&b, vit->second, def);
+            if (def && def->bit_size == 32u && def->num_components == 1u) {
+                local_var_last_def[vit->second] = {nir_cursor_current_block(b.cursor), def};
+            } else {
+                local_var_last_def.erase(vit->second);
+            }
         } else {
             ssa_map[vid] = def;
         }
@@ -603,6 +644,8 @@ struct AirToNirConverter {
         uint32_t arg_vid = kInvalidId;
         uint32_t slot = 0;
         uint64_t max_end = 0;
+        bool is_device_ro = false;
+        bool has_dynamic_offset = false;
         bool disqualified = false;
     };
 
@@ -621,38 +664,30 @@ struct AirToNirConverter {
     void populate_entry_args();
     nir_variable *get_or_create_output_var(uint32_t out_idx, uint32_t val_ty);
     void emit_return_outputs(const AirInst &inst);
-    static bool strict_gfx_fp_enabled() {
-        static const bool sStrict = []() {
-            const char *e = std::getenv("NVMTL_STRICT_GFX_FP");
-            return e && e[0] == '1';
-        }();
-        return sStrict;
-    }
     uint32_t air_fmf_to_nir_fp_ctrl(uint32_t fmf) const {
+        // Preserve NaN semantics on graphics stages (e.g. Liquid Glass SDF clamps/comparisons)
+        // while letting fast-math compute kernels benefit from full algebraic simplification.
+        const bool preserve_nan_fast = (!nir || nir->info.stage != MESA_SHADER_COMPUTE);
         if ((fmf & 0x01u) != 0u) {
-            return nir_fp_fast_math;
+            return preserve_nan_fast ? (nir_fp_fast_math | nir_fp_preserve_nan) : nir_fp_fast_math;
         }
-        uint32_t ctrl = 0u;
+        uint32_t ctrl = preserve_nan_fast ? nir_fp_preserve_nan : nir_fp_fast_math;
+        if ((fmf & 0x02u) == 0u)
+            ctrl |= nir_fp_preserve_nan;
         if ((fmf & 0x08u) == 0u)
             ctrl |= nir_fp_preserve_signed_zero;
         if ((fmf & 0x04u) == 0u)
             ctrl |= nir_fp_preserve_inf;
-        if ((fmf & 0x02u) == 0u)
-            ctrl |= nir_fp_preserve_nan;
-        // WebGL/ANGLE compiles fragment/vertex shaders with fastMathEnabled=NO solely to keep
-        // NaN/Inf checks intact; GLSL ES & Metal allow FFMA contraction and safe algebraic folding
-        // on graphics stages unless explicit precise or NVMTL_STRICT_GFX_FP=1.
-        const bool gfx_stage =
-            !strict_gfx_fp_enabled() && b.shader &&
-            (b.shader->info.stage == MESA_SHADER_FRAGMENT || b.shader->info.stage == MESA_SHADER_VERTEX);
-        if ((fmf & 0x20u) == 0u && !gfx_stage)
-            ctrl |= nir_fp_no_contract | nir_fp_no_transform;
-        if ((fmf & 0x80u) == 0u) {
-            ctrl |= nir_fp_no_reassoc;
-            if (!gfx_stage)
-                ctrl |= nir_fp_no_transform;
+        // Allow FFMA contraction on graphics shaders (important for ANGLE WebGL / MoltenVK
+        // fragment math where AIR fast-math flags are 0) while preserving NaN/Inf/reassoc guards.
+        if ((fmf & 0x20u) == 0u) {
+            if (!preserve_nan_fast)
+                ctrl |= nir_fp_no_contract;
+            ctrl |= nir_fp_no_transform;
         }
-        if ((fmf & 0x10u) == 0u && !gfx_stage)
+        if ((fmf & 0x80u) == 0u)
+            ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
+        if ((fmf & 0x10u) == 0u)
             ctrl |= nir_fp_no_transform;
         return ctrl;
     }
@@ -687,6 +722,7 @@ struct AirToNirConverter {
     bool try_lower_indirect_call(const AirInst &inst);
     bool try_inline_module_call(const AirInst &inst, const std::string &cname);
     void lower_simdgroup_matrix_call(const AirInst &inst, const std::string &cname);
+    void lower_memory_call(const AirInst &inst, bool fill, bool move);
     nir_def *dispatch_size();
     nir_def *group_position();
     nir_def *global_position();
