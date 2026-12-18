@@ -1,4 +1,4 @@
-From d9bacea9516febc177b8eb450d894ef156054af8 Mon Sep 17 00:00:00 2001
+From 5385fb635f43d464bcb8c2b20c6e0a4e04e5853d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:16 +0700
 Subject: [PATCH 7/7] nak: add NIR math, scratch-array, and compute lowering
@@ -20,11 +20,11 @@ Subject: [PATCH 7/7] nak: add NIR math, scratch-array, and compute lowering
 
 Base Mesa commit: 237a6ae3ac5b6217c9011d62b8f04e042ec51674
 ---
- src/nouveau/compiler/nak_nir.c | 1300 ++++++++++++++++++++++++++++++++
- 1 file changed, 1300 insertions(+)
+ src/nouveau/compiler/nak_nir.c | 1324 ++++++++++++++++++++++++++++++++
+ 1 file changed, 1324 insertions(+)
 
 diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
-index bd92b00..de99218 100644
+index bd92b00..8d3bf88 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
 @@ -6,10 +6,15 @@
@@ -43,7 +43,7 @@ index bd92b00..de99218 100644
  #define _OPT(pass_macro, ...) ({                         \
     bool this_progress = false;                           \
     pass_macro(this_progress, ##__VA_ARGS__);             \
-@@ -155,6 +160,255 @@ phi_vectorize_cb(const nir_instr *instr, const void *data)
+@@ -155,6 +160,258 @@ phi_vectorize_cb(const nir_instr *instr, const void *data)
     return 1;
  }
  
@@ -73,6 +73,8 @@ index bd92b00..de99218 100644
 +   b->cursor = nir_before_instr(instr);
 +   nir_instr *upi = nir_def_instr(alu->src[0].src.ssa);
 +   nir_alu_instr *up = upi->type == nir_instr_type_alu ? nir_instr_as_alu(upi) : NULL;
++   const uint32_t saved_fp_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
 +   nir_def *f;
 +   if (bs == 8 && up && up->op == nir_op_unpack_32_4x8) {
 +      nir_def *word = nir_ssa_for_alu_src(b, up, 0);
@@ -87,6 +89,7 @@ index bd92b00..de99218 100644
 +      nir_def *x = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
 +      f = nir_fadd_imm(b, nir_ior_imm(b, x, 0x4B000000), -8388608.0);
 +   }
++   b->fp_math_ctrl = saved_fp_ctrl;
 +   nir_def_replace(&alu->def, f);
 +   return true;
 +}
@@ -299,7 +302,7 @@ index bd92b00..de99218 100644
  void
  nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
  {
-@@ -209,8 +463,18 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+@@ -209,8 +466,18 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
        };
        LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
                                &peephole_select_options);
@@ -318,7 +321,7 @@ index bd92b00..de99218 100644
        LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
        LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
        LOOP_OPT(nir, nir_opt_constant_folding);
-@@ -369,6 +633,204 @@ lower_bit_size_cb(const nir_instr *instr, void *data)
+@@ -369,6 +636,206 @@ lower_bit_size_cb(const nir_instr *instr, void *data)
     }
  }
  
@@ -450,6 +453,7 @@ index bd92b00..de99218 100644
 +
 +   bool progress = false;
 +   nir_foreach_function_impl(impl, shader) {
++      bool impl_removed = false;
 +      nir_foreach_block(block, impl) {
 +         nir_foreach_instr_safe(instr, block) {
 +            if (instr->type != nir_instr_type_deref)
@@ -457,7 +461,7 @@ index bd92b00..de99218 100644
 +
 +            nir_deref_instr *deref = nir_instr_as_deref(instr);
 +            if (nir_deref_instr_remove_if_unused(deref)) {
-+               progress = true;
++               impl_removed = true;
 +               continue;
 +            }
 +
@@ -472,6 +476,7 @@ index bd92b00..de99218 100644
 +               _mesa_set_remove(set, entry);
 +         }
 +      }
++      progress |= nir_progress(impl_removed, impl, nir_metadata_control_flow);
 +   }
 +
 +   set_foreach(set, entry) {
@@ -523,7 +528,7 @@ index bd92b00..de99218 100644
  void
  nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
  {
-@@ -402,6 +864,13 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
+@@ -402,6 +869,13 @@ nak_preprocess_nir(nir_shader *nir, const struct nak_compiler *nak)
  
     OPT(nir, nir_split_struct_vars, nir_var_function_temp);
  
@@ -537,7 +542,7 @@ index bd92b00..de99218 100644
     nak_optimize_nir(nir, nak);
  
     OPT(nir, nir_opt_barrier_modes);
-@@ -1629,6 +2098,797 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
+@@ -1629,6 +2103,815 @@ nak_lower_nir_before_linking(nir_shader *nir, const struct nak_compiler *nak)
     }
  }
  
@@ -977,10 +982,10 @@ index bd92b00..de99218 100644
 +   if (ci->type != nir_instr_type_alu || ci->block != a)
 +      return false;
 +   nir_alu_instr *cmp = nir_instr_as_alu(ci);
-+   if (cmp->def.num_components != 1 || cmp->src[0].swizzle[0] != 0 || cmp->src[1].swizzle[0] != 0)
-+      return false;
 +   nir_op op = brk_then ? cmp->op : nak_cg_punroll_invert(cmp->op);
 +   if (op != nir_op_ieq && op != nir_op_ige && op != nir_op_uge)
++      return false;
++   if (cmp->def.num_components != 1 || cmp->src[0].swizzle[0] != 0 || cmp->src[1].swizzle[0] != 0)
 +      return false;
 +
 +   unsigned d = 0, step = 1;
@@ -1270,10 +1275,13 @@ index bd92b00..de99218 100644
 +{
 +   if (intr->intrinsic != nir_intrinsic_load_global_nv)
 +      return false;
++   if (intr->def.bit_size < 8u)
++      return false;
 +   const unsigned comp_bytes = intr->def.bit_size / 8u;
 +   const unsigned bytes = comp_bytes * intr->def.num_components;
 +   const unsigned align = nir_intrinsic_align(intr);
-+   if (bytes <= align && bytes <= 16u && util_is_power_of_two_nonzero(bytes))
++   if (bytes == 0u || bytes > NIR_MAX_VEC_COMPONENTS * 8u ||
++       (bytes <= align && bytes <= 16u && util_is_power_of_two_nonzero(bytes)))
 +      return false;
 +
 +   b->cursor = nir_before_instr(&intr->instr);
@@ -1289,10 +1297,16 @@ index bd92b00..de99218 100644
 +      nir_intrinsic_set_align_mul(ilo, 8u);
 +      nir_intrinsic_set_align_offset(ilo, 0u);
 +
-+      nir_def *hi = nir_load_global_nv(b, 2, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa);
++      nir_def *hi_addr = intr->src[0].ssa;
++      int hi_base = base;
++      if (nir_intrinsic_has_base(intr) && base >= -0x800000 && base <= 0x7fffff - 8)
++         hi_base = base + 8;
++      else
++         hi_addr = nir_iadd_imm(b, hi_addr, 8);
++      nir_def *hi = nir_load_global_nv(b, 2, 32, hi_addr, intr->src[1].ssa, intr->src[2].ssa);
 +      nir_intrinsic_instr *ihi = nir_def_as_intrinsic(hi);
 +      if (nir_intrinsic_has_base(ihi))
-+         nir_intrinsic_set_base(ihi, base + 8);
++         nir_intrinsic_set_base(ihi, hi_base);
 +      nir_intrinsic_set_access(ihi, nir_intrinsic_access(intr));
 +      nir_intrinsic_set_align_mul(ihi, 8u);
 +      nir_intrinsic_set_align_offset(ihi, 0u);
@@ -1311,11 +1325,20 @@ index bd92b00..de99218 100644
 +   const unsigned piece_count = bytes / piece_bytes;
 +   nir_def *pieces[NIR_MAX_VEC_COMPONENTS * 8];
 +   for (unsigned i = 0; i < piece_count; i++) {
-+      nir_def *v = nir_load_global_nv(b, 1, piece_bytes * 8u, intr->src[0].ssa, intr->src[1].ssa,
++      const unsigned delta = i * piece_bytes;
++      nir_def *piece_addr = intr->src[0].ssa;
++      int piece_base = base;
++      if (delta != 0u) {
++         if (nir_intrinsic_has_base(intr) && base >= -0x800000 && base <= 0x7fffff - (int)delta)
++            piece_base = base + (int)delta;
++         else
++            piece_addr = nir_iadd_imm(b, piece_addr, (int64_t)delta);
++      }
++      nir_def *v = nir_load_global_nv(b, 1, piece_bytes * 8u, piece_addr, intr->src[1].ssa,
 +                                      intr->src[2].ssa);
 +      nir_intrinsic_instr *one = nir_def_as_intrinsic(v);
 +      if (nir_intrinsic_has_base(one))
-+         nir_intrinsic_set_base(one, base + (int)(i * piece_bytes));
++         nir_intrinsic_set_base(one, piece_base);
 +      nir_intrinsic_set_access(one, nir_intrinsic_access(intr));
 +      nir_intrinsic_set_align_mul(one, piece_bytes);
 +      nir_intrinsic_set_align_offset(one, 0u);
@@ -1335,7 +1358,7 @@ index bd92b00..de99218 100644
  void
  nak_postprocess_nir(nir_shader *nir,
                      const struct nak_compiler *nak,
-@@ -1645,6 +2905,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1645,6 +2928,9 @@ nak_postprocess_nir(nir_shader *nir,
  
     nak_optimize_nir(nir, nak);
  
@@ -1345,11 +1368,11 @@ index bd92b00..de99218 100644
     const nir_lower_subgroups_options subgroups_options = {
        .subgroup_size = NAK_SUBGROUP_SIZE,
        .ballot_bit_size = 32,
-@@ -1692,6 +2955,12 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1692,6 +2978,12 @@ nak_postprocess_nir(nir_shader *nir,
     vectorize_opts.robust_modes = robust2_modes;
     OPT(nir, nir_opt_load_store_vectorize, &vectorize_opts);
  
-+   if (OPT(nir, nak_cg_predload)) {
++   if (nak->sm >= 73 && OPT(nir, nak_cg_predload)) {
 +      nak_optimize_nir(nir, nak);
 +      if (OPT(nir, nak_cg_punroll))
 +         nak_optimize_nir(nir, nak);
@@ -1358,7 +1381,15 @@ index bd92b00..de99218 100644
     nir_lower_mem_access_bit_sizes_options mem_bit_size_options = {
        .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_generic |
                 nir_var_mem_task_payload,
-@@ -1791,6 +3060,15 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1699,6 +2991,7 @@ nak_postprocess_nir(nir_shader *nir,
+                                                              : nak_mem_access_size_align,
+    };
+    OPT(nir, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
++   OPT(nir, nak_nir_split_wide_global_loads);
+    OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
+ 
+    OPT(nir, nir_opt_combine_barriers, NULL, NULL);
+@@ -1791,8 +3084,20 @@ nak_postprocess_nir(nir_shader *nir,
        UNREACHABLE("Unsupported shader stage");
     }
  
@@ -1369,12 +1400,17 @@ index bd92b00..de99218 100644
 +      .callback = mesa_shader_stage_is_mesh(nir->info.stage) ? nak_mesh_mem_access_size_align
 +                                                             : nak_mem_access_size_align,
 +   };
-+   OPT(nir, nir_lower_mem_access_bit_sizes, &late_split_options);
++   bool late_split = OPT(nir, nir_lower_mem_access_bit_sizes, &late_split_options);
 +
     if (OPT(nir, nak_nir_lower_load_store, nak))
        OPT(nir, nir_opt_constant_folding);
++   late_split |= OPT(nir, nak_nir_split_wide_global_loads);
++   if (late_split)
++      OPT(nir, nir_lower_bit_size, lower_bit_size_cb, (void *)nak);
  
-@@ -1820,8 +3098,24 @@ nak_postprocess_nir(nir_shader *nir,
+    struct nir_opt_offsets_options nak_offset_options = {
+       .max_offset_cb = nak_nir_max_imm_offset,
+@@ -1820,8 +3125,24 @@ nak_postprocess_nir(nir_shader *nir,
        OPT(nir, nir_normalize_sin_cos);
  
     OPT(nir, nir_opt_fp_math_ctrl);
@@ -1399,17 +1435,7 @@ index bd92b00..de99218 100644
     do {
        progress = false;
        OPT(nir, nir_opt_algebraic_late);
-@@ -1862,6 +3156,9 @@ nak_postprocess_nir(nir_shader *nir,
-    if (OPT(nir, nak_nir_rematerialize_load_const))
-       OPT(nir, nir_opt_dce);
- 
-+   /* Final legalization for predicated load_global_nv wider than its alignment or non-pow2 (e.g. vec3). */
-+   OPT(nir, nak_nir_split_wide_global_loads);
-+
-    OPT(nir, nir_convert_to_lcssa, false, false);
- 
-    if (nak->sm >= 73) {
-@@ -1872,6 +3169,9 @@ nak_postprocess_nir(nir_shader *nir,
+@@ -1872,6 +3193,9 @@ nak_postprocess_nir(nir_shader *nir,
        }
     }
  

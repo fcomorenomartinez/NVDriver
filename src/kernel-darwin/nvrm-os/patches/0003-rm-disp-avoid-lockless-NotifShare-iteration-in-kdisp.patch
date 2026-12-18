@@ -1,4 +1,4 @@
-From a40ef2ab1465bcb7730fc8120a6bdf30c6966e54 Mon Sep 17 00:00:00 2001
+From c1c28c76cff83d7e7da10f6de4b5206ea24484b4 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 01:03:22 +0700
 Subject: [PATCH 3/5] rm: disp: avoid lockless NotifShare iteration in
@@ -12,11 +12,11 @@ Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
 ---
  src/nvidia/inc/kernel/gpu/disp/kern_disp.h    |   7 +
  src/nvidia/inc/kernel/rmapi/event_api.h       |  15 ++
- src/nvidia/src/kernel/gpu/disp/disp_objs.c    |  51 ++++-
+ src/nvidia/src/kernel/gpu/disp/disp_objs.c    |  50 ++++-
  src/nvidia/src/kernel/gpu/disp/kern_disp.c    | 211 +++++++++++++++---
  src/nvidia/src/kernel/rmapi/event_api.c       |  93 ++++++--
  .../src/kernel/rmapi/event_notification.c     |  87 +++++++-
- 6 files changed, 412 insertions(+), 52 deletions(-)
+ 6 files changed, 411 insertions(+), 52 deletions(-)
 
 diff --git a/src/nvidia/inc/kernel/gpu/disp/kern_disp.h b/src/nvidia/inc/kernel/gpu/disp/kern_disp.h
 index 25be380..5401b97 100644
@@ -57,7 +57,7 @@ index 4633771..41d4cc7 100644
 +void eventNotificationDestroy(PEVENTNOTIFICATION pEvent);
 +
 diff --git a/src/nvidia/src/kernel/gpu/disp/disp_objs.c b/src/nvidia/src/kernel/gpu/disp/disp_objs.c
-index c55a8f6..2a08310 100644
+index c55a8f6..0c3f244 100644
 --- a/src/nvidia/src/kernel/gpu/disp/disp_objs.c
 +++ b/src/nvidia/src/kernel/gpu/disp/disp_objs.c
 @@ -118,6 +118,12 @@ dispapiDestruct_IMPL
@@ -111,21 +111,20 @@ index c55a8f6..2a08310 100644
      return rmStatus;
  }
  
-@@ -619,6 +656,13 @@ dispapiCtrlCmdEventSetNotification_IMPL
+@@ -619,6 +656,12 @@ dispapiCtrlCmdEventSetNotification_IMPL
  
      pNotifyActions = pDisplayApi->pNotifyActions[pSetEventParams->subDeviceInstance];
  
-+    KernelDisplay *pKernelDisplay = (dynamicCast(pDisplayApi, NvDispApi) != NULL && pGpu != NULL)
-+                                    ? GPU_GET_KERNEL_DISPLAY(pGpu) : NULL;
-+    if (pKernelDisplay != NULL)
++    NvDispApi *pNvDispApi = dynamicCast(pDisplayApi, NvDispApi);
++    if ((pNvDispApi != NULL) && (pDisplayApi->pGpuGrp != NULL))
 +    {
-+        kdispAcquireLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++        kdispLockLowLatencyForGpuGrp(pDisplayApi->pGpuGrp);
 +    }
 +
      switch (pSetEventParams->action)
      {
          case NV0073_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE:
-@@ -636,7 +680,7 @@ dispapiCtrlCmdEventSetNotification_IMPL
+@@ -636,7 +679,7 @@ dispapiCtrlCmdEventSetNotification_IMPL
                                                        pSetEventParams->hEvent,
                                                        pSetEventParams->subDeviceInstance);
              if (status != NV_OK)
@@ -134,27 +133,27 @@ index c55a8f6..2a08310 100644
  
              pNotifyActions[pSetEventParams->event] = pSetEventParams->action;
              break;
-@@ -654,6 +698,11 @@ dispapiCtrlCmdEventSetNotification_IMPL
+@@ -654,6 +697,11 @@ dispapiCtrlCmdEventSetNotification_IMPL
          }
      }
  
-+    if (pKernelDisplay != NULL)
++    if ((pNvDispApi != NULL) && (pDisplayApi->pGpuGrp != NULL))
 +    {
-+        kdispReleaseLowLatencyLock(&pKernelDisplay->lowLatencyLock);
++        kdispUnlockLowLatencyForGpuGrp(pDisplayApi->pGpuGrp);
 +    }
 +
      return status;
  }
  
 diff --git a/src/nvidia/src/kernel/gpu/disp/kern_disp.c b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
-index 88de10d..5d8f6a3 100644
+index 88de10d..1177e29 100644
 --- a/src/nvidia/src/kernel/gpu/disp/kern_disp.c
 +++ b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
 @@ -180,12 +180,178 @@ kdispConstructEngine_IMPL(OBJGPU        *pGpu,
      return status;
  }
  
-+#define KDISP_MAX_NVDISP_PER_GPU 16
++#define KDISP_MAX_NVDISP_PER_GPU 64
 +static NvDispApi *g_kdispNvDispApis[NV_MAX_DEVICES][KDISP_MAX_NVDISP_PER_GPU];
 +
 +NV_STATUS

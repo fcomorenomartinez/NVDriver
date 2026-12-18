@@ -43,7 +43,7 @@ namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
 static constexpr uint32_t kCacheFormatVersion = 45u;
-static constexpr uint32_t kDiskCacheVersion = 113u;
+static constexpr uint32_t kDiskCacheVersion = 114u;
 
 #ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
@@ -536,6 +536,41 @@ void compute_compile_cache_key(uint8_t sm,
         static const uint8_t kHcdTag[4] {'H', 'C', 'D', 1u};
         sha256_update(ctx, kHcdTag, sizeof(kHcdTag));
         sha256_update(ctx, hcd, strlen(hcd));
+    }
+    static constexpr const char *kNakPatchEnvVars[] {
+        "NVK_STRONG_GLOBAL_LOADS",
+        "NVMTL_NAK_STRONG_STORES",
+        "NVMTL_NAK_NO_PREPASS",
+        "NVMTL_NAK_PREPASS_PICK",
+        "NVMTL_NAK_NOIMMCSE",
+        "NVMTL_NAK_NOIMMHOIST",
+        "NVMTL_NAK_LOOPCONT",
+        "NVMTL_NAK_NO_PIN_WHOLE",
+        "NVMTL_NAK_PIN_WHOLE_MIN",
+        "NAK_NO_PIN_ADDR",
+        "NVMTL_NAK_NO_PEEP",
+        "NVMTL_NAK_NO_U2FMAGIC",
+        "NAK_NO_OPT_FPOW",
+        "NVMTL_NAK_ARR_SCRATCH",
+        "NVMTL_NAK_NO_SINKINC",
+        "NVMTL_NAK_NO_LDSINK",
+        "NVMTL_NAK_NO_PUNROLL",
+        "NVMTL_NAK_NO_PUNROLL2",
+        "NVMTL_NAK_NO_PREDLOAD",
+        "NVMTL_NAK_PREDLOAD_MAX",
+        "NAK_NO_LICM",
+    };
+    for (const char *name : kNakPatchEnvVars) {
+        if (const char *val = std::getenv(name); val && *val) {
+            static const uint8_t kNakEnvTag[4] {'N', 'E', 'N', 'V'};
+            const uint32_t nlen = static_cast<uint32_t>(strlen(name));
+            const uint32_t vlen = static_cast<uint32_t>(strlen(val));
+            sha256_update(ctx, kNakEnvTag, sizeof(kNakEnvTag));
+            sha256_update(ctx, &nlen, sizeof(nlen));
+            sha256_update(ctx, name, nlen);
+            sha256_update(ctx, &vlen, sizeof(vlen));
+            sha256_update(ctx, val, vlen);
+        }
     }
     sha256_final(ctx, out_key);
 }

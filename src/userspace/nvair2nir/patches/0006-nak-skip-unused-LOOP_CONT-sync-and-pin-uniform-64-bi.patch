@@ -1,4 +1,4 @@
-From 9e7ea7821a1897125c3bdf7aada44a010afd3f48 Mon Sep 17 00:00:00 2001
+From 38cdb3da9593f0c6b817d646571ed7148d3c7dcf Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Anh=20T=C3=A0i?= <263092882+xnpty@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 06:45:15 +0700
 Subject: [PATCH 6/7] nak: skip unused LOOP_CONT sync and pin uniform 64-bit
@@ -71,7 +71,7 @@ index 078ed9d..0952666 100644
  
           lower_cf_list(b, esc_reg, &cont_scope, &loop->body);
 diff --git a/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c b/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
-index cbba65c..b1b8717 100644
+index cbba65c..92345af 100644
 --- a/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
 +++ b/src/nouveau/compiler/nak_nir_lower_non_uniform_ldcx.c
 @@ -7,6 +7,9 @@
@@ -288,7 +288,7 @@ index cbba65c..b1b8717 100644
 +         b->cursor = nir_before_instr(&intr->instr);
 +         nir_def *addr = nir_ssa_for_alu_src(b, iadd, div_idx);
 +         nir_alu_instr *u2u64 = nir_def_as_alu_or_null(addr);
-+         if (u2u64 && u2u64->op == nir_op_u2u64)
++         if (u2u64 && u2u64->op == nir_op_u2u64 && nir_src_bit_size(u2u64->src[0].src) == 32)
 +            addr = nir_ssa_for_alu_src(b, u2u64, 0);
 +
 +         nir_src_rewrite(pin_addr_offset_src(intr), addr);
