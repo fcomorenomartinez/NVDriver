@@ -1260,7 +1260,7 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
                 NVMTLTexture *root = nvTex.rootTexture;
                 const bool hasSubRect = (root && root.subRectShadowTex != nil);
                 if (hasSubRect) {
-                    [cmdBuf retainDriverObject:root.subRectShadowTex];
+                    [cmdBuf retainDriverObject:root];
                     if (ioShadowTexRefs) {
                         if (!*ioShadowTexRefs) {
                             *ioShadowTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
@@ -1350,7 +1350,7 @@ static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
                 }
             } else if (outShadowOps && nvTex.rootTexture.subRectShadowTex) {
                 NVMTLTexture *root = nvTex.rootTexture;
-                [cmdBuf retainDriverObject:root.subRectShadowTex];
+                [cmdBuf retainDriverObject:root];
                 if (ioShadowTexRefs) {
                     if (!*ioShadowTexRefs) {
                         *ioShadowTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
@@ -1829,6 +1829,8 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     uint8_t _fsAliasSubRectAttach[NV_ROOT_CBUF_MAX_TEXTURES];
     uint8_t _vsAliasSubRectAttach[NV_ROOT_CBUF_MAX_TEXTURES];
     bool _detHasStorageWrite;
+    bool _detUsedComputeEngine;
+    bool _detInvalidateRtSnapshots;
     bool _hasDrawnAny;
     uint8_t _colorSnapDirtyMask;
     uint8_t _colorShadowDirtyMask;
@@ -2044,6 +2046,8 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
     memset(_fsAliasSubRectAttach, 0xff, sizeof(_fsAliasSubRectAttach));
     memset(_vsAliasSubRectAttach, 0xff, sizeof(_vsAliasSubRectAttach));
     _detHasStorageWrite = false;
+    _detUsedComputeEngine = false;
+    _detInvalidateRtSnapshots = false;
     _hasDrawnAny = false;
     _colorSnapDirtyMask = 0u;
     _colorShadowDirtyMask = 0u;
@@ -2545,9 +2549,9 @@ static NVMTLCbufBinding resolveHwCbuf(const NVMTLDeviceInfo *hwInfo,
             [self markSubRectSynced:root seed:(root.surfaceRef ? IOSurfaceGetSeed(root.surfaceRef) : 0u)];
         }
         if (!_isDetached && _cmdBuf) {
-            [_cmdBuf retainDriverObject:root.subRectShadowTex];
+            [_cmdBuf retainDriverObject:root];
         } else {
-            [self trackRes:root.subRectShadowTex access:kNVMTLResAccessReadWrite];
+            [self trackRes:root access:kNVMTLResAccessReadWrite];
         }
         if (!_shadowTexRefs) {
             _shadowTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
@@ -3430,6 +3434,14 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
     _detachedMerged = YES;
     if (_detHasStorageWrite) {
         [commandBuffer markRenderStorageWrite];
+    }
+    if (_detUsedComputeEngine) {
+        [commandBuffer markUsedComputeEngine];
+        [commandBuffer flushPendingRenderBarrierIfNeeded];
+        [commandBuffer markPendingRenderHazardUnknown];
+    }
+    if (_detInvalidateRtSnapshots) {
+        [commandBuffer invalidateAllRtSnapshots];
     }
     if (_detOverflowError) {
         [commandBuffer markPushBufferError];
@@ -6963,6 +6975,10 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         [_cmdBuf markUsedComputeEngine];
         [_cmdBuf flushPendingRenderBarrierIfNeeded];
         [_cmdBuf markPendingRenderHazardUnknown];
+    } else if (_isDetached) {
+        _detHasStorageWrite = true;
+        _detUsedComputeEngine = true;
+        _detInvalidateRtSnapshots = true;
     }
     pb = [self pushBufEnsureDwords:40u];
     nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
@@ -6997,6 +7013,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if ((usage & MTLResourceUsageWrite) != 0u) {
             [_cmdBuf markRenderStorageWrite];
         }
+    } else if (_isDetached && (usage & MTLResourceUsageWrite) != 0u) {
+        _hadPassStorageWrite = true;
+        _detHasStorageWrite = true;
     }
     [self trackRes:resource access:toResAccessFromUsage(usage)];
 }
@@ -7013,6 +7032,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if ((usage & MTLResourceUsageWrite) != 0u) {
             [_cmdBuf markRenderStorageWrite];
         }
+    } else if (_isDetached && count > 0u && (usage & MTLResourceUsageWrite) != 0u) {
+        _hadPassStorageWrite = true;
+        _detHasStorageWrite = true;
     }
     const uint32_t acc = toResAccessFromUsage(usage);
     for (NSUInteger i = 0u; i < count; ++i) {
@@ -7028,6 +7050,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if ((usage & MTLResourceUsageWrite) != 0u) {
             [_cmdBuf markRenderStorageWrite];
         }
+    } else if (_isDetached && (usage & MTLResourceUsageWrite) != 0u) {
+        _hadPassStorageWrite = true;
+        _detHasStorageWrite = true;
     }
     [self trackRes:resource access:toResAccessFromUsage(usage)];
 }
@@ -7046,6 +7071,9 @@ static inline bool nvmtlSameColorTexelFormat(MTLPixelFormat a, MTLPixelFormat b)
         if ((usage & MTLResourceUsageWrite) != 0u) {
             [_cmdBuf markRenderStorageWrite];
         }
+    } else if (_isDetached && count > 0u && (usage & MTLResourceUsageWrite) != 0u) {
+        _hadPassStorageWrite = true;
+        _detHasStorageWrite = true;
     }
     const uint32_t acc = toResAccessFromUsage(usage);
     for (NSUInteger i = 0u; i < count; ++i) {
@@ -8451,7 +8479,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                 NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
                 NVMTLTexture *root = nvTex.rootTexture;
                 if (root && root.subRectShadowTex) {
-                    [_cmdBuf retainDriverObject:root.subRectShadowTex];
+                    [_cmdBuf retainDriverObject:root];
                     uint32_t curSeed = 0u;
                     // Always pull before compute access (including write-only), because a compute shader may
                     // write only a partial dirty sub-rect while endEncoding copies the entire shadow back!
@@ -9089,7 +9117,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
             NVMTLTexture *root = nvTex.rootTexture;
             if (root && root.subRectShadowTex) {
-                [_cmdBuf retainDriverObject:root.subRectShadowTex];
+                [_cmdBuf retainDriverObject:root];
                 uint32_t curSeed = 0u;
                 if (subRectIOSurfaceNeedsPull(_cmdBuf, root, &curSeed)) {
                     NVMTLPushBuf *pullPb = [_cmdBuf ensurePushSpaceDwords:96u];
@@ -9330,7 +9358,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
             NVMTLTexture *root = nvTex.rootTexture;
             if (root && root.subRectShadowTex) {
-                [_cmdBuf retainDriverObject:root.subRectShadowTex];
+                [_cmdBuf retainDriverObject:root];
                 uint32_t curSeed = 0u;
                 if (subRectIOSurfaceNeedsPull(_cmdBuf, root, &curSeed)) {
                     NVMTLPushBuf *pullPb = [_cmdBuf ensurePushSpaceDwords:96u];

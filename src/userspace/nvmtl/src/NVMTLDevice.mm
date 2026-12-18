@@ -3192,7 +3192,7 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
     if (bytes <= kTransientPoolMaxBytes - used) {
         [_freeTransientSlabs addObject:slab];
         used += bytes;
-        if (!local) {
+        if (!local || _staticBar1) {
             _transientLastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         }
     }
@@ -3207,7 +3207,7 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         [self recycleTransientSlabLocked:slab evictedOut:&evicted];
-        scheduleTrim = (!slab.isBar1Vram && _freeTransientBytes > 0u &&
+        scheduleTrim = ((_freeTransientBytes > 0u || (_staticBar1 && _freeBar1TransientBytes > 0u)) &&
                         _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u);
     }
     if (evicted) {
@@ -3226,7 +3226,8 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
         for (NVMTLBuffer *slab in slabs) {
             [self recycleTransientSlabLocked:slab evictedOut:&evicted];
         }
-        scheduleTrim = (_freeTransientBytes > 0u && _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u);
+        scheduleTrim = ((_freeTransientBytes > 0u || (_staticBar1 && _freeBar1TransientBytes > 0u)) &&
+                        _inFlightCommandBuffers.load(std::memory_order_acquire) == 0u);
     }
     if (evicted) {
         [self releaseObjectsAsync:evicted];
@@ -3244,10 +3245,11 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
                                               needRenderTarget:(BOOL)needRenderTarget {
     std::vector<NVMTLTexture *> evicted;
     NVMTLTexture *found = nil;
+    bool scheduleTrim = false;
     {
         std::lock_guard<std::mutex> lock(_copyStagingPoolLock);
         if (_pendingRecycleCount.load(std::memory_order_relaxed) != 0u) {
-            [self drainPendingRecycleTexsLocked:evicted];
+            scheduleTrim = [self drainPendingRecycleTexsLocked:evicted];
         }
         NSUInteger bestIdx = NSNotFound;
         uint64_t bestArea = UINT64_MAX;
@@ -3270,8 +3272,14 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
             found = _freeCopyStagingTexs[bestIdx];
             [_freeCopyStagingTexs removeObjectAtIndex:bestIdx];
         }
+        if (scheduleTrim && _freeCopyStagingTexs.count == 0u) {
+            scheduleTrim = false;
+        }
     }
     [self releaseEvictedTexturesAsync:evicted];
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
+    }
     return found;
 }
 
@@ -3287,10 +3295,11 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
     }
     std::vector<NVMTLTexture *> evicted;
     NVMTLTexture *found = nil;
+    bool scheduleTrim = false;
     {
         std::lock_guard<std::mutex> lock(_copyStagingPoolLock);
         if (_pendingRecycleCount.load(std::memory_order_relaxed) != 0u) {
-            [self drainPendingRecycleTexsLocked:evicted];
+            scheduleTrim = [self drainPendingRecycleTexsLocked:evicted];
         }
         for (NSUInteger i = 0u; i < _freeCopyStagingTexs.count; ++i) {
             NVMTLTexture *tex = _freeCopyStagingTexs[i];
@@ -3302,8 +3311,14 @@ static constexpr size_t kIdleStaticBar1PressureBytes = 4u * 1024u * 1024u;
                 break;
             }
         }
+        if (scheduleTrim && _freeCopyStagingTexs.count == 0u) {
+            scheduleTrim = false;
+        }
     }
     [self releaseEvictedTexturesAsync:evicted];
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
+    }
     return found;
 }
 
@@ -3361,7 +3376,7 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
     return true;
 }
 
-- (void)drainPendingRecycleTexsLocked:(std::vector<NVMTLTexture *> &)evictedOut {
+- (bool)drainPendingRecycleTexsLocked:(std::vector<NVMTLTexture *> &)evictedOut {
     const uint64_t retired = _cbRetiredSeq.load(std::memory_order_seq_cst);
     const uint64_t maxTotalBytes = copyStagingMaxBytesForDevice(_hwInfo.vram_bytes, [self vramPressureTier]);
     bool insertedAny = false;
@@ -3382,6 +3397,7 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         _copyStagingLastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     }
     _pendingRecycleCount.store(static_cast<uint32_t>(_pendingRecycleTexs.size()), std::memory_order_seq_cst);
+    return insertedAny;
 }
 
 - (nullable NVMTLTexture *)acquireExactShadowTextureWithFormat:(MTLPixelFormat)format
@@ -3391,13 +3407,14 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
                                                      needUsage:(MTLTextureUsage)needUsage {
     std::vector<NVMTLTexture *> evicted;
     NVMTLTexture *found = nil;
+    bool scheduleTrim = false;
     {
         std::lock_guard<std::mutex> lock(_copyStagingPoolLock);
         if (_copyStagingPoolClosed) {
             return nil;
         }
         if (_pendingRecycleCount.load(std::memory_order_relaxed) != 0u) {
-            [self drainPendingRecycleTexsLocked:evicted];
+            scheduleTrim = [self drainPendingRecycleTexsLocked:evicted];
         }
         for (NSUInteger i = 0u; i < _freeCopyStagingTexs.count; ++i) {
             NVMTLTexture *tex = _freeCopyStagingTexs[i];
@@ -3410,8 +3427,14 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
                 break;
             }
         }
+        if (scheduleTrim && _freeCopyStagingTexs.count == 0u) {
+            scheduleTrim = false;
+        }
     }
     [self releaseEvictedTexturesAsync:evicted];
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
+    }
     return found;
 }
 
@@ -3425,12 +3448,15 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
     // Fence recycling behind every CB submitted up to this point (no +1, so idle drops drain immediately).
     const uint64_t retireSeq = _cbSubmitSeq.load(std::memory_order_seq_cst);
     std::vector<NVMTLTexture *> evicted;
+    bool scheduleTrim = false;
     {
         std::lock_guard<std::mutex> lock(_copyStagingPoolLock);
         if (_copyStagingPoolClosed) {
             return;
         }
-        [self drainPendingRecycleTexsLocked:evicted];
+        if ([self drainPendingRecycleTexsLocked:evicted]) {
+            scheduleTrim = true;
+        }
         while (!_pendingRecycleTexs.empty() &&
                (_pendingRecycleTexs.size() >= 64u || _pendingRecycleBytes + sz > kMaxPendingRecycleBytes)) {
             NVMTLTexture *drop = _pendingRecycleTexs.front().second;
@@ -3443,9 +3469,14 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         _pendingRecycleBytes += sz;
         _pendingRecycleCount.store(static_cast<uint32_t>(_pendingRecycleTexs.size()), std::memory_order_seq_cst);
         // Dekker re-check paired with commandBufferDidCompleteWithSeq: so nothing strands when idle.
-        [self drainPendingRecycleTexsLocked:evicted];
+        if ([self drainPendingRecycleTexsLocked:evicted]) {
+            scheduleTrim = true;
+        }
     }
     [self releaseEvictedTexturesAsync:evicted];
+    if (scheduleTrim) {
+        [self scheduleIdlePoolTrim];
+    }
 }
 
 - (void)recycleCopyStagingTextures:(NSArray<NVMTLTexture *> *)textures {
@@ -3534,9 +3565,7 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
         {
             std::lock_guard<std::mutex> lock(_copyStagingPoolLock);
             if (!_copyStagingPoolClosed) {
-                const NSUInteger before = _freeCopyStagingTexs.count;
-                [self drainPendingRecycleTexsLocked:evicted];
-                if (_freeCopyStagingTexs.count > before) {
+                if ([self drainPendingRecycleTexsLocked:evicted]) {
                     scheduleTrim = true;
                 }
             }
@@ -3843,7 +3872,10 @@ static bool insertCopyStagingTexLocked(NSMutableArray<NVMTLTexture *> *pool,
     return YES;
 }
 - (BOOL)supportsResidencySets {
-    return YES;
+    if (@available(macOS 15.0, *)) {
+        return YES;
+    }
+    return NO;
 }
 - (BOOL)supportsMTL4CommandQueue {
     if (@available(macOS 26.0, *)) {

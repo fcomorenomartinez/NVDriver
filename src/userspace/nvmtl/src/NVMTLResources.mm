@@ -2275,7 +2275,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                         _baseGpuVa = shadow.textureGpuVa;
                         _layout = *shadow.hwLayout;
                         _usesLockedSurfaceAccess = false;
-                        _isVramBacked = YES;
+                        _isVramBacked = shadow.isVramBacked;
                         _isCompressedVram = shadow.isCompressedVram;
                         _subRectShadowSynced = NO;
                         _subRectLastSeed = 0u;
@@ -3462,6 +3462,10 @@ static uint64_t stripSrgbPixelFormatRes(MTLPixelFormat fmt) {
 #if defined(__MAC_26_0)
 - (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
     API_AVAILABLE(macos(26.0)) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
     if (!descriptor) {
         return nil;
     }

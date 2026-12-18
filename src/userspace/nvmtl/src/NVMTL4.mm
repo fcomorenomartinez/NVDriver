@@ -41,6 +41,21 @@
 // MARK: - MTLTensor Helpers & NVMTLTensor
 // ============================================================================
 
+static NSErrorDomain nvmtlTensorErrorDomain(void) {
+    return (&MTLTensorDomain != nullptr && MTLTensorDomain) ? MTLTensorDomain : @"NVMTLDriver";
+}
+
+static NSErrorDomain nvmtl4CommandQueueErrorDomain(void) {
+    return (&MTL4CommandQueueErrorDomain != nullptr && MTL4CommandQueueErrorDomain) ? MTL4CommandQueueErrorDomain
+                                                                                    : @"NVMTLDriver";
+}
+
+static NSError *nvmtlMacOS26RequiredError(void) {
+    return [NSError errorWithDomain:@"NVMTLDriver"
+                               code:45
+                           userInfo:@{NSLocalizedDescriptionKey : @"Requires macOS 26.0 or later"}];
+}
+
 static size_t tensorElementBits(MTLTensorDataType dt) {
     switch (dt) {
     case MTLTensorDataTypeFloat32:
@@ -210,7 +225,7 @@ API_AVAILABLE(macos(26.0))
                                   error:(NSError *_Nullable *_Nullable)error {
     if (!device || !buffer || !descriptor) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Invalid tensor arguments"}];
         }
@@ -223,7 +238,7 @@ API_AVAILABLE(macos(26.0))
     size_t elemBits = 0u;
     if (!computeTensorLayout(descriptor, rank, dims, strides, totalBytes, elemBits)) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Invalid MTLTensorDescriptor layout"}];
         }
@@ -231,7 +246,7 @@ API_AVAILABLE(macos(26.0))
     }
     if (offset > buffer.length || totalBytes > (buffer.length - offset)) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Tensor exceeds backing buffer length"}];
         }
@@ -3425,7 +3440,7 @@ API_AVAILABLE(macos(26.0))
     id unwrappedQ = nvmtlUnwrapProxy(q);
     if (!unwrappedQ || ![unwrappedQ isKindOfClass:[NVMTLCommandQueue class]]) {
         if (error) {
-            *error = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+            *error = [NSError errorWithDomain:nvmtl4CommandQueueErrorDomain()
                                          code:MTL4CommandQueueErrorInternal
                                      userInfo:@{NSLocalizedDescriptionKey : @"Failed to create backing NVMTLCommandQueue"}];
         }
@@ -3497,7 +3512,7 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     if (!unwrappedCb || ![unwrappedCb isKindOfClass:[NVMTLCommandBuffer class]]) {
         if (feedbackDispatch) {
             dispatch_queue_t fq = _feedbackQueue;
-            NSError *allocErr = [NSError errorWithDomain:MTL4CommandQueueErrorDomain
+            NSError *allocErr = [NSError errorWithDomain:nvmtl4CommandQueueErrorDomain()
                                                     code:MTL4CommandQueueErrorInternal
                                                 userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate backing NVMTLCommandBuffer"}];
             NVMTL4CommitFeedback *fb = [[NVMTL4CommitFeedback alloc] initWithGPUStartTime:0.0 gpuEndTime:0.0 error:allocErr];
@@ -3663,6 +3678,10 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
 // ============================================================================
 
 MTLSizeAndAlign NVMTLTensorSizeAndAlign(NVMTLDevice *device, MTLTensorDescriptor *descriptor) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return MTLSizeAndAlign {0u, 256u};
+    }
     (void)device;
     NSUInteger rank = 0u;
     NSInteger dims[MTL_TENSOR_MAX_RANK] {};
@@ -3679,9 +3698,16 @@ MTLSizeAndAlign NVMTLTensorSizeAndAlign(NVMTLDevice *device, MTLTensorDescriptor
 id<MTLTensor> _Nullable NVMTLCreateTensorFromDevice(NVMTLDevice *device,
                                                     MTLTensorDescriptor *descriptor,
                                                     NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     if (!device || !descriptor) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Invalid tensor descriptor"}];
         }
@@ -3690,7 +3716,7 @@ id<MTLTensor> _Nullable NVMTLCreateTensorFromDevice(NVMTLDevice *device,
     MTLSizeAndAlign sa = NVMTLTensorSizeAndAlign(device, descriptor);
     if (sa.size == 0u) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Invalid tensor dimensions or dataType"}];
         }
@@ -3699,7 +3725,7 @@ id<MTLTensor> _Nullable NVMTLCreateTensorFromDevice(NVMTLDevice *device,
     id<MTLBuffer> buf = [device newBufferWithLength:sa.size options:descriptor.resourceOptions];
     if (!buf || ![buf isKindOfClass:[NVMTLBuffer class]]) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInternalError
                                      userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate tensor backing buffer"}];
         }
@@ -3716,9 +3742,16 @@ id<MTLTensor> _Nullable NVMTLCreateTensorFromBuffer(NVMTLBuffer *buffer,
                                                     MTLTensorDescriptor *descriptor,
                                                     NSUInteger offset,
                                                     NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     if (!buffer || !descriptor) {
         if (error) {
-            *error = [NSError errorWithDomain:MTLTensorDomain
+            *error = [NSError errorWithDomain:nvmtlTensorErrorDomain()
                                          code:MTLTensorErrorInvalidDescriptor
                                      userInfo:@{NSLocalizedDescriptionKey : @"Invalid buffer or tensor descriptor"}];
         }
@@ -3735,53 +3768,111 @@ id<MTLTensor> _Nullable NVMTLCreateTensorFromBuffer(NVMTLBuffer *buffer,
 id<MTL4CommandQueue> _Nullable NVMTL4CreateCommandQueue(NVMTLDevice *device,
                                                         MTL4CommandQueueDescriptor *_Nullable descriptor,
                                                         NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     return [[NVMTL4CommandQueue alloc] initWithDevice:device descriptor:descriptor error:error];
 }
 
 id<MTL4CommandAllocator> _Nullable NVMTL4CreateCommandAllocator(NVMTLDevice *device,
                                                                 MTL4CommandAllocatorDescriptor *_Nullable descriptor,
                                                                 NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     (void)error;
     return [[NVMTL4CommandAllocator alloc] initWithDevice:device descriptor:descriptor];
 }
 
 id<MTL4CommandBuffer> _Nullable NVMTL4CreateCommandBuffer(NVMTLDevice *device) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
     return [[NVMTL4CommandBuffer alloc] initWithDevice:device];
 }
 
 id<MTL4ArgumentTable> _Nullable NVMTL4CreateArgumentTable(NVMTLDevice *device,
                                                           MTL4ArgumentTableDescriptor *descriptor,
                                                           NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     return [[NVMTL4ArgumentTable alloc] initWithDevice:device descriptor:descriptor error:error];
 }
 
 id<MTL4Compiler> _Nullable NVMTL4CreateCompiler(NVMTLDevice *device,
                                                 MTL4CompilerDescriptor *descriptor,
                                                 NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     return [[NVMTL4Compiler alloc] initWithDevice:device descriptor:descriptor error:error];
 }
 
 id<MTL4CounterHeap> _Nullable NVMTL4CreateCounterHeap(NVMTLDevice *device,
                                                       MTL4CounterHeapDescriptor *descriptor,
                                                       NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     return [[NVMTL4CounterHeap alloc] initWithDevice:device descriptor:descriptor error:error];
 }
 
 NSUInteger NVMTL4SizeOfCounterHeapEntry(MTL4CounterHeapType type) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return 0u;
+    }
     return (type == MTL4CounterHeapTypeTimestamp) ? sizeof(MTL4TimestampHeapEntry) : 0u;
 }
 
 id<MTL4Archive> _Nullable NVMTL4CreateArchive(NVMTLDevice *device, NSURL *url, NSError *_Nullable *_Nullable error) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = nvmtlMacOS26RequiredError();
+        }
+        return nil;
+    }
     return [[NVMTL4Archive alloc] initWithDevice:device url:url error:error];
 }
 
 id<MTL4PipelineDataSetSerializer> _Nullable NVMTL4CreatePipelineDataSetSerializer(
     NVMTLDevice *device, MTL4PipelineDataSetSerializerDescriptor *descriptor) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
     return [[NVMTL4PipelineDataSetSerializer alloc] initWithDevice:device descriptor:descriptor];
 }
 
 id<MTLFunctionHandle> _Nullable NVMTL4FunctionHandleForBinaryFunction(NVMTLDevice *device,
                                                                       id<MTL4BinaryFunction> function) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
     if (!device || !function || !function.name) {
         return nil;
     }

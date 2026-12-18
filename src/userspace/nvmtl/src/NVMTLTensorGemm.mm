@@ -1648,23 +1648,27 @@ static id<MTLComputePipelineState> gemmPipelineFor(id<MTLDevice> dev, NVMTLGemmK
     return pso;
 }
 
-using OrigInitFullIMP = id (*)(id, SEL, id<MTLDevice>, BOOL, BOOL, NSUInteger, NSUInteger, NSUInteger, double, double);
-using OrigInitSimpleIMP = id (*)(id, SEL, id<MTLDevice>, NSUInteger, NSUInteger, NSUInteger);
-using OrigCopyIMP = id (*)(id, SEL, NSZone *, id<MTLDevice>);
+typedef id (*OrigInitFullIMP)(
+    __attribute__((ns_consumed)) id, SEL, id<MTLDevice>, BOOL, BOOL, NSUInteger, NSUInteger, NSUInteger, double, double)
+    __attribute__((ns_returns_retained));
+typedef id (*OrigInitSimpleIMP)(__attribute__((ns_consumed)) id, SEL, id<MTLDevice>, NSUInteger, NSUInteger, NSUInteger)
+    __attribute__((ns_returns_retained));
+typedef id (*OrigCopyIMP)(id, SEL, NSZone *, id<MTLDevice>) __attribute__((ns_returns_retained));
 using OrigEncodeIMP = void (*)(id, SEL, id<MTLCommandBuffer>, id, id, id);
 using OrigNDArrayEncodeIMP = void (*)(id, SEL, id, id<MTLCommandBuffer>, NSArray *, id, id, id);
 
-static OrigInitFullIMP sOrigInitFull = nullptr;
-static OrigInitSimpleIMP sOrigInitSimple = nullptr;
-static OrigCopyIMP sOrigCopy = nullptr;
-static OrigEncodeIMP sOrigEncode = nullptr;
-static OrigNDArrayEncodeIMP sOrigNDArrayEncode = nullptr;
+static std::atomic<OrigInitFullIMP> sOrigInitFull {nullptr};
+static std::atomic<OrigInitSimpleIMP> sOrigInitSimple {nullptr};
+static std::atomic<OrigCopyIMP> sOrigCopy {nullptr};
+static std::atomic<OrigEncodeIMP> sOrigEncode {nullptr};
+static std::atomic<OrigNDArrayEncodeIMP> sOrigNDArrayEncode {nullptr};
 static Class sClsNDArrayMatMul = Nil;
 static Class sClsTempNDArray = Nil;
 
 static std::atomic<bool> sInstalledMatrix {false};
 static std::atomic<bool> sInstalledNDArray {false};
 static std::atomic<bool> sDyldHooked {false};
+static std::atomic<bool> sInstallDispatchPending {false};
 static std::mutex sInstallMu;
 
 static void attachGemmConfig(id selfObj,
@@ -1689,7 +1693,7 @@ static void attachGemmConfig(id selfObj,
     objc_setAssociatedObject(selfObj, &kGemmConfigAssocKey, cfg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static id hookedInitFull(id self,
+static id hookedInitFull(__attribute__((ns_consumed)) id self,
                          SEL _cmd,
                          id<MTLDevice> device,
                          BOOL transposeLeft,
@@ -1698,30 +1702,42 @@ static id hookedInitFull(id self,
                          NSUInteger resultColumns,
                          NSUInteger interiorColumns,
                          double alpha,
-                         double beta) {
-    id obj = sOrigInitFull(self, _cmd, device, transposeLeft, transposeRight, resultRows, resultColumns,
-                           interiorColumns, alpha, beta);
+                         double beta) NS_RETURNS_RETAINED {
+    OrigInitFullIMP orig = sOrigInitFull.load(std::memory_order_acquire);
+    if (!orig) {
+        return nil;
+    }
+    id obj = orig(self, _cmd, device, transposeLeft, transposeRight, resultRows, resultColumns, interiorColumns, alpha,
+                  beta);
     if (obj) {
         attachGemmConfig(obj, transposeLeft, transposeRight, resultRows, resultColumns, interiorColumns, alpha, beta);
     }
     return obj;
 }
 
-static id hookedInitSimple(id self,
+static id hookedInitSimple(__attribute__((ns_consumed)) id self,
                            SEL _cmd,
                            id<MTLDevice> device,
                            NSUInteger resultRows,
                            NSUInteger resultColumns,
-                           NSUInteger interiorColumns) {
-    id obj = sOrigInitSimple(self, _cmd, device, resultRows, resultColumns, interiorColumns);
+                           NSUInteger interiorColumns) NS_RETURNS_RETAINED {
+    OrigInitSimpleIMP orig = sOrigInitSimple.load(std::memory_order_acquire);
+    if (!orig) {
+        return nil;
+    }
+    id obj = orig(self, _cmd, device, resultRows, resultColumns, interiorColumns);
     if (obj && !objc_getAssociatedObject(obj, &kGemmConfigAssocKey)) {
         attachGemmConfig(obj, NO, NO, resultRows, resultColumns, interiorColumns, 1.0, 0.0);
     }
     return obj;
 }
 
-static id hookedCopyWithZoneDevice(id self, SEL _cmd, NSZone *zone, id<MTLDevice> device) {
-    id copy = sOrigCopy(self, _cmd, zone, device);
+static id hookedCopyWithZoneDevice(id self, SEL _cmd, NSZone *zone, id<MTLDevice> device) NS_RETURNS_RETAINED {
+    OrigCopyIMP orig = sOrigCopy.load(std::memory_order_acquire);
+    if (!orig) {
+        return nil;
+    }
+    id copy = orig(self, _cmd, zone, device);
     if (copy) {
         NVMTLTensorGemmConfig *origCfg = objc_getAssociatedObject(self, &kGemmConfigAssocKey);
         if (origCfg) {
@@ -1776,8 +1792,9 @@ static bool encodeTensorGemmCore(id<MTLDevice> apiDev,
         return false;
     }
 
-    const uint64_t totalWork = static_cast<uint64_t>(M) * N * K * effBatch;
-    if (totalWork < kMinTensorGemmWork) {
+    const __uint128_t totalWork =
+        static_cast<__uint128_t>(M) * static_cast<__uint128_t>(N) * static_cast<__uint128_t>(K) * effBatch;
+    if (totalWork < kMinTensorGemmWork || effBatch > 0xffffffffull) {
         return false;
     }
     if (!bufA || !bufB || !bufC) {
@@ -1797,12 +1814,12 @@ static bool encodeTensorGemmCore(id<MTLDevice> apiDev,
     const NSUInteger reqColsA = transLeft ? M : K;
     const NSUInteger reqRowsB = transRight ? N : K;
     const NSUInteger reqColsB = transRight ? K : N;
-    const uint64_t needA = offA + static_cast<uint64_t>(effBatch - 1u) * mbA +
-                           static_cast<uint64_t>(reqRowsA - 1u) * rbA + static_cast<uint64_t>(reqColsA) * elemA;
-    const uint64_t needB = offB + static_cast<uint64_t>(effBatch - 1u) * mbB +
-                           static_cast<uint64_t>(reqRowsB - 1u) * rbB + static_cast<uint64_t>(reqColsB) * elemB;
-    const uint64_t needC = offC + static_cast<uint64_t>(effBatch - 1u) * mbC +
-                           static_cast<uint64_t>(M - 1u) * rbC + static_cast<uint64_t>(N) * elemC;
+    const __uint128_t needA = static_cast<__uint128_t>(offA) + static_cast<__uint128_t>(effBatch - 1u) * mbA +
+                              static_cast<__uint128_t>(reqRowsA - 1u) * rbA + static_cast<__uint128_t>(reqColsA) * elemA;
+    const __uint128_t needB = static_cast<__uint128_t>(offB) + static_cast<__uint128_t>(effBatch - 1u) * mbB +
+                              static_cast<__uint128_t>(reqRowsB - 1u) * rbB + static_cast<__uint128_t>(reqColsB) * elemB;
+    const __uint128_t needC = static_cast<__uint128_t>(offC) + static_cast<__uint128_t>(effBatch - 1u) * mbC +
+                              static_cast<__uint128_t>(M - 1u) * rbC + static_cast<__uint128_t>(N) * elemC;
     if (needA > bufA.length || needB > bufB.length || needC > bufC.length) {
         return false;
     }
@@ -1813,8 +1830,15 @@ static bool encodeTensorGemmCore(id<MTLDevice> apiDev,
     const uint64_t strideA = mbA / elemA;
     const uint64_t strideB = mbB / elemB;
     const uint64_t strideC = mbC / elemC;
+    const __uint128_t maxElemA =
+        static_cast<__uint128_t>(effBatch - 1u) * strideA + static_cast<__uint128_t>(reqRowsA - 1u) * lda + reqColsA;
+    const __uint128_t maxElemB =
+        static_cast<__uint128_t>(effBatch - 1u) * strideB + static_cast<__uint128_t>(reqRowsB - 1u) * ldb + reqColsB;
+    const __uint128_t maxElemC =
+        static_cast<__uint128_t>(effBatch - 1u) * strideC + static_cast<__uint128_t>(M - 1u) * ldc + N;
     if (lda > 0xffffffffull || ldb > 0xffffffffull || ldc > 0xffffffffull ||
-        strideA > 0xffffffffull || strideB > 0xffffffffull || strideC > 0xffffffffull) {
+        strideA > 0xffffffffull || strideB > 0xffffffffull || strideC > 0xffffffffull ||
+        maxElemA > 0xffffffffull || maxElemB > 0xffffffffull || maxElemC > 0xffffffffull) {
         return false;
     }
 
@@ -2023,9 +2047,12 @@ static bool tryEncodeTensorGemm(id selfObj,
     const NSUInteger reqColsA = cfg->transLeft ? cfg->M : cfg->K;
     const NSUInteger reqRowsB = cfg->transRight ? cfg->N : cfg->K;
     const NSUInteger reqColsB = cfg->transRight ? cfg->K : cfg->N;
-    if (origA.x + reqRowsA > [mA rows] || origA.y + reqColsA > [mA columns] ||
-        origB.x + reqRowsB > [mB rows] || origB.y + reqColsB > [mB columns] ||
-        origC.x + cfg->M > [mC rows] || origC.y + cfg->N > [mC columns]) {
+    if (origA.x > [mA rows] || reqRowsA > [mA rows] - origA.x ||
+        origA.y > [mA columns] || reqColsA > [mA columns] - origA.y ||
+        origB.x > [mB rows] || reqRowsB > [mB rows] - origB.x ||
+        origB.y > [mB columns] || reqColsB > [mB columns] - origB.y ||
+        origC.x > [mC rows] || cfg->M > [mC rows] - origC.x ||
+        origC.y > [mC columns] || cfg->N > [mC columns] - origC.y) {
         return false;
     }
 
@@ -2039,12 +2066,21 @@ static bool tryEncodeTensorGemm(id selfObj,
     const NSUInteger mbB = (effBatch > 1u) ? [mB matrixBytes] : 0u;
     const NSUInteger mbC = (effBatch > 1u) ? [mC matrixBytes] : 0u;
 
-    const uint64_t offA = static_cast<uint64_t>([mA offset]) + static_cast<uint64_t>(batchStart) * [mA matrixBytes] +
-                          static_cast<uint64_t>(origA.x) * rbA + static_cast<uint64_t>(origA.y) * elemA;
-    const uint64_t offB = static_cast<uint64_t>([mB offset]) + static_cast<uint64_t>(batchStart) * [mB matrixBytes] +
-                          static_cast<uint64_t>(origB.x) * rbB + static_cast<uint64_t>(origB.y) * elemB;
-    const uint64_t offC = static_cast<uint64_t>([mC offset]) + static_cast<uint64_t>(batchStart) * [mC matrixBytes] +
-                          static_cast<uint64_t>(origC.x) * rbC + static_cast<uint64_t>(origC.y) * elemC;
+    const __uint128_t offA128 = static_cast<__uint128_t>([mA offset]) +
+                                static_cast<__uint128_t>(batchStart) * [mA matrixBytes] +
+                                static_cast<__uint128_t>(origA.x) * rbA + static_cast<__uint128_t>(origA.y) * elemA;
+    const __uint128_t offB128 = static_cast<__uint128_t>([mB offset]) +
+                                static_cast<__uint128_t>(batchStart) * [mB matrixBytes] +
+                                static_cast<__uint128_t>(origB.x) * rbB + static_cast<__uint128_t>(origB.y) * elemB;
+    const __uint128_t offC128 = static_cast<__uint128_t>([mC offset]) +
+                                static_cast<__uint128_t>(batchStart) * [mC matrixBytes] +
+                                static_cast<__uint128_t>(origC.x) * rbC + static_cast<__uint128_t>(origC.y) * elemC;
+    if (offA128 > UINT64_MAX || offB128 > UINT64_MAX || offC128 > UINT64_MAX) {
+        return false;
+    }
+    const uint64_t offA = static_cast<uint64_t>(offA128);
+    const uint64_t offB = static_cast<uint64_t>(offB128);
+    const uint64_t offC = static_cast<uint64_t>(offC128);
 
     return encodeTensorGemmCore(apiDev, commandBuffer, nil, "MPSMatrix",
                                 dtA, dtB, dtC,
@@ -2380,8 +2416,10 @@ static void hookedNDArrayEncode(id self,
             return;
         }
     }
-    sOrigNDArrayEncode(self, _cmd, mpsEncoder, commandBuffer, sourceArrays, resultState, destinationArray,
-                       kernelDAGObject);
+    OrigNDArrayEncodeIMP orig = sOrigNDArrayEncode.load(std::memory_order_acquire);
+    if (orig) {
+        orig(self, _cmd, mpsEncoder, commandBuffer, sourceArrays, resultState, destinationArray, kernelDAGObject);
+    }
 }
 
 static void hookedEncode(id self,
@@ -2399,19 +2437,32 @@ static void hookedEncode(id self,
             return;
         }
     }
-    sOrigEncode(self, _cmd, commandBuffer, leftMatrix, rightMatrix, resultMatrix);
+    OrigEncodeIMP orig = sOrigEncode.load(std::memory_order_acquire);
+    if (orig) {
+        orig(self, _cmd, commandBuffer, leftMatrix, rightMatrix, resultMatrix);
+    }
 }
 
-static IMP replaceMethodOnClass(Class cls, SEL sel, IMP newImp) {
+template <typename FnPtr>
+static bool installMethodHook(Class cls, SEL sel, FnPtr newFn, std::atomic<FnPtr> &origSlot) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
-        return nullptr;
+        return false;
     }
+    IMP newImp = reinterpret_cast<IMP>(newFn);
     IMP origImp = method_getImplementation(m);
-    if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
-        origImp = method_setImplementation(m, newImp);
+    if (!origImp || origImp == newImp) {
+        return false;
     }
-    return origImp;
+    // Store the original IMP with release ordering before exposing newImp to concurrent callers.
+    origSlot.store(reinterpret_cast<FnPtr>(origImp), std::memory_order_release);
+    if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
+        IMP prevImp = method_setImplementation(m, newImp);
+        if (prevImp && prevImp != newImp && prevImp != origImp) {
+            origSlot.store(reinterpret_cast<FnPtr>(prevImp), std::memory_order_release);
+        }
+    }
+    return true;
 }
 
 static bool tryInstallSwizzleLocked() {
@@ -2424,14 +2475,10 @@ static bool tryInstallSwizzleLocked() {
             SEL copySel = sel_registerName("copyWithZone:device:");
             SEL encodeSel = sel_registerName("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:");
             if (class_getInstanceMethod(cls, initFullSel) && class_getInstanceMethod(cls, encodeSel)) {
-                sOrigInitFull = reinterpret_cast<OrigInitFullIMP>(
-                    replaceMethodOnClass(cls, initFullSel, reinterpret_cast<IMP>(hookedInitFull)));
-                sOrigEncode = reinterpret_cast<OrigEncodeIMP>(
-                    replaceMethodOnClass(cls, encodeSel, reinterpret_cast<IMP>(hookedEncode)));
-                sOrigInitSimple = reinterpret_cast<OrigInitSimpleIMP>(
-                    replaceMethodOnClass(cls, initSimpleSel, reinterpret_cast<IMP>(hookedInitSimple)));
-                sOrigCopy = reinterpret_cast<OrigCopyIMP>(
-                    replaceMethodOnClass(cls, copySel, reinterpret_cast<IMP>(hookedCopyWithZoneDevice)));
+                (void)installMethodHook<OrigInitFullIMP>(cls, initFullSel, hookedInitFull, sOrigInitFull);
+                (void)installMethodHook<OrigEncodeIMP>(cls, encodeSel, hookedEncode, sOrigEncode);
+                (void)installMethodHook<OrigInitSimpleIMP>(cls, initSimpleSel, hookedInitSimple, sOrigInitSimple);
+                (void)installMethodHook<OrigCopyIMP>(cls, copySel, hookedCopyWithZoneDevice, sOrigCopy);
                 sInstalledMatrix.store(true, std::memory_order_release);
             }
         }
@@ -2446,8 +2493,7 @@ static bool tryInstallSwizzleLocked() {
             if (class_getInstanceMethod(mkCls, encSel)) {
                 sClsNDArrayMatMul = mmCls;
                 sClsTempNDArray = objc_getClass("MPSTemporaryNDArray");
-                sOrigNDArrayEncode = reinterpret_cast<OrigNDArrayEncodeIMP>(
-                    replaceMethodOnClass(mkCls, encSel, reinterpret_cast<IMP>(hookedNDArrayEncode)));
+                (void)installMethodHook<OrigNDArrayEncodeIMP>(mkCls, encSel, hookedNDArrayEncode, sOrigNDArrayEncode);
                 sInstalledNDArray.store(true, std::memory_order_release);
             }
         }
@@ -2459,15 +2505,20 @@ static bool tryInstallSwizzleLocked() {
 static void onDyldImageAdded(const struct mach_header *mh, intptr_t vmaddr_slide) {
     (void)mh;
     (void)vmaddr_slide;
-    const bool needMat = !sInstalledMatrix.load(std::memory_order_acquire);
-    const bool needND = !sInstalledNDArray.load(std::memory_order_acquire);
-    if (!needMat && !needND) {
+    if (sInstalledMatrix.load(std::memory_order_acquire) && sInstalledNDArray.load(std::memory_order_acquire)) {
         return;
     }
-    if ((needMat && objc_getClass("MPSMatrixMultiplication")) ||
-        (needND && objc_getClass("MPSNDArrayMatrixMultiplication"))) {
-        std::lock_guard<std::mutex> g(sInstallMu);
-        tryInstallSwizzleLocked();
+    // Defer ObjC runtime lookup/swizzling off the dyld callback to avoid dyld <-> sInstallMu/runtimeLock deadlocks.
+    if (!sInstallDispatchPending.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            sInstallDispatchPending.store(false, std::memory_order_release);
+            if (sInstalledMatrix.load(std::memory_order_acquire) &&
+                sInstalledNDArray.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::lock_guard<std::mutex> g(sInstallMu);
+            tryInstallSwizzleLocked();
+        });
     }
 }
 
@@ -2478,9 +2529,11 @@ void NVMTLTensorGemmEnsureInstalled(void) {
         (sInstalledMatrix.load(std::memory_order_acquire) && sInstalledNDArray.load(std::memory_order_acquire))) {
         return;
     }
-    std::lock_guard<std::mutex> g(sInstallMu);
-    if (tryInstallSwizzleLocked()) {
-        return;
+    {
+        std::lock_guard<std::mutex> g(sInstallMu);
+        if (tryInstallSwizzleLocked()) {
+            return;
+        }
     }
     if (!sDyldHooked.exchange(true, std::memory_order_acq_rel)) {
         _dyld_register_func_for_add_image(onDyldImageAdded);

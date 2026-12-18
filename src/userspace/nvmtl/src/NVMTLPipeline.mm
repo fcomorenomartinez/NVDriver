@@ -3256,9 +3256,11 @@ static bool computeThreadgroupRequirements(MTLComputePipelineDescriptor *desc,
                                            uint16_t (&shape)[3],
                                            NSError **error) {
     MTLSize required {};
+#if defined(__MAC_26_0)
     if (@available(macOS 26.0, *)) {
         required = desc.requiredThreadsPerThreadgroup;
     }
+#endif
     const NSUInteger maximum = desc.maxTotalThreadsPerThreadgroup;
     const uint32_t count = nvair_workgroup_threads(required.width, required.height, required.depth);
     if (maximum > 1024u ||
@@ -3939,6 +3941,15 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
 - (nullable id<MTLComputePipelineState>)
     newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTL4BinaryFunction>> *)additionalBinaryFunctions
                                          error:(NSError *_Nullable *_Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVMTLDriver"
+                                         code:45
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Requires macOS 26.0 or later"}];
+        }
+        return nil;
+    }
     NSMutableArray<id<MTLFunction>> *fns = [NSMutableArray arrayWithCapacity:additionalBinaryFunctions.count];
     for (id bf in additionalBinaryFunctions) {
         SEL uSel = sel_registerName("underlyingFunction");
@@ -3982,9 +3993,11 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
     desc.computeFunction = _computeFunction;
     desc.supportIndirectCommandBuffers = self.supportIndirectCommandBuffers;
     desc.maxTotalThreadsPerThreadgroup = _maxTotalThreadsPerThreadgroup;
+#if defined(__MAC_26_0)
     if (@available(macOS 26.0, *)) {
         desc.requiredThreadsPerThreadgroup = self.requiredThreadsPerThreadgroup;
     }
+#endif
     if (_preloadedLibraries.count > 0u) {
         desc.preloadedLibraries = _preloadedLibraries;
     }
