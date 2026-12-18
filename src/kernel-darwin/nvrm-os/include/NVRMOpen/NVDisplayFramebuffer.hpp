@@ -284,7 +284,7 @@ private:
 
 class NVDisplayHeadController {
 public:
-    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex, OSObject *owner = nullptr);
     void destroy();
     void probeBootConsole();
     bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->ownsBootConsole; }
@@ -388,6 +388,7 @@ private:
     bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
     uint16_t _pixelEncoding = kIOPixelEncodingRGB444;
+    OSObject *_owner = nullptr;
     IOSimpleLock *_cursorLock = nullptr;
     thread_call_t _cursorCall = nullptr;
     bool _cursorStopping = false;
@@ -397,6 +398,8 @@ private:
     NvS16 _pendingCursorX = 0;
     NvS16 _pendingCursorY = 0;
     bool _pendingCursorVisible = false;
+    uint64_t _pendingCursorSeq = 0ULL;
+    uint64_t _committedCursorSeq = 0ULL;
     static void cursorCommitTrampoline(thread_call_param_t p0, thread_call_param_t p1);
     void cursorCommitWorker();
 };

@@ -256,17 +256,35 @@ static constexpr uint64_t kPerfBoostIdleNs = static_cast<uint64_t>(kPerfBoostDur
 static constexpr uint64_t kPerfBoostIdleClearNs = kPerfBoostIdleNs - 200000000ULL;
 static constexpr uint64_t kPerfBoostRefreshNs = 1500000000ULL;
 
+static void freeThreadCallSafe(thread_call_t call) {
+    if (call == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0U; i < 100U; ++i) {
+        if (thread_call_free(call)) {
+            return;
+        }
+        IOSleep(1);
+    }
+    NVRM_LOG("thread_call_free timed out; leaving call allocation intact");
+}
+
 static bool rmSetRatedTdpFloor(NVRMOpenAdapter *adapter,
                                bool enable,
                                bool checkIdle = false,
-                               bool *outStillBusy = nullptr) {
+                               bool *outStillBusy = nullptr,
+                               bool allowShutdown = false) {
     if (outStillBusy != nullptr) {
         *outStillBusy = false;
     }
-    if (adapter == nullptr || adapter->rmClient == 0 || adapter->rmSubDevice == 0) {
+    if (adapter == nullptr || adapter->perfBoostLock == nullptr) {
         return false;
     }
     NVScopedLock guard(adapter->perfBoostLock);
+    if (adapter->rmClient == 0 || adapter->rmSubDevice == 0 ||
+        (!allowShutdown && !__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE))) {
+        return false;
+    }
     if (enable) {
         if (__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&adapter->ratedTdpFloorActive, __ATOMIC_ACQUIRE) ||
@@ -393,12 +411,14 @@ void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls) {
         __atomic_load_n(&adapter->perfBoostInFlight, __ATOMIC_ACQUIRE) == 0U) {
         IOSleep(1);
         if (adapter->perfBoostCall != nullptr) {
-            thread_call_free(adapter->perfBoostCall);
+            thread_call_t call = adapter->perfBoostCall;
             adapter->perfBoostCall = nullptr;
+            freeThreadCallSafe(call);
         }
         if (adapter->perfBoostIdleCall != nullptr) {
-            thread_call_free(adapter->perfBoostIdleCall);
+            thread_call_t call = adapter->perfBoostIdleCall;
             adapter->perfBoostIdleCall = nullptr;
+            freeThreadCallSafe(call);
         }
     }
 }
@@ -1624,9 +1644,11 @@ bool rmClientInit(NVRMOpenAdapter *adapter) {
     if (enableBoost && adapter->perfBoostIdleCall == nullptr) {
         adapter->perfBoostIdleCall = thread_call_allocate(&rmPerfBoostIdleCallback, adapter);
     }
-    __atomic_store_n(&adapter->perfBoostEnterState,
-                     (enableBoost && adapter->perfBoostCall != nullptr) ? 0U : kPerfBoostStopped,
-                     __ATOMIC_RELEASE);
+    __atomic_store_n(
+        &adapter->perfBoostEnterState,
+        (enableBoost && adapter->perfBoostCall != nullptr && adapter->perfBoostIdleCall != nullptr) ? 0U
+                                                                                                    : kPerfBoostStopped,
+        __ATOMIC_RELEASE);
     for (uint32_t h = 0; h < NVKMS_KAPI_MAX_HEADS; ++h) {
         NVRMHeadDisplayState &head = adapter->heads[h];
         head.auxFlushAdapter = adapter;
@@ -1664,7 +1686,7 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
     __atomic_store_n(&adapter->perfBoostEnabled, false, __ATOMIC_RELEASE);
     rmQuiescePerfBoost(adapter, true);
     nvkmsQuiesceAuxFlush(adapter, true);
-    rmSetRatedTdpFloor(adapter, false);
+    rmSetRatedTdpFloor(adapter, false, false, nullptr, true);
     void *rusdMap = nullptr;
     if (adapter->rmTelemetryLock != nullptr) {
         IOLockLock(adapter->rmTelemetryLock);
@@ -4540,13 +4562,23 @@ void nvkmsQuiesceAuxFlush(NVRMOpenAdapter *adapter, bool freeCalls) {
         if (head.auxFlushCall != nullptr && thread_call_cancel(head.auxFlushCall)) {
             __atomic_store_n(&head.auxFlushPending, false, __ATOMIC_RELEASE);
         }
-        if (freeCalls && head.auxFlushCall != nullptr &&
+        if (freeCalls &&
             (__atomic_load_n(&head.auxFlushEnterState, __ATOMIC_ACQUIRE) & ~kPerfBoostStopped) == 0U &&
             !__atomic_load_n(&head.auxFlushPending, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&head.auxFlushInFlight, __ATOMIC_ACQUIRE) == 0U) {
-            IOSleep(1);
-            thread_call_free(head.auxFlushCall);
-            head.auxFlushCall = nullptr;
+            thread_call_t call = nullptr;
+            if (adapter->displayFlipLock != nullptr) {
+                NVScopedLock flipGuard(adapter->displayFlipLock);
+                call = head.auxFlushCall;
+                head.auxFlushCall = nullptr;
+            } else {
+                call = head.auxFlushCall;
+                head.auxFlushCall = nullptr;
+            }
+            if (call != nullptr) {
+                IOSleep(1);
+                freeThreadCallSafe(call);
+            }
         }
     }
 }
@@ -4737,12 +4769,17 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
     }
 
     bool primaryIncomingFp16 = false;
+    bool primaryInReq = false;
     for (uint32_t i = 0; i < req->layerCount; ++i) {
         const NVRMDisplayLayerFlip &in = req->layers[i];
-        if (in.layerIndex == NVKMS_KAPI_LAYER_PRIMARY_IDX && in.enabled && in.surface != nullptr && in.surface->isFp16) {
-            primaryIncomingFp16 = true;
+        if (in.layerIndex == NVKMS_KAPI_LAYER_PRIMARY_IDX) {
+            primaryInReq = true;
+            primaryIncomingFp16 = (in.enabled && in.surface != nullptr && in.surface->isFp16);
             break;
         }
+    }
+    if (!primaryInReq) {
+        primaryIncomingFp16 = head.layer(NVKMS_KAPI_LAYER_PRIMARY_IDX).fp16;
     }
     struct NvKmsKapiSurface *preLutSurf = nullptr;
     uint32_t preVssSegs = 0U;
@@ -4901,6 +4938,11 @@ IOReturn nvkmsDisplayFlipEx(NVRMOpenAdapter *adapter, const NVRMDisplayFlipReque
                             lc.config.ilut.lutEntries = xrEntries;
                             lc.flags.ilutChanged = NV_TRUE;
                             nextPrimaryXrW30r = true;
+                        } else if (havePreLut) {
+                            lc.config.ilut.enabled = NV_FALSE;
+                            lc.config.ilut.lutSurface = nullptr;
+                            lc.flags.ilutChanged = NV_TRUE;
+                            nextPrimaryXrW30r = false;
                         }
                     }
                 } else if (havePreLut) {

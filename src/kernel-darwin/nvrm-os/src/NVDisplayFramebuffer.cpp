@@ -55,7 +55,7 @@ NVDADisplayFramebuffer *NVDADisplayFramebuffer::withAdapter(NVRMOpenAdapter *ada
     if (!fb->_fbLock ||
         !fb->_topology.init() ||
         !fb->_catalog.init() ||
-        !fb->_head.init(adapter, headIndex) ||
+        !fb->_head.init(adapter, headIndex, fb) ||
         !fb->_vblank.init(adapter, headIndex)) {
         fb->release();
         return nullptr;

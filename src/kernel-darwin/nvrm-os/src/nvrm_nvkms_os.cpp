@@ -519,11 +519,19 @@ void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
 }
 
 void initKernelKapiCopyin() {
-    if (gNvkmsAllocCacheLock == nullptr) {
-        gNvkmsAllocCacheLock = IOSimpleLockAlloc();
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (cacheLock == nullptr) {
+        cacheLock = IOSimpleLockAlloc();
+        memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        __atomic_store_n(&gNvkmsAllocCacheLock, cacheLock, __ATOMIC_RELEASE);
+    } else {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
     }
-    memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
-    gNvkmsAllocCacheClosing = false;
 
     if (gCopyinLock == nullptr) {
         gCopyinLock = IOSimpleLockAlloc();
@@ -578,15 +586,14 @@ void shutdownKernelKapiCopyin() {
     gDeferredDraining = false;
     gDeferredClosing = false;
 
-    if (IOSimpleLock *cacheLock = gNvkmsAllocCacheLock) {
+    if (IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE)) {
         NvkmsAllocCacheSlot drained[kNvkmsAllocCacheSlots] {};
         const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
         gNvkmsAllocCacheClosing = true;
         memcpy(drained, gNvkmsAllocCache, sizeof(drained));
         memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
         IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
-        __atomic_store_n(&gNvkmsAllocCacheLock, nullptr, __ATOMIC_RELEASE);
-        IOSimpleLockFree(cacheLock);
+        // Keep gNvkmsAllocCacheLock alive because nvkms_alloc/nvkms_free load it lock-free before locking.
         for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
             if (drained[i].ptr != nullptr && drained[i].size > 0) {
                 IOFree(drained[i].ptr, static_cast<vm_size_t>(drained[i].size));

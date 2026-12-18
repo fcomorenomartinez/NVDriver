@@ -257,9 +257,10 @@ void NVDisplayHeadController::prepareOfflineRange() {
     NVRMOpenRegistry::rmMemoryRelease(_adapter, mem);
 }
 
-bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex) {
+bool NVDisplayHeadController::init(NVRMOpenAdapter *adapter, uint32_t headIndex, OSObject *owner) {
     _adapter = adapter;
     _headIndex = headIndex;
+    _owner = owner;
     _cursorLock = IOSimpleLockAlloc();
     _cursorCall = thread_call_allocate(cursorCommitTrampoline, this);
     _gammaCache = static_cast<uint16_t *>(IOMallocZero(sizeof(uint16_t) * 3U * kMaxGammaEntries));
@@ -277,7 +278,9 @@ void NVDisplayHeadController::destroy() {
     if (cursorIdle) {
         if (_cursorCall != nullptr) {
             thread_call_cancel(_cursorCall);
-            thread_call_free(_cursorCall);
+            for (uint32_t i = 0U; i < 100U && !thread_call_free(_cursorCall); ++i) {
+                IOSleep(1);
+            }
             _cursorCall = nullptr;
         }
         if (_cursorLock != nullptr) {
@@ -1068,6 +1071,7 @@ IOReturn NVDisplayHeadController::setCursorImage(uint32_t cursorDim,
     if (_cursorLock != nullptr) {
         IOInterruptState s = IOSimpleLockLockDisableInterrupt(_cursorLock);
         if (_pendingCursorDirty) {
+            _committedCursorSeq = _pendingCursorSeq;
             head.requestCursorPosition(_pendingCursorX, _pendingCursorY, _pendingCursorVisible);
             _pendingCursorDirty = false;
         }
@@ -1086,7 +1090,11 @@ void NVDisplayHeadController::cursorCommitTrampoline(thread_call_param_t p0, thr
 }
 
 void NVDisplayHeadController::cursorCommitWorker() {
+    OSObject *owner = _owner;
     if (_cursorLock == nullptr) {
+        if (owner != nullptr) {
+            owner->release();
+        }
         return;
     }
     for (;;) {
@@ -1095,6 +1103,7 @@ void NVDisplayHeadController::cursorCommitWorker() {
         NvS16 x = 0;
         NvS16 y = 0;
         bool visible = false;
+        uint64_t seq = 0ULL;
         {
             IOInterruptState s = IOSimpleLockLockDisableInterrupt(_cursorLock);
             stopping = _cursorStopping;
@@ -1103,6 +1112,7 @@ void NVDisplayHeadController::cursorCommitWorker() {
                 x = _pendingCursorX;
                 y = _pendingCursorY;
                 visible = _pendingCursorVisible;
+                seq = _pendingCursorSeq;
                 _pendingCursorDirty = false;
                 ++_cursorInFlight;
             } else {
@@ -1111,6 +1121,9 @@ void NVDisplayHeadController::cursorCommitWorker() {
             IOSimpleLockUnlockEnableInterrupt(_cursorLock, s);
         }
         if (stopping || !dirty) {
+            if (owner != nullptr) {
+                owner->release();
+            }
             return;
         }
         if (_adapter != nullptr && _headIndex < _adapter->numHwHeads && _adapter->displayFlipScratch != nullptr) {
@@ -1119,7 +1132,9 @@ void NVDisplayHeadController::cursorCommitWorker() {
             if (devRef.get() != nullptr &&
                 _adapter->nvkmsKapiDevice == devRef.get() &&
                 _adapter->nvkmsKapiReady &&
-                !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
+                !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) &&
+                seq > _committedCursorSeq) {
+                _committedCursorSeq = seq;
                 _adapter->heads[_headIndex].requestCursorPosition(x, y, visible);
                 (void)NVRMOpenRegistry::nvkmsCommitAuxLocked(_adapter, _headIndex, devRef.get(), true);
             }
@@ -1132,6 +1147,9 @@ void NVDisplayHeadController::cursorCommitWorker() {
             if (_cursorStopping || !_pendingCursorDirty) {
                 _cursorQueued = false;
                 IOSimpleLockUnlockEnableInterrupt(_cursorLock, s);
+                if (owner != nullptr) {
+                    owner->release();
+                }
                 return;
             }
             IOSimpleLockUnlockEnableInterrupt(_cursorLock, s);
@@ -1154,6 +1172,9 @@ void NVDisplayHeadController::drainCursorWorker() {
             IOInterruptState s = IOSimpleLockLockDisableInterrupt(_cursorLock);
             _cursorQueued = false;
             IOSimpleLockUnlockEnableInterrupt(_cursorLock, s);
+            if (_owner != nullptr) {
+                _owner->release();
+            }
         }
         IOInterruptState s = IOSimpleLockLockDisableInterrupt(_cursorLock);
         const bool busy = (_cursorInFlight > 0U) || _cursorQueued;
@@ -1181,6 +1202,7 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
                 _pendingCursorY = clampToS16(y);
                 _pendingCursorVisible = visible;
                 _pendingCursorDirty = true;
+                ++_pendingCursorSeq;
                 if (!_cursorQueued) {
                     _cursorQueued = true;
                     ++_cursorInFlight;
@@ -1193,7 +1215,12 @@ IOReturn NVDisplayHeadController::setCursorState(SInt32 x, SInt32 y, bool visibl
             return kIOReturnNotReady;
         }
         if (schedule) {
-            thread_call_enter(_cursorCall);
+            if (_owner != nullptr) {
+                _owner->retain();
+            }
+            if (thread_call_enter(_cursorCall) && _owner != nullptr) {
+                _owner->release();
+            }
             IOInterruptState s = IOSimpleLockLockDisableInterrupt(_cursorLock);
             if (_cursorInFlight > 0U) {
                 --_cursorInFlight;

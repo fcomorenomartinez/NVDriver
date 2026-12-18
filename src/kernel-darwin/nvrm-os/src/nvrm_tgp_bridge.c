@@ -29,10 +29,9 @@ NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable)
     NV_STATUS st;
     void *fp;
     nvidia_stack_t *sp = NULL;
-    OBJGPU *pGpu = nv ? NV_GET_NV_PRIV_PGPU(nv) : NULL;
     NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_CONFIGURE_TGP_MODE_PARAMS params;
 
-    if (pGpu == NULL) {
+    if (nv == NULL) {
         return NV_ERR_INVALID_ARGUMENT;
     }
 
@@ -40,7 +39,10 @@ NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable)
     NV_ENTER_RM_RUNTIME(sp, fp);
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
     if ((st = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
-        if ((st = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
+        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
+        if (pGpu == NULL) {
+            st = NV_ERR_INVALID_STATE;
+        } else if ((st = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
             if (!pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_MOBILE)) {
                 st = NV_ERR_NOT_SUPPORTED;
             } else if (!FULL_GPU_SANITY_CHECK(pGpu)) {

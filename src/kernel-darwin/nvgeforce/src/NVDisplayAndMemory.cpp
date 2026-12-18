@@ -1947,6 +1947,9 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
         }
     }
     if (!vidMem->getRmMemory()) {
+        if (_accel && _accel->isPmQuiesced()) {
+            return false;
+        }
         return !vidMem->isBar1CpuVisible();
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) == 0) {
@@ -3480,7 +3483,8 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
     uint64_t linOff = 0;
     const uint32_t smVersion = (_accel != nullptr) ? _accel->getGpuInfo().smVersion : 75U;
     const bool isBlackwellB = (_accel != nullptr && _accel->getGpuInfo().classes.clsCopy >= 0xCAB5U);
-    if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
+    if (_accel != nullptr && !_accel->isPmQuiesced() &&
+        nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;
@@ -3871,7 +3875,7 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
         return rc;
     }
     // State 2 = NonVolatile: eagerly re-wire purged VRAM, evicting idle VRAM if needed.
-    if (state == 2U && _rmMem == nullptr) {
+    if (state == 2U && _rmMem == nullptr && !(_accel != nullptr && _accel->isPmQuiesced())) {
         (void)wire();
         if (_rmMem == nullptr && _accel != nullptr) {
             if (_accel->freeToPrepareMemory(this)) {
@@ -3896,7 +3900,7 @@ bool NVVidMemory::allocPhysical() {
     NVAccelerator *accel = _accel;
     unlockMaps();
 
-    if (accel == nullptr || accel->getRmAdapter() == nullptr) {
+    if (accel == nullptr || accel->getRmAdapter() == nullptr || accel->isPmQuiesced()) {
         return false;
     }
     const uint64_t len = getLength();

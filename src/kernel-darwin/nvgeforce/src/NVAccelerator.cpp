@@ -688,9 +688,9 @@ void NVAccelerator::stop(IOService *provider) {
     _stampBitmap[1] = 0;
     memset(_stampChannels, 0, sizeof(_stampChannels));
     if (_statusPageMem != nullptr) {
+        __atomic_store_n(&_statusPage, nullptr, __ATOMIC_RELEASE);
         _statusPageMem->complete(kIODirectionInOut);
         OSSafeReleaseNULL(_statusPageMem);
-        _statusPage = nullptr;
     }
     if (_stampMem != nullptr) {
         _stampMem->complete(kIODirectionInOut);
@@ -1081,7 +1081,8 @@ void NVAccelerator::updateVramPressure(uint64_t usedBytes) {
         return;
     }
     const uint64_t rawUsed = __atomic_load_n(&_vramAllocatedBytes, __ATOMIC_RELAXED);
-    const uint64_t reclaimable = __atomic_load_n(&_reclaimableVramBytes, __ATOMIC_RELAXED);
+    const uint64_t reclaimable = __atomic_load_n(&_reclaimableVramBytes, __ATOMIC_RELAXED) +
+                                 __atomic_load_n(&_inFlightFreeVramBytes, __ATOMIC_RELAXED);
     const uint64_t effective = (rawUsed > reclaimable) ? (rawUsed - reclaimable) : 0ULL;
     const uint64_t limit = _gpuInfo.vramSizeBytes - kVramReserveBytes;
     const uint64_t limitPages = (limit >> 12) ? (limit >> 12) : 1ULL;
@@ -1142,7 +1143,7 @@ uint32_t NVAccelerator::collectReclaimableVramSlabsLocked(uint32_t keepWarm,
             continue;
         }
         NVDeferredVramFree drop {s.rmMem, s.pagingGpuVa, s.rmDesc.sizeBytes, true, nullptr};
-        if (enqueueDeferredVramFreeLocked(drop)) {
+        if (enqueueDeferredVramFreeLocked(drop, false)) {
             memset(&s, 0, sizeof(s));
             dropped = true;
         } else if (syncOut != nullptr && syncCount < syncCap) {
@@ -1169,6 +1170,7 @@ uint64_t NVAccelerator::reapVramSlabs(uint32_t keepWarm, uint64_t targetBytes) {
         IOLockLock(_vramSlabLock);
         sweepVramSlabScrubsLocked();
         uint32_t cleanKept = 0;
+        uint64_t batchBytes = 0;
         for (uint32_t i = 0; i < kMaxVramSlabs && count < kBatch; ++i) {
             NVVramSlab &s = _vramSlabs[i];
             if (!s.active || s.usedPages != 0 || s.scrubInFlight || s.initInFlight) {
@@ -1179,9 +1181,13 @@ uint64_t NVAccelerator::reapVramSlabs(uint32_t keepWarm, uint64_t targetBytes) {
                 continue;
             }
             drops[count++] = NVDeferredVramFree {s.rmMem, s.pagingGpuVa, s.rmDesc.sizeBytes, true, nullptr};
+            batchBytes += s.rmDesc.sizeBytes;
             memset(&s, 0, sizeof(s));
         }
         if (count > 0) {
+            if (batchBytes > 0) {
+                __atomic_add_fetch(&_inFlightFreeVramBytes, batchBytes, __ATOMIC_RELAXED);
+            }
             publishReclaimableVramLocked();
         }
         IOLockUnlock(_vramSlabLock);
@@ -1189,7 +1195,7 @@ uint64_t NVAccelerator::reapVramSlabs(uint32_t keepWarm, uint64_t targetBytes) {
             break;
         }
         for (uint32_t i = 0; i < count; ++i) {
-            releaseDeferredVramFree(drops[i]);
+            releaseDeferredVramFree(drops[i], true);
             freedBytes += drops[i].sizeBytes;
         }
     }
@@ -2097,7 +2103,8 @@ bool NVAccelerator::allocVramSubAlloc(uint64_t sizeBytes,
         outSlabIdx == nullptr ||
         outSlabPagingVa == nullptr ||
         outHasZeroEv == nullptr ||
-        outZeroEv == nullptr) {
+        outZeroEv == nullptr ||
+        __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return false;
     }
 
@@ -2307,13 +2314,15 @@ void NVAccelerator::freeVramSubAlloc(int32_t slabIdx, uint64_t offset, uint64_t 
             NVDeferredVramFree drop {s.rmMem, s.pagingGpuVa, s.rmDesc.sizeBytes, true, nullptr};
             memset(&s, 0, sizeof(s));
             if (enqueueDeferredVramFreeLocked(drop)) {
-                publishReclaimableVramLocked();
                 IOLockUnlock(_vramSlabLock);
                 return;
             }
             destroyRm = drop.rmMem;
             destroyPagingVa = drop.pagingGpuVa;
             destroyBytes = drop.sizeBytes;
+            if (destroyBytes > 0) {
+                __atomic_add_fetch(&_inFlightFreeVramBytes, destroyBytes, __ATOMIC_RELAXED);
+            }
             publishReclaimableVramLocked();
         } else if (!s.scrubInFlight && !s.initInFlight && !s.initFailed &&
                    (s.dirtyPages >= 256U || (s.usedPages == 0 && s.dirtyPages > 0))) {
@@ -2339,8 +2348,8 @@ void NVAccelerator::freeVramSubAlloc(int32_t slabIdx, uint64_t offset, uint64_t 
     }
     IOLockUnlock(_vramSlabLock);
 
-    if (destroyRm != nullptr && _rmAdapter != nullptr) {
-        releaseDeferredVramFree(NVDeferredVramFree {destroyRm, destroyPagingVa, destroyBytes, true, nullptr});
+    if (destroyRm != nullptr) {
+        releaseDeferredVramFree(NVDeferredVramFree {destroyRm, destroyPagingVa, destroyBytes, true, nullptr}, true);
         return;
     }
 
@@ -2425,23 +2434,41 @@ void NVAccelerator::sweepParkedVramLocked() {
     }
 }
 
-void NVAccelerator::releaseDeferredVramFree(const NVDeferredVramFree &entry) {
+void NVAccelerator::releaseDeferredVramFree(const NVDeferredVramFree &entry, bool trackedInFlight) {
+    auto finishInFlight = [&]() {
+        if (!trackedInFlight || entry.sizeBytes == 0) {
+            return;
+        }
+        uint64_t cur = __atomic_load_n(&_inFlightFreeVramBytes, __ATOMIC_RELAXED);
+        while (!__atomic_compare_exchange_n(&_inFlightFreeVramBytes,
+                                            &cur,
+                                            (cur >= entry.sizeBytes) ? (cur - entry.sizeBytes) : 0ULL,
+                                            true,
+                                            __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED)) {
+        }
+        updateVramPressure(0);
+    };
     if ((entry.rmMem == nullptr && entry.displaySurf == nullptr) || _rmAdapter == nullptr) {
+        finishInFlight();
         return;
     }
     if (entry.displaySurf != nullptr) {
         nvrm_kpi_display_surface_destroy(_rmAdapter, entry.displaySurf);
     }
     if (entry.rmMem == nullptr) {
+        finishInFlight();
         return;
     }
     if (!drainPagingForRmMemory(entry.rmMem)) {
         NVGFX_LOG("NVAccelerator: quarantining deferred VRAM after failed paging drain");
+        finishInFlight();
         return;
     }
     if (entry.pagingGpuVa != 0 &&
         nvrm_kpi_unmap_gpu_va_checked(_rmAdapter, nullptr, entry.rmMem, entry.pagingGpuVa) != kIOReturnSuccess) {
         NVGFX_LOG("NVAccelerator: quarantining deferred VRAM after failed paging unmap");
+        finishInFlight();
         return;
     }
     if (entry.isSlab) {
@@ -2450,9 +2477,10 @@ void NVAccelerator::releaseDeferredVramFree(const NVDeferredVramFree &entry) {
         nvrm_kpi_free_memory(_rmAdapter, entry.rmMem);
     }
     accountVramFree(entry.sizeBytes);
+    finishInFlight();
 }
 
-bool NVAccelerator::enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entry) {
+bool NVAccelerator::enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entry, bool publish) {
     if ((entry.rmMem == nullptr && entry.displaySurf == nullptr) ||
         _vramReaperCall == nullptr ||
         _vramReaperStopping ||
@@ -2466,7 +2494,9 @@ bool NVAccelerator::enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entr
     _deferredVramFrees[tail] = entry;
     ++_deferredVramCount;
     _deferredVramBytes += entry.sizeBytes;
-    publishReclaimableVramLocked();
+    if (publish) {
+        publishReclaimableVramLocked();
+    }
     if (!_vramReaperScheduled && !_vramReaperRunning) {
         _vramReaperScheduled = true;
         // Enter while holding _vramSlabLock so stop() cannot observe _vramReaperScheduled before submission.
@@ -2520,10 +2550,13 @@ void NVAccelerator::runVramReaper() {
         memset(&_deferredVramFrees[_deferredVramHead], 0, sizeof(entry));
         _deferredVramHead = (_deferredVramHead + 1U) % kMaxDeferredVramFrees;
         --_deferredVramCount;
+        if (entry.sizeBytes > 0) {
+            __atomic_add_fetch(&_inFlightFreeVramBytes, entry.sizeBytes, __ATOMIC_RELAXED);
+        }
         _deferredVramBytes = (_deferredVramBytes >= entry.sizeBytes) ? (_deferredVramBytes - entry.sizeBytes) : 0;
         publishReclaimableVramLocked();
         IOLockUnlock(_vramSlabLock);
-        releaseDeferredVramFree(entry);
+        releaseDeferredVramFree(entry, true);
         IOLockLock(_vramSlabLock);
     }
     _vramReaperRunning = false;
@@ -2563,15 +2596,20 @@ void NVAccelerator::drainDeferredVramFrees(bool stopReaper, bool waitInFlight) {
         memset(&_deferredVramFrees[_deferredVramHead], 0, sizeof(entry));
         _deferredVramHead = (_deferredVramHead + 1U) % kMaxDeferredVramFrees;
         --_deferredVramCount;
+        if (entry.sizeBytes > 0) {
+            __atomic_add_fetch(&_inFlightFreeVramBytes, entry.sizeBytes, __ATOMIC_RELAXED);
+        }
         _deferredVramBytes = (_deferredVramBytes >= entry.sizeBytes) ? (_deferredVramBytes - entry.sizeBytes) : 0;
         publishReclaimableVramLocked();
         IOLockUnlock(_vramSlabLock);
-        releaseDeferredVramFree(entry);
+        releaseDeferredVramFree(entry, true);
         IOLockLock(_vramSlabLock);
     }
     IOLockUnlock(_vramSlabLock);
     if (freeCall != nullptr) {
-        thread_call_free(freeCall);
+        for (uint32_t i = 0U; i < 100U && !thread_call_free(freeCall); ++i) {
+            IOSleep(1);
+        }
     }
 }
 
@@ -2639,11 +2677,14 @@ bool NVAccelerator::acquireParkedVramHandle(uint64_t sizeBytes,
         }
         if (e.scrubFailed) {
             NVDeferredVramFree drop {e.rmMem, e.pagingGpuVa, e.rmDesc.sizeBytes, false, nullptr};
-            if (enqueueDeferredVramFreeLocked(drop)) {
+            if (enqueueDeferredVramFreeLocked(drop, false)) {
                 _parkedVramBytes = (_parkedVramBytes >= e.rmDesc.sizeBytes) ? (_parkedVramBytes - e.rmDesc.sizeBytes) : 0;
                 memset(&e, 0, sizeof(e));
                 droppedFailed = true;
             } else if (syncDropCount < kSyncDropBatch) {
+                if (drop.sizeBytes > 0) {
+                    __atomic_add_fetch(&_inFlightFreeVramBytes, drop.sizeBytes, __ATOMIC_RELAXED);
+                }
                 _parkedVramBytes = (_parkedVramBytes >= e.rmDesc.sizeBytes) ? (_parkedVramBytes - e.rmDesc.sizeBytes) : 0;
                 memset(&e, 0, sizeof(e));
                 syncDrop[syncDropCount++] = drop;
@@ -2685,7 +2726,7 @@ bool NVAccelerator::acquireParkedVramHandle(uint64_t sizeBytes,
     IOLockUnlock(_vramSlabLock);
 
     for (uint32_t i = 0; i < syncDropCount; ++i) {
-        releaseDeferredVramFree(syncDrop[i]);
+        releaseDeferredVramFree(syncDrop[i], true);
     }
     if (!found) {
         return false;
@@ -2753,7 +2794,7 @@ bool NVAccelerator::parkVramHandle(NVRMMemoryHandle *rmMem,
 
     auto flushSyncDropsUnlocked = [&]() {
         for (uint32_t i = 0; i < syncDropCount; ++i) {
-            releaseDeferredVramFree(syncDrop[i]);
+            releaseDeferredVramFree(syncDrop[i], true);
         }
         syncDropCount = 0;
     };
@@ -2764,6 +2805,9 @@ bool NVAccelerator::parkVramHandle(NVRMMemoryHandle *rmMem,
         _parkedVramBytes = (_parkedVramBytes >= e.rmDesc.sizeBytes) ? (_parkedVramBytes - e.rmDesc.sizeBytes) : 0;
         memset(&e, 0, sizeof(e));
         if (!enqueueDeferredVramFreeLocked(drop)) {
+            if (drop.sizeBytes > 0) {
+                __atomic_add_fetch(&_inFlightFreeVramBytes, drop.sizeBytes, __ATOMIC_RELAXED);
+            }
             syncDrop[syncDropCount++] = drop;
             if (syncDropCount == kSyncDropBatch) {
                 IOLockUnlock(_vramSlabLock);
@@ -2900,6 +2944,9 @@ void NVAccelerator::evictParkedVram(uint64_t targetBytes) {
         if (victim >= 0) {
             NVParkedVramEntry &e = _parkedVram[victim];
             drop = NVDeferredVramFree {e.rmMem, e.pagingGpuVa, e.rmDesc.sizeBytes, false, nullptr};
+            if (drop.sizeBytes > 0) {
+                __atomic_add_fetch(&_inFlightFreeVramBytes, drop.sizeBytes, __ATOMIC_RELAXED);
+            }
             _parkedVramBytes = (_parkedVramBytes >= e.rmDesc.sizeBytes) ? (_parkedVramBytes - e.rmDesc.sizeBytes) : 0;
             memset(&e, 0, sizeof(e));
             publishReclaimableVramLocked();
@@ -2908,7 +2955,7 @@ void NVAccelerator::evictParkedVram(uint64_t targetBytes) {
         if (drop.rmMem == nullptr) {
             break;
         }
-        releaseDeferredVramFree(drop);
+        releaseDeferredVramFree(drop, true);
         freedBytes += drop.sizeBytes;
     }
 }

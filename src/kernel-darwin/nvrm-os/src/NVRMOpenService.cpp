@@ -97,8 +97,13 @@ void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRef
                 (void)updatePowerSourceCache(acPlugged, batteryPresent);
                 bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
             } else if ((bits & 4) == 0) {
-                (void)updatePowerSourceCache(acPlugged, batteryPresent);
-                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
+                SInt32 expected = bits;
+                if (!__atomic_compare_exchange_n(&gPowerStateBits, &expected, 1 | 4, false, __ATOMIC_ACQ_REL,
+                                                 __ATOMIC_ACQUIRE)) {
+                    bits = expected;
+                } else {
+                    bits = 1 | 4;
+                }
             }
         }
     }
@@ -892,8 +897,9 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
     }
 
     stopDisplayEvents(adapter);
-    nvkmsQuiesceAuxFlush(adapter, true);
+    nvkmsQuiesceAuxFlush(adapter, false);
     drainNvkmsDevice(adapter);
+    nvkmsQuiesceAuxFlush(adapter, true);
     nvkmsResetBacklight(adapter);
 
     auto *dev = adapter->nvkmsKapiDevice;
@@ -1207,11 +1213,15 @@ bool NVRMOpen::start(IOService *provider) {
         refreshPowerSourceFromService(_powerSourceService, true);
         bool acPlugged = true, batteryPresent = false;
         NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-        NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
+        if (_adapter->pmTransitionLock != nullptr) {
+            NVScopedLock pmGuard(_adapter->pmTransitionLock);
+            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
+        }
     } else {
         bool acPlugged = true, batteryPresent = false;
         NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
-        if (batteryPresent) {
+        if (batteryPresent && _adapter->pmTransitionLock != nullptr) {
+            NVScopedLock pmGuard(_adapter->pmTransitionLock);
             rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
             NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
         }
@@ -1376,6 +1386,7 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
 void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
         stopDisplayClients();
+        teardownPowerSourceMonitoring();
         NVRMOpenRegistry::shutdownAdapter(_adapter);
         if (_pciDevice != nullptr) {
             bar1RestoreFirmware(_pciDevice);
@@ -1406,16 +1417,20 @@ void NVRMOpen::refreshPowerSourceFromService(IOService *service, bool notifyRm) 
     }
 
     const bool changed = NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent);
-    if (notifyRm && changed && _adapter != nullptr && _adapter->rmAdapterInit &&
-        !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
-        rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
-        if (!acPlugged) {
-            NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
-        } else {
-            __atomic_store_n(&_adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+    if (notifyRm && changed && _adapter != nullptr && _adapter->pmTransitionLock != nullptr) {
+        NVScopedLock pmGuard(_adapter->pmTransitionLock);
+        if (_adapter->rmAdapterInit &&
+            !__atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&_adapter->nv.is_shutdown, __ATOMIC_ACQUIRE) == NV_FALSE) {
+            rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
+            if (!acPlugged) {
+                NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
+            } else {
+                __atomic_store_n(&_adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+            }
+            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, false);
+            NVRM_DBG("Power source sync: ac=%u battery=%u", acPlugged ? 1U : 0U, batteryPresent ? 1U : 0U);
         }
-        NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, false);
-        NVRM_DBG("Power source sync: ac=%u battery=%u", acPlugged ? 1U : 0U, batteryPresent ? 1U : 0U);
     }
 }
 

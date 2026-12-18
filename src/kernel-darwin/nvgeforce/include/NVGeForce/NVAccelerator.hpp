@@ -281,6 +281,7 @@ private:
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
     volatile uint64_t _reclaimableVramBytes = 0;
+    volatile uint64_t _inFlightFreeVramBytes = 0;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
     uint32_t _fallbackChannelCount = 0;
@@ -325,8 +326,8 @@ private:
     uint64_t reapVramSlabs(uint32_t keepWarm, uint64_t targetBytes);
     void sweepVramSlabScrubsLocked();
     void sweepParkedVramLocked();
-    void releaseDeferredVramFree(const NVDeferredVramFree &entry);
-    bool enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entry);
+    void releaseDeferredVramFree(const NVDeferredVramFree &entry, bool trackedInFlight = false);
+    bool enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entry, bool publish = true);
     void drainDeferredVramFrees(bool stopReaper, bool waitInFlight = false);
     void runVramReaper();
     static void vramReaperTrampoline(thread_call_param_t p0, thread_call_param_t p1);
