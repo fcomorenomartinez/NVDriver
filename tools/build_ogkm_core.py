@@ -18,6 +18,7 @@ import hashlib
 import lzma
 import os
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -327,34 +328,60 @@ def archive_objects(ar: str, ranlib: str | None, out_lib: Path, objs: Iterable[P
 
 def _apply_patch_file(patch_path: Path, cwd: Path) -> None:
     patch_bin = shutil.which("patch")
+    env = None
     if patch_bin:
-        cmd = [patch_bin, "-p1", "--fuzz=0", "--batch", "-N", "-r", "-", "-i", str(patch_path.resolve())]
+        cmd = [patch_bin, "-p1", "--fuzz=0", "--batch", "-N", "-r", os.devnull, "-i", str(patch_path.resolve())]
     else:
         git_bin = shutil.which("git")
         if not git_bin:
             raise RuntimeError(f"Neither 'patch' nor 'git' found to apply {patch_path.name}")
-        cmd = [git_bin, "apply", "--whitespace=nowarn", str(patch_path.resolve())]
-    r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+        cmd = [git_bin, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(patch_path.resolve())]
+        env = os.environ.copy()
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        env["GIT_CEILING_DIRECTORIES"] = str(cwd.resolve().parent)
+    r = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"Failed to apply OGKM patch {patch_path.name}:\n{r.stdout}\n{r.stderr}")
 
 
+def _validate_ogkm_patch_rel(patch_name: str, rel: str, ogkm_root: Path) -> None:
+    if not rel or "\\" in rel or ".." in Path(rel).parts or Path(rel).is_absolute() or not rel.startswith("src/"):
+        raise RuntimeError(f"OGKM patch {patch_name} targets unsupported path '{rel}'")
+    resolved = (ogkm_root / rel).resolve()
+    if not resolved.is_relative_to(ogkm_root):
+        raise RuntimeError(f"OGKM patch {patch_name} escapes OGKM root via '{rel}'")
+
+
+def _clear_ogkm_objs(work_dir: Path) -> None:
+    # Patched headers (e.g. kern_disp.h, event_api.h) are not tracked via depfiles; rebuild objects cleanly.
+    for sub in ("nvrm/obj", "nvkms/obj"):
+        obj_root = work_dir / sub
+        if obj_root.exists():
+            shutil.rmtree(obj_root)
+
+
 def stage_ogkm_patches(ogkm: Path, work_dir: Path, patch_dir: Path | None) -> tuple[dict[str, Path], Path | None, bool]:
     overlay = work_dir / "patched-ogkm"
-    if not patch_dir or not patch_dir.is_dir():
+    if patch_dir is None:
         if overlay.exists():
             shutil.rmtree(overlay)
+            _clear_ogkm_objs(work_dir)
             print("[PATCH] Cleared stale OGKM patch overlay (building unmodified OGKM)")
             return {}, None, True
         return {}, None, False
+    if not patch_dir.is_dir():
+        raise RuntimeError(f"OGKM patch directory not found: {patch_dir}")
     patches = sorted(p for p in patch_dir.glob("*.patch") if p.is_file())
     if not patches:
         if overlay.exists():
             shutil.rmtree(overlay)
+            _clear_ogkm_objs(work_dir)
             print("[PATCH] Cleared stale OGKM patch overlay (building unmodified OGKM)")
             return {}, None, True
         return {}, None, False
 
+    ogkm_root = ogkm.resolve()
     touched: list[str] = []
     seen: set[str] = set()
     hasher = hashlib.sha256()
@@ -364,15 +391,33 @@ def stage_ogkm_patches(ogkm: Path, work_dir: Path, patch_dir: Path | None) -> tu
         hasher.update(b"\0")
         hasher.update(raw)
         hasher.update(b"\0")
+        prev_was_minus = False
         for line in raw.decode("utf-8").splitlines():
-            if line.startswith("+++ b/"):
-                rel = line[6:].split("\t", 1)[0].strip()
-                if rel and rel != "/dev/null" and rel not in seen:
+            if line.startswith("--- "):
+                old_raw = line[4:].split("\t", 1)[0].strip()
+                if old_raw != "/dev/null":
+                    if not old_raw.startswith("a/"):
+                        raise RuntimeError(f"OGKM patch {p.name} has unsupported header line: {line}")
+                    _validate_ogkm_patch_rel(p.name, old_raw[2:], ogkm_root)
+                prev_was_minus = True
+                continue
+            if prev_was_minus and line.startswith("+++ "):
+                prev_was_minus = False
+                new_raw = line[4:].split("\t", 1)[0].strip()
+                if new_raw == "/dev/null":
+                    raise RuntimeError(f"OGKM patch {p.name} deletes files (unsupported by overlay)")
+                if not new_raw.startswith("b/"):
+                    raise RuntimeError(f"OGKM patch {p.name} has unsupported header line: {line}")
+                rel = new_raw[2:]
+                _validate_ogkm_patch_rel(p.name, rel, ogkm_root)
+                if rel not in seen:
                     seen.add(rel)
                     touched.append(rel)
+                continue
+            prev_was_minus = False
 
     for rel in sorted(touched):
-        orig = ogkm / rel
+        orig = ogkm_root / rel
         if not orig.is_file():
             raise RuntimeError(f"OGKM patch target missing: {orig}")
         hasher.update(rel.encode("utf-8"))
@@ -393,9 +438,10 @@ def stage_ogkm_patches(ogkm: Path, work_dir: Path, patch_dir: Path | None) -> tu
         for rel in touched:
             dst = overlay / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ogkm / rel, dst)
+            shutil.copyfile(ogkm_root / rel, dst)
         for p in patches:
             _apply_patch_file(p, overlay)
+        _clear_ogkm_objs(work_dir)
         stamp.write_text(digest, encoding="utf-8")
         changed = True
         print(f"[PATCH] Applied {len(patches)} OGKM patch(es) ({len(touched)} file(s)) -> {overlay}")
@@ -435,8 +481,18 @@ def build_nvrm_core(
 
     overlay_incs: list[str] = []
     if overlay_dir is not None:
-        for sub in ("kernel/inc", "interface", "inc", "inc/os", "inc/kernel"):
-            cand = overlay_dir / "src" / "nvidia" / sub
+        for sub in (
+            "src/nvidia/kernel/inc",
+            "src/nvidia/interface",
+            "src/nvidia/inc",
+            "src/nvidia/inc/os",
+            "src/nvidia/inc/kernel",
+            "src/nvidia/generated",
+            "src/common/sdk/nvidia/inc",
+            "src/common/shared/inc",
+            "src/common/inc",
+        ):
+            cand = overlay_dir / sub
             if cand.is_dir():
                 overlay_incs.extend(["-I", str(cand.resolve())])
 
@@ -544,12 +600,17 @@ def build_nvrm_core(
         norm = rel.replace("\\", "/")
         if norm in DARWIN_SKIP_NVRM_SRCS:
             continue
-        src = (patched_files or {}).get(f"src/nvidia/{norm}", (nv_dir / norm).resolve())
+        key = posixpath.normpath(f"src/nvidia/{norm}")
+        src = (patched_files or {}).get(key, (nv_dir / norm).resolve())
         obj = make_obj_path(obj_dir, norm)
         extra = spdm_extra if norm in spdm_srcs else []
         jobs.append((src, obj, [cc, *base_flags, *extra, "-c", str(src), "-o", str(obj)], ()))
 
     jobs.append((nvid_c, obj_dir / "g_nvid_string.o", [cc, *base_flags, "-c", str(nvid_c), "-o", str(obj_dir / "g_nvid_string.o")], ()))
+    tgp_bridge = ROOT / "src" / "kernel-darwin" / "nvrm-os" / "src" / "nvrm_tgp_bridge.c"
+    if tgp_bridge.is_file():
+        tgp_obj = obj_dir / "nvrm_tgp_bridge.o"
+        jobs.append((tgp_bridge, tgp_obj, [cc, *base_flags, "-c", str(tgp_bridge), "-o", str(tgp_obj)], ()))
     objs = build_jobs("OGKM-NVRM", jobs, jobs_n, verbose)
     archive_objects(ar, ranlib, out_lib, objs)
     return out_lib
@@ -678,13 +739,15 @@ def build_nvkms_core(
         norm = rel.replace("\\", "/")
         if norm in DARWIN_SKIP_NVKMS_SRCS:
             continue
-        src = (patched_files or {}).get(f"src/nvidia-modeset/{norm}", (kms_dir / norm).resolve())
+        key = posixpath.normpath(f"src/nvidia-modeset/{norm}")
+        src = (patched_files or {}).get(key, (kms_dir / norm).resolve())
         obj = make_obj_path(obj_dir, norm)
         jobs.append((src, obj, [cc, *common_flags, *c_only, "-c", str(src), "-o", str(obj)], ()))
 
     for rel in cxx_srcs:
         norm = rel.replace("\\", "/")
-        src = (patched_files or {}).get(f"src/nvidia-modeset/{norm}", (kms_dir / norm).resolve())
+        key = posixpath.normpath(f"src/nvidia-modeset/{norm}")
+        src = (patched_files or {}).get(key, (kms_dir / norm).resolve())
         obj = make_obj_path(obj_dir, norm)
         jobs.append((src, obj, [cxx, *common_flags, *cxx_only, "-c", str(src), "-o", str(obj)], ()))
 
@@ -737,13 +800,7 @@ def main() -> None:
     print(f"  OUT_DIR   = {out_dir}")
 
     patch_dir = Path(args.patch_dir).resolve() if args.patch_dir else None
-    patched_files, overlay_dir, patches_changed = stage_ogkm_patches(ogkm, work_dir, patch_dir)
-    if patches_changed:
-        # Patched headers (e.g. kern_disp.h, event_api.h) are not tracked via depfiles; rebuild objects cleanly.
-        for sub in ("nvrm/obj", "nvkms/obj"):
-            obj_root = work_dir / sub
-            if obj_root.exists():
-                shutil.rmtree(obj_root)
+    patched_files, overlay_dir, _ = stage_ogkm_patches(ogkm, work_dir, patch_dir)
 
     build_nvrm_core(
         ogkm, work_dir, out_dir / "libnv_kernel.a", cc, ar, ranlib, nv_version,

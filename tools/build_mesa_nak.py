@@ -556,33 +556,55 @@ def get_common_c_defines(is_windows: bool, is_macos: bool) -> list[str]:
 
 def _apply_patch_file(patch_path: Path, cwd: Path) -> None:
     patch_bin = shutil.which("patch")
+    env = None
     if patch_bin:
-        cmd = [patch_bin, "-p1", "--fuzz=0", "--batch", "-N", "-r", "-", "-i", str(patch_path.resolve())]
+        cmd = [patch_bin, "-p1", "--fuzz=0", "--batch", "-N", "-r", os.devnull, "-i", str(patch_path.resolve())]
     else:
         git_bin = shutil.which("git")
         if not git_bin:
             raise RuntimeError(f"Neither 'patch' nor 'git' found to apply {patch_path.name}")
-        cmd = [git_bin, "apply", "--whitespace=nowarn", str(patch_path.resolve())]
-    r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+        cmd = [git_bin, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", str(patch_path.resolve())]
+        env = os.environ.copy()
+        env.pop("GIT_DIR", None)
+        env.pop("GIT_WORK_TREE", None)
+        env["GIT_CEILING_DIRECTORIES"] = str(cwd.resolve().parent)
+    r = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"Failed to apply Mesa patch {patch_path.name}:\n{r.stdout}\n{r.stderr}")
+
+
+def _validate_mesa_patch_rel(patch_name: str, rel: str) -> None:
+    if (
+        not rel
+        or "\\" in rel
+        or ".." in Path(rel).parts
+        or Path(rel).is_absolute()
+        or not rel.startswith("src/nouveau/compiler/")
+    ):
+        raise RuntimeError(
+            f"Mesa patch {patch_name} targets unsupported path '{rel}' (only src/nouveau/compiler/ is overlaid)"
+        )
 
 
 def stage_mesa_patches(mesa: Path, out_dir: Path, patch_dir: Path | None) -> tuple[Path, bool]:
     """Stage src/nouveau/compiler patches into out_dir/patched-mesa without modifying upstream mesa/."""
     orig_nak = mesa / "src" / "nouveau" / "compiler"
     overlay = out_dir / "patched-mesa"
-    if not patch_dir or not patch_dir.is_dir():
+    if patch_dir is None:
         if overlay.exists():
             shutil.rmtree(overlay)
+            invalidate_nak_outputs(out_dir)
             print("[mesa-nak] cleared stale patch overlay (building unmodified Mesa)", flush=True)
             return orig_nak, True
         return orig_nak, False
+    if not patch_dir.is_dir():
+        raise RuntimeError(f"Mesa patch directory not found: {patch_dir}")
 
     patches = sorted(p for p in patch_dir.glob("*.patch") if p.is_file())
     if not patches:
         if overlay.exists():
             shutil.rmtree(overlay)
+            invalidate_nak_outputs(out_dir)
             print("[mesa-nak] cleared stale patch overlay (building unmodified Mesa)", flush=True)
             return orig_nak, True
         return orig_nak, False
@@ -596,26 +618,45 @@ def stage_mesa_patches(mesa: Path, out_dir: Path, patch_dir: Path | None) -> tup
         hasher.update(b"\0")
         hasher.update(raw)
         hasher.update(b"\0")
+        prev_was_minus = False
         for line in raw.decode("utf-8").splitlines():
-            if line.startswith("+++ b/"):
-                rel = line[6:].split("\t", 1)[0].strip()
-                if not rel or rel == "/dev/null":
-                    continue
-                if ".." in Path(rel).parts or not rel.startswith("src/nouveau/compiler/"):
-                    raise RuntimeError(
-                        f"Mesa patch {p.name} targets unsupported path '{rel}' (only src/nouveau/compiler/ is overlaid)"
-                    )
+            if line.startswith("--- "):
+                old_raw = line[4:].split("\t", 1)[0].strip()
+                if old_raw != "/dev/null":
+                    if not old_raw.startswith("a/"):
+                        raise RuntimeError(f"Mesa patch {p.name} has unsupported header line: {line}")
+                    _validate_mesa_patch_rel(p.name, old_raw[2:])
+                prev_was_minus = True
+                continue
+            if prev_was_minus and line.startswith("+++ "):
+                prev_was_minus = False
+                new_raw = line[4:].split("\t", 1)[0].strip()
+                if new_raw == "/dev/null":
+                    raise RuntimeError(f"Mesa patch {p.name} deletes files (unsupported by overlay)")
+                if not new_raw.startswith("b/"):
+                    raise RuntimeError(f"Mesa patch {p.name} has unsupported header line: {line}")
+                rel = new_raw[2:]
+                _validate_mesa_patch_rel(p.name, rel)
                 if rel not in seen:
                     seen.add(rel)
                     touched.append(rel)
+                continue
+            prev_was_minus = False
 
     for rel in sorted(touched):
         orig = mesa / rel
         if not orig.is_file():
             raise RuntimeError(f"Mesa patch target missing: {orig}")
-        hasher.update(rel.encode("utf-8"))
+
+    # Hash the full copied src/nouveau/compiler tree so upstream edits to untouched files refresh the overlay.
+    ignore_suffixes = (".pyc", ".orig", ".rej")
+    for src_file in sorted(p for p in orig_nak.rglob("*") if p.is_file()):
+        rel_parts = src_file.relative_to(orig_nak).parts
+        if "__pycache__" in rel_parts or src_file.name == ".DS_Store" or src_file.name.endswith(ignore_suffixes):
+            continue
+        hasher.update("/".join(rel_parts).encode("utf-8"))
         hasher.update(b"\0")
-        hasher.update(hashlib.sha256(orig.read_bytes()).digest())
+        hasher.update(hashlib.sha256(src_file.read_bytes()).digest())
 
     digest = hasher.hexdigest()
     stamp = overlay / ".stamp"
@@ -636,6 +677,7 @@ def stage_mesa_patches(mesa: Path, out_dir: Path, patch_dir: Path | None) -> tup
     )
     for p in patches:
         _apply_patch_file(p, overlay)
+    invalidate_nak_outputs(out_dir)
     stamp.write_text(digest, encoding="utf-8")
     print(f"[mesa-nak] applied {len(patches)} Mesa patch(es) ({len(touched)} file(s)) -> {overlay}", flush=True)
     return staged_nak, True
@@ -662,7 +704,7 @@ def invalidate_nak_outputs(out_dir: Path) -> None:
 
 
 def get_include_dirs(mesa: Path, gen: Path, nak_dir: Path | None = None) -> list[Path]:
-    return [
+    dirs = [
         gen,
         gen / "util",
         gen / "util" / "format",
@@ -672,6 +714,10 @@ def get_include_dirs(mesa: Path, gen: Path, nak_dir: Path | None = None) -> list
         gen / "nouveau" / "headers",
         gen / "nouveau" / "nil",
         mesa / "include",
+    ]
+    if nak_dir is not None and nak_dir != (mesa / "src" / "nouveau" / "compiler"):
+        dirs.append(nak_dir.parents[1])
+    dirs.extend([
         mesa / "src",
         mesa / "src" / "util",
         mesa / "src" / "util" / "format",
@@ -682,7 +728,8 @@ def get_include_dirs(mesa: Path, gen: Path, nak_dir: Path | None = None) -> list
         mesa / "src" / "nouveau" / "headers" / "nvidia" / "classes",
         nak_dir if nak_dir is not None else (mesa / "src" / "nouveau" / "compiler"),
         mesa / "src" / "nouveau" / "nil",
-    ]
+    ])
+    return dirs
 
 
 def generate_mesa_sources(
@@ -1730,9 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
         c_defines.append("-DNDEBUG")
 
     patch_dir = Path(args.patch_dir).resolve() if args.patch_dir else None
-    nak_dir, patches_changed = stage_mesa_patches(mesa, out_dir, patch_dir)
-    if patches_changed:
-        invalidate_nak_outputs(out_dir)
+    nak_dir, _ = stage_mesa_patches(mesa, out_dir, patch_dir)
 
     crates = fetch_and_extract_crates(mesa, crates_dir)
     gen = out_dir / "gen"
