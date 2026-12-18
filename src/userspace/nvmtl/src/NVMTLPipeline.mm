@@ -1542,7 +1542,8 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
 }
 
 @implementation NVMTLFunction {
-    NVMTLDevice *_nvDevice;
+    __weak NVMTLDevice *_nvDevice;
+    NVMTLDevice *_ownedDevice;
     NSString *_name;
     NSString *_entryName;
     MTLFunctionType _functionType;
@@ -1562,6 +1563,9 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
 }
 - (id)device {
     return _nvDevice;
+}
+- (void)nvDetachDeviceOwner {
+    _ownedDevice = nil;
 }
 - (NSString *)name {
     return _name;
@@ -1660,6 +1664,7 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
         return nil;
     }
     _nvDevice = device;
+    _ownedDevice = device;
     _name = [name copy];
     _entryName = (entryName.length > 0u) ? [entryName copy] : _name;
     _functionType = toMtlFunctionType(stage);
@@ -1757,7 +1762,8 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
 @end
 
 @implementation NVMTLLibrary {
-    NVMTLDevice *_nvDevice;
+    __weak NVMTLDevice *_nvDevice;
+    NVMTLDevice *_ownedDevice;
     NSData *_metallibData;
     std::vector<NVAirMetallibEntry> _entries;
     NSArray<NSString *> *_functionNames;
@@ -1770,6 +1776,9 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
 }
 - (id)device {
     return _nvDevice;
+}
+- (void)nvDetachDeviceOwner {
+    _ownedDevice = nil;
 }
 - (NSArray<NSString *> *)functionNames {
     return _functionNames;
@@ -1807,6 +1816,7 @@ static void copyReflectionHwCbufs(const NVAirReflection &refl, NVMTLStageHwCbufs
     }
 
     _nvDevice = device;
+    _ownedDevice = device;
     _metallibData = [data copy];
     if (total > 0u) {
         _entries.resize(total);
@@ -3319,7 +3329,8 @@ struct NVMTLComputeVariant {
 };
 
 @implementation NVMTLComputePipelineState {
-    NVMTLDevice *_nvDevice;
+    __weak NVMTLDevice *_nvDevice;
+    NVMTLDevice *_ownedDevice;
     id<MTLFunction> _computeFunction;
     MTLLinkedFunctions *_linkedFunctions;
     NSArray<id<MTLDynamicLibrary>> *_preloadedLibraries;
@@ -3343,8 +3354,16 @@ struct NVMTLComputeVariant {
     uint64_t _icbTemplateGpuVa;
     MTLComputePipelineReflection *_storedReflection;
     MTLSize _requiredThreadsPerThreadgroupValue;
+    uint8_t _nvConvKind;
+    uint64_t _nvConvPipelineId;
 }
 
+- (uint8_t)nvConvKind {
+    return _nvConvKind;
+}
+- (uint64_t)nvConvPipelineId {
+    return _nvConvPipelineId;
+}
 - (BOOL)isOpenCL {
     return _openCL;
 }
@@ -3365,6 +3384,12 @@ struct NVMTLComputeVariant {
 }
 - (NVMTLDevice *)nvDevice {
     return _nvDevice;
+}
+- (void)nvDetachDeviceOwner {
+    _ownedDevice = nil;
+    if ([_computeFunction isKindOfClass:[NVMTLFunction class]]) {
+        [static_cast<NVMTLFunction *>(_computeFunction) nvDetachDeviceOwner];
+    }
 }
 - (MTLComputePipelineReflection *)reflectionWithOptions:(MTLPipelineOption)options {
     if (!(options & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo))) {
@@ -3672,6 +3697,38 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
         return fail(NVAIR_ERR_OUT_OF_MEMORY, @"Cannot upload compute shader code");
     buildComputeBindingSummary(_airResult, &_bindingSummary);
     _shaderBuffer = _codeSlice.backingBuffer;
+    // Note: MPSGraph NDArray kernels legitimately declare a scratch threadgroup(0) slot
+    // and air.read_write on tensor slots 0..nar-1, while parameter slots 23 and 29 are read-only.
+    if (!_openCL && _computeFunction != nil && reflection.num_inline_samplers == 0u &&
+        _bindingSummary.activeTexMask[0] == 0ull && _bindingSummary.activeTexMask[1] == 0ull &&
+        !_bindingSummary.hasIndirectArgBuf) {
+        static constexpr uint32_t kAllowedBufMask =
+            (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 23) | (1u << 29);
+        static constexpr uint32_t kRequiredBufMask =
+            (1u << 0) | (1u << 1) | (1u << 2) | (1u << 23) | (1u << 29);
+        bool hasSampler = false;
+        for (uint32_t bi = 0u; bi < reflection.num_bindings; ++bi) {
+            if (reflection.bindings[bi].kind == NVAIR_BINDING_SAMPLER) {
+                hasSampler = true;
+                break;
+            }
+        }
+        if (!hasSampler && (_bindingSummary.activeBufMask & ~kAllowedBufMask) == 0u &&
+            (_bindingSummary.activeBufMask & kRequiredBufMask) == kRequiredBufMask &&
+            ((_bindingSummary.bufAcc[23] | _bindingSummary.bufAcc[29]) & kNVMTLResAccessWrite) == 0u) {
+            NSString *fnName = _computeFunction.name;
+            if ([fnName isEqualToString:@"ndArrayConvolution2D"]) {
+                _nvConvKind = 1u;
+            } else if ([fnName isEqualToString:@"depthwiseConv_3x3"] ||
+                       [fnName isEqualToString:@"depthwiseConv3d_cFirst"]) {
+                _nvConvKind = 2u;
+            }
+        }
+    }
+    if (_nvConvKind != 0u) {
+        static std::atomic<uint64_t> sNextNvConvPipelineId {1ull};
+        _nvConvPipelineId = sNextNvConvPipelineId.fetch_add(1ull, std::memory_order_relaxed);
+    }
     return YES;
 }
 
@@ -3758,6 +3815,7 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
     }
 
     _nvDevice = device;
+    _ownedDevice = device;
     _computeFunction = function;
     _linkedFunctions = desc.linkedFunctions;
     NSMutableArray<id<MTLDynamicLibrary>> *preloaded = [NSMutableArray array];
@@ -3894,6 +3952,7 @@ static bool computeVariantInlineSamplersMatch(const NVAirShaderResult *base, con
         return nil;
     }
     _nvDevice = device;
+    _ownedDevice = device;
     _airResult = result;
     if (![self finalizeComputeResultWithDevice:device reqMaxThreads:maxThreads error:error]) {
         return nil;

@@ -271,6 +271,8 @@ struct NVMTLGpuSlabAlloc {
 - (void)releaseBar1Bytes:(uint64_t)bytes;
 @property(nonatomic, readonly) BOOL compressionSupported;
 @property(nonatomic, readonly) uint32_t linearClampTscSlot;
+- (void *)nvConvContextPtr;
+- (void)setNvConvContext:(nullable id)ctx;
 
 - (BOOL)ensureDirtyRingReady;
 - (void)notifyDirtyBufferRangeForResource:(MTLIOAccelResource *)resource
@@ -1022,6 +1024,7 @@ static constexpr uint32_t kNVMTLFenceStageBlit = (1u << 3);
              functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
 - (nullable id<MTLFunction>)newFunctionWithPluginData:(nullable NSData *)pluginData bitcodeType:(uint8_t)bitcodeType;
 - (nullable id)reflectionWithOptions:(MTLPipelineOption)options;
+- (void)nvDetachDeviceOwner;
 @end
 
 @interface NVMTLLibrary : NSObject
@@ -1041,6 +1044,7 @@ static constexpr uint32_t kNVMTLFenceStageBlit = (1u << 3);
                                                 error:(NSError *_Nullable *_Nullable)error;
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                 completionHandler:(void (^)(id<MTLFunction> _Nullable function, NSError *_Nullable error))completionHandler;
+- (void)nvDetachDeviceOwner;
 @end
 
 struct NVMTLStageHwCbufs {
@@ -1143,6 +1147,8 @@ struct NVMTLStageHwCbufs {
 @property(nonatomic, readonly) NSUInteger threadExecutionWidth;
 @property(nonatomic, readonly) NSUInteger staticThreadgroupMemoryLength;
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
+@property(nonatomic, readonly) uint8_t nvConvKind;
+@property(nonatomic, readonly) uint64_t nvConvPipelineId;
 @property(nonatomic, readonly) BOOL isOpenCL;
 @property(nonatomic, strong, nullable) MTLComputePipelineReflection *storedReflection;
 @property(nonatomic, assign) MTLSize requiredThreadsPerThreadgroupValue;
@@ -1150,6 +1156,7 @@ struct NVMTLStageHwCbufs {
 - (MTLSize)requiredThreadsPerThreadgroup;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
+- (void)nvDetachDeviceOwner;
 
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(MTLSize)threads
@@ -1543,8 +1550,33 @@ uint64_t nvmtlSubRectBackingKey(NVMTLTexture *_Nullable root);
 - (void)nvDispatchThreadgroupsWithIndirectBufferVa:(uint64_t)indVa threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)nvSampleTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier;
 - (void)nvBarrierWithFullFlush;
+- (NVMTLDevice *)nvConvDevice;
+- (NVMTLCommandBuffer *)nvConvCommandBuffer;
+- (nullable NVMTLComputePipelineState *)nvConvPipeline;
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline;
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(nullable NSUInteger *)outOffset;
+- (const uint8_t *)nvConvKpBytes;
+- (uint32_t)nvConvKpLen;
+- (const uint8_t *)nvConvCpBytes;
+- (uint32_t)nvConvCpLen;
+- (BOOL)nvConvIn;
+- (void)setNvConvIn:(BOOL)inFlight;
+- (void)nvConvSaveSlot:(uint32_t)index into:(struct NVMTLConvSavedSlot *)outSlot;
+- (void)nvConvRestoreSlot:(uint32_t)index from:(const struct NVMTLConvSavedSlot *)inSlot;
 @end
 
+struct NVMTLConvSavedSlot {
+    id<MTLBuffer> _Nullable buf = nil;
+    NSUInteger offset = 0u;
+    uint64_t baseVa = 0ull;
+    uint64_t bufLen = 0ull;
+    uint64_t cbufVa = 0ull;
+    uint32_t cbufSize = 0u;
+    bool bound = false;
+    bool rawVa = false;
+};
+
+BOOL NVMTLTensorConvTryDispatch(NVMTLComputeCommandEncoder *enc, MTLSize grid, MTLSize tg);
 void NVMTLTensorGemmEnsureInstalled(void);
 
 @interface NVMTLBinaryArchive : NSObject

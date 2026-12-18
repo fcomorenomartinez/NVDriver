@@ -7934,6 +7934,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     uint64_t _csBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _csBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
     NSUInteger _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+    uint8_t _nvcKP[528];
+    uint32_t _nvcKPLen;
+    uint8_t _nvcCP[272];
+    uint32_t _nvcCPLen;
+    BOOL _nvcIn;
     uint32_t _boundBufMask;
     uint32_t _rawVaBufMask;
     uint64_t _boundTexMask[2];
@@ -7961,6 +7966,86 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)resetHazardTracking {
     [_cmdBuf resetComputeHazardState];
+}
+
+- (NVMTLDevice *)nvConvDevice {
+    return _nvDevice;
+}
+- (NVMTLCommandBuffer *)nvConvCommandBuffer {
+    return _cmdBuf;
+}
+- (nullable NVMTLComputePipelineState *)nvConvPipeline {
+    return _pipeline;
+}
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline {
+    if (pipeline) {
+        [self setComputePipelineState:static_cast<id<MTLComputePipelineState>>(pipeline)];
+    } else {
+        _pipeline = nil;
+    }
+}
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(nullable NSUInteger *)outOffset {
+    if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return nil;
+    }
+    if (outOffset) {
+        *outOffset = _csBufOffsets[index];
+    }
+    return _csBufObjs[index];
+}
+- (const uint8_t *)nvConvKpBytes {
+    return _nvcKP;
+}
+- (uint32_t)nvConvKpLen {
+    return _nvcKPLen;
+}
+- (const uint8_t *)nvConvCpBytes {
+    return _nvcCP;
+}
+- (uint32_t)nvConvCpLen {
+    return _nvcCPLen;
+}
+- (BOOL)nvConvIn {
+    return _nvcIn;
+}
+- (void)setNvConvIn:(BOOL)inFlight {
+    _nvcIn = inFlight;
+}
+- (void)nvConvSaveSlot:(uint32_t)index into:(NVMTLConvSavedSlot *)outSlot {
+    if (!outSlot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    outSlot->buf = _csBufObjs[index];
+    outSlot->offset = _csBufOffsets[index];
+    outSlot->baseVa = _csBufBaseVa[index];
+    outSlot->bufLen = _csBufLen[index];
+    outSlot->cbufVa = _cbuf.buffers[index];
+    outSlot->cbufSize = _cbuf.buffer_sizes[index];
+    outSlot->bound = (_boundBufMask & (1u << index)) != 0u;
+    outSlot->rawVa = (_rawVaBufMask & (1u << index)) != 0u;
+}
+- (void)nvConvRestoreSlot:(uint32_t)index from:(const NVMTLConvSavedSlot *)inSlot {
+    if (!inSlot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    _csBufObjs[index] = inSlot->buf;
+    _csBufOffsets[index] = inSlot->offset;
+    _csBufBaseVa[index] = inSlot->baseVa;
+    _csBufLen[index] = inSlot->bufLen;
+    if (inSlot->bound) {
+        _boundBufMask |= (1u << index);
+    } else {
+        _boundBufMask &= ~(1u << index);
+    }
+    if (inSlot->rawVa) {
+        _rawVaBufMask |= (1u << index);
+    } else {
+        _rawVaBufMask &= ~(1u << index);
+    }
+    _cbuf.buffers[index] = inSlot->cbufVa;
+    _cbuf.buffer_sizes[index] = inSlot->cbufSize;
+    _dirtyBufSlotsMask |= (1u << index);
+    _cbufDirty = true;
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
@@ -7994,6 +8079,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     memset(_csBufBaseVa, 0, sizeof(_csBufBaseVa));
     memset(_csBufLen, 0, sizeof(_csBufLen));
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
+    _nvcKPLen = 0u;
+    _nvcCPLen = 0u;
+    _nvcIn = NO;
     return self;
 }
 
@@ -8060,6 +8148,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (index == 23u) {
+        _nvcKPLen = 0u;
+    } else if (index == 29u) {
+        _nvcCPLen = 0u;
+    }
     buffer = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(buffer));
     uint64_t baseVa = 0u;
     uint64_t totalLen = 0u;
@@ -8099,6 +8192,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
+    }
+    if (index == 23u) {
+        _nvcKPLen = 0u;
+    } else if (index == 29u) {
+        _nvcCPLen = 0u;
     }
     _csBufOffsets[index] = offset;
     const uint64_t baseVa = _csBufBaseVa[index];
@@ -8199,6 +8297,21 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _rawVaBufMask &= ~(1u << index);
     _csBufBaseVa[index] = 0u;
     _csBufLen[index] = 0u;
+    if (index == 23u) {
+        if (length <= sizeof(_nvcKP)) {
+            memcpy(_nvcKP, bytes, length);
+            _nvcKPLen = static_cast<uint32_t>(length);
+        } else {
+            _nvcKPLen = 0u;
+        }
+    } else if (index == 29u) {
+        if (length == sizeof(_nvcCP) || length == 144u) {
+            memcpy(_nvcCP, bytes, length);
+            _nvcCPLen = static_cast<uint32_t>(length);
+        } else {
+            _nvcCPLen = 0u;
+        }
+    }
     memcpy(slab.cpuPtr, bytes, length);
     _cbuf.buffers[index] = slab.gpuVa;
     _cbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
@@ -9006,6 +9119,13 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         [_cmdBuf markComputePipelineError];
         return;
     }
+    if (!_invalidBindings && !_nvcIn && _dispatchType == MTLDispatchTypeSerial &&
+        threadgroupsPerGrid.width > 0u && threadgroupsPerGrid.height > 0u && threadgroupsPerGrid.depth > 0u &&
+        _nvDevice.hwInfo && _nvDevice.hwInfo->sm >= 75u &&
+        _pipeline && _pipeline.nvConvKind != 0u &&
+        NVMTLTensorConvTryDispatch(self, threadgroupsPerGrid, threadsPerThreadgroup)) {
+        return;
+    }
     MTLSize totalThreads = MTLSizeMake(threadgroupsPerGrid.width * threadsPerThreadgroup.width,
                                        threadgroupsPerGrid.height * threadsPerThreadgroup.height,
                                        threadgroupsPerGrid.depth * threadsPerThreadgroup.depth);
@@ -9629,6 +9749,11 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                         atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
+    }
+    if (index == 23u) {
+        _nvcKPLen = 0u;
+    } else if (index == 29u) {
+        _nvcCPLen = 0u;
     }
     static Class sClsBuf = [NVMTLBuffer class];
 

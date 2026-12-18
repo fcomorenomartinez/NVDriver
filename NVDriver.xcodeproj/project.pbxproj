@@ -151,6 +151,7 @@
 				Info.plist,
 				src/nvmtl_internal.hpp,
 				src/nvmtl_private_abi.hpp,
+				src/NVMTLTensorConv.metal,
 			);
 			target = CC83080930C690A3002A95C0 /* NVMTLDriver */;
 		};

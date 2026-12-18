@@ -888,6 +888,8 @@ struct NVMTLShaderUpload {
     NVMTLBuffer *_statusPageBuffer;
     const NVSharedStatusPage *_statusPage;
     std::atomic<bool> _ioregResetGenDenied;
+    id _nvConvContext;
+    std::atomic<void *> _nvConvContextPtr;
 
     NVMTLBuffer *_descriptorBuffer;
     uint8_t *_descriptorCpu;
@@ -1616,6 +1618,8 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
             _iosurfCacheBytes = 0u;
         }
     }
+    _nvConvContextPtr.store(nullptr, std::memory_order_release);
+    _nvConvContext = nil;
     _iosurfTeardownQueue = nil;
     _statusPage = nullptr;
     _statusPageBuffer = nil;
@@ -1839,6 +1843,13 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
 }
 - (BOOL)compressionSupported {
     return _compressionSupported;
+}
+- (void *)nvConvContextPtr {
+    return _nvConvContextPtr.load(std::memory_order_acquire);
+}
+- (void)setNvConvContext:(nullable id)ctx {
+    _nvConvContext = ctx;
+    _nvConvContextPtr.store((__bridge void *)ctx, std::memory_order_release);
 }
 - (BOOL)reserveBar1Bytes:(uint64_t)bytes {
     auto &counter = _internalBar1Bytes;
