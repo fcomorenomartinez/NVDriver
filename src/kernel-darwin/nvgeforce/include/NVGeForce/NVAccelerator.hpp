@@ -123,6 +123,7 @@ private:
     IOLock *_statusLock = nullptr;
     friend class NVVideoSession;
     NVVideoSession *_deferredVideo = nullptr;
+    IOService *_appleAvd = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();
     IOLock *_propertyLock = nullptr;
