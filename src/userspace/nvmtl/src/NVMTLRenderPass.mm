@@ -121,6 +121,7 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
         [cmdBuf markPushBufferError];
         return nullptr;
     }
+    static const SEL yInvert = sel_registerName("yInvert");
     auto &rp = pass->hw;
     rp.layer_count = static_cast<uint32_t>(std::max<NSUInteger>(1u, descriptor.renderTargetArrayLength));
     auto attach = [&](MTLRenderPassAttachmentDescriptor *att, Attachment &slot, NVMTLSubresource &src) {
@@ -139,7 +140,7 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
                                       att.resolveLevel,
                                       att.resolveSlice,
                                       att.resolveDepthPlane,
-                                      readFlag(att, sel_registerName("yInvert")),
+                                      readFlag(att, yInvert),
                                       false};
         return true;
     };
@@ -225,8 +226,10 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     if (@available(macOS 26.0, *)) {
         pass->visibilityAccumulate = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
     }
-    pass->openGLMode = readFlag(descriptor, sel_registerName("openGLModeEnabled"));
-    pass->pointCoordYFlip = readFlag(descriptor, sel_registerName("pointCoordYFlipEnabled"));
+    static const SEL openGLModeEnabled = sel_registerName("openGLModeEnabled");
+    pass->openGLMode = readFlag(descriptor, openGLModeEnabled);
+    static const SEL pointCoordYFlipEnabled = sel_registerName("pointCoordYFlipEnabled");
+    pass->pointCoordYFlip = readFlag(descriptor, pointCoordYFlipEnabled);
     MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
     for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
         auto *att = buffers[i];
