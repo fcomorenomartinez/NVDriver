@@ -395,6 +395,7 @@ public:
     virtual void affectedByHardwareReset(bool causedReset, unsigned int reason) APPLE_KEXT_OVERRIDE;
     virtual bool commandQueueStart() APPLE_KEXT_OVERRIDE;
     virtual void commandQueueStop() APPLE_KEXT_OVERRIDE;
+    virtual bool canSubmitCommandBuffer() APPLE_KEXT_OVERRIDE;
     virtual IOReturn setPriority(eIOAccelCommandQueuePriority priority) APPLE_KEXT_OVERRIDE;
     virtual IOAccelSegmentResourceList *parseSegmentList(IOAccelShared2 *shared,
                                                          const IOAccelSegmentResourceListHeader *header,

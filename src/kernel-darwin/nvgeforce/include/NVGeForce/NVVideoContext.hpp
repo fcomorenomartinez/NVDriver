@@ -36,6 +36,7 @@ public:
     static NVVideoContext *withAccelerator(NVAccelerator *accel);
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual void contextStop() APPLE_KEXT_OVERRIDE;
+    virtual bool canSubmitCommandBuffer() APPLE_KEXT_OVERRIDE;
     virtual void processSidebandToken(IOAccelCommandStreamInfo &info) APPLE_KEXT_OVERRIDE;
     virtual void discardSidebandToken(IOAccelCommandStreamInfo &info) APPLE_KEXT_OVERRIDE;
 };

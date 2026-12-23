@@ -1551,6 +1551,30 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) {
            __atomic_load_n(&_modeChanging, __ATOMIC_ACQUIRE);
 }
 
+OSDefineMetaClassAndStructors(NVSharedUserClient, IOAccelSharedUserClient2);
+
+NVSharedUserClient *NVSharedUserClient::withAccelerator(NVAccelerator *accel) {
+    // The family initializes the client after it is created.
+    auto *client = OSTypeAlloc(NVSharedUserClient);
+    if (client != nullptr) {
+        client->_accel = accel;
+    }
+    return client;
+}
+
+IOReturn NVSharedUserClient::externalMethod(uint32_t selector,
+                                            IOExternalMethodArguments *arguments,
+                                            IOExternalMethodDispatch *dispatch,
+                                            OSObject *target,
+                                            void *reference) {
+    // Several of these calls wire memory at once, without asking canSubmitCommandBuffer(): creating a resource, or
+    // making a list of them non-volatile. They all need the accelerator lock, which is not held yet here.
+    while (_accel != nullptr && _accel->clientsHeld()) {
+        IOSleep(5);
+    }
+    return IOAccelSharedUserClient2::externalMethod(selector, arguments, dispatch, target, reference);
+}
+
 OSDefineMetaClassAndStructors(NVShared, super);
 
 NVShared *NVShared::withAccelerator(NVAccelerator *accel) {
@@ -4036,7 +4060,9 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
                 _bindings[i].kind = NV_MMU_PTE_KIND_INVALID;
         }
     }
-    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr) {
+    // IOSurface gets here without going through a client that can be held. While RM is in standby nothing can be wired,
+    // and trying would only evict other resources: residency is acquired on the next preparation instead.
+    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr && !(_accel != nullptr && _accel->clientsHeld())) {
         (void)wire();
         if (_rmMem == nullptr && _accel != nullptr) {
             if (_accel->freeToPrepareMemory(this)) {

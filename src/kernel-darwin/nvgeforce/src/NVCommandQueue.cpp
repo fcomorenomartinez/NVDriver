@@ -2128,6 +2128,8 @@ void NVChannel::recoverIfFaulted() {
     }
 }
 
+bool NVCommandQueue::canSubmitCommandBuffer() { return _accel == nullptr || !_accel->clientsHeld(); }
+
 void NVChannel::quiesceForSleep() {
     if (_ringLock == nullptr) {
         return;

@@ -101,6 +101,22 @@ public:
     virtual void free() APPLE_KEXT_OVERRIDE;
 };
 
+class NVSharedUserClient : public IOAccelSharedUserClient2 {
+    OSDeclareDefaultStructors(NVSharedUserClient);
+    typedef IOAccelSharedUserClient2 super;
+
+private:
+    NVAccelerator *_accel = nullptr;
+
+public:
+    static NVSharedUserClient *withAccelerator(NVAccelerator *accel);
+    virtual IOReturn externalMethod(uint32_t selector,
+                                    IOExternalMethodArguments *arguments,
+                                    IOExternalMethodDispatch *dispatch = NULL,
+                                    OSObject *target = NULL,
+                                    void *reference = NULL) APPLE_KEXT_OVERRIDE;
+};
+
 class NVTask : public IOAccelTask {
     OSDeclareDefaultStructors(NVTask);
     typedef IOAccelTask super;

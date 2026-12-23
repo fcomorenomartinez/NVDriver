@@ -223,6 +223,11 @@ private:
     uint64_t _ptimerCalibGpuNs = 0;
     bool _ptimerSuspended = false;
 
+    // Clients are held from the start of the sleep transition until channels are open again. The deadline is awake
+    // time: a GPU that never comes back must not park them for good.
+    bool _clientHold = false;
+    uint64_t _clientHoldDeadline = 0;
+
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
 
@@ -400,6 +405,15 @@ public:
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();
+    // Work prepared while RM is in standby fails to map and would still be submitted, faulting on resume. Command
+    // queues and contexts answer IOAcceleratorFamily2 with this, which waits with the accelerator lock released: the
+    // family runs the sleep and wake callbacks under that lock, so waiting any deeper could block them.
+    bool clientsHeld() const {
+        return __atomic_load_n(&_clientHold, __ATOMIC_ACQUIRE) &&
+               mach_absolute_time() < __atomic_load_n(&_clientHoldDeadline, __ATOMIC_ACQUIRE);
+    }
+    virtual IOReturn newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler)
+        APPLE_KEXT_OVERRIDE;
     void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
     void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
@@ -445,6 +459,10 @@ public:
     virtual bool submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAccelResource2 *dst) APPLE_KEXT_OVERRIDE;
 
     virtual IOAccelShared2 *newShared() APPLE_KEXT_OVERRIDE;
+    virtual IOAccelSharedUserClient2 *newSharedUserClient() APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareVidMemory(IOAccelVidMemory *mem, bool wait, bool force) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareVidMap(IOAccelMemoryMap *map, bool wait, bool force) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareSysMap(IOAccelMemoryMap *map, bool wait) APPLE_KEXT_OVERRIDE;
     virtual IOAccelCommandQueue *newCommandQueue() APPLE_KEXT_OVERRIDE;
     virtual IOAccelBlockFence *newBlockFence() APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayPipe *newDisplayPipe() APPLE_KEXT_OVERRIDE;

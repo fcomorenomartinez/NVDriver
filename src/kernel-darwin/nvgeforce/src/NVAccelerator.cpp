@@ -3359,6 +3359,14 @@ uint64_t NVAccelerator::calcMaxGPUPhysicalMemoryBytes(unsigned long long totalSy
     return (third + kGiB - 1ULL) & ~(kGiB - 1ULL);
 }
 
+IOReturn NVAccelerator::newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler) {
+    // A client opened during the transition would get no GPU address space and fail for good.
+    while (clientsHeld()) {
+        IOSleep(5);
+    }
+    return super::newUserClient(owningTask, securityID, type, handler);
+}
+
 void NVAccelerator::pmPreSuspendCallback(void *context) {
     auto *self = static_cast<NVAccelerator *>(context);
     if (self != nullptr) {
@@ -3370,6 +3378,7 @@ void NVAccelerator::pmPostResumeCallback(void *context) {
     auto *self = static_cast<NVAccelerator *>(context);
     if (self != nullptr) {
         self->handlePostResume();
+        __atomic_store_n(&self->_clientHold, false, __ATOMIC_RELEASE);
     }
 }
 
@@ -3382,6 +3391,10 @@ void NVAccelerator::handlePreSuspend() {
         if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
             return;
         }
+        uint64_t interval = 0;
+        nanoseconds_to_absolutetime(15ULL * 1000000000ULL, &interval);
+        __atomic_store_n(&_clientHoldDeadline, mach_absolute_time() + interval, __ATOMIC_RELEASE);
+        __atomic_store_n(&_clientHold, true, __ATOMIC_RELEASE);
         NVScopedLock stampGuard(_stampAllocLock);
         __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
     }
@@ -3529,9 +3542,11 @@ void NVAccelerator::systemDidWake() {
     super::systemDidWake();
     if (resumed != kIOReturnSuccess) {
         NVGFX_LOG("NVAccelerator: GPU resume failed (0x%x), keeping the accelerator quiesced", resumed);
+        __atomic_store_n(&_clientHold, false, __ATOMIC_RELEASE);
         return;
     }
     handlePostResume();
+    __atomic_store_n(&_clientHold, false, __ATOMIC_RELEASE);
 }
 
 bool NVAccelerator::configureDevice(IOPCIDevice *pci) {
@@ -3549,6 +3564,22 @@ IOAccelDisplayPipe *NVAccelerator::newDisplayPipe() {
 }
 
 IOAccelShared2 *NVAccelerator::newShared() { return NVShared::withAccelerator(this); }
+
+IOAccelSharedUserClient2 *NVAccelerator::newSharedUserClient() { return NVSharedUserClient::withAccelerator(this); }
+
+// The family evicts other clients' memory when a wire or a mapping fails. While RM is in standby they all fail, so
+// evicting makes no room: it only takes memory away from work that is still going to use it.
+bool NVAccelerator::freeWaitToPrepareVidMemory(IOAccelVidMemory *mem, bool wait, bool force) {
+    return !clientsHeld() && super::freeWaitToPrepareVidMemory(mem, wait, force);
+}
+
+bool NVAccelerator::freeWaitToPrepareVidMap(IOAccelMemoryMap *map, bool wait, bool force) {
+    return !clientsHeld() && super::freeWaitToPrepareVidMap(map, wait, force);
+}
+
+bool NVAccelerator::freeWaitToPrepareSysMap(IOAccelMemoryMap *map, bool wait) {
+    return !clientsHeld() && super::freeWaitToPrepareSysMap(map, wait);
+}
 
 IOAccelCommandQueue *NVAccelerator::newCommandQueue() { return NVCommandQueue::withAccelerator(this); }
 

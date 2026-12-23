@@ -79,13 +79,13 @@ public:
                                                                                     unsigned long,
                                                                                     unsigned long);
     virtual void freeAllGPUMappings();
-    virtual void freeWaitToPrepareVidMemory(IOAccelVidMemory *, bool, bool);
-    virtual void freeWaitToPrepareVidMap(IOAccelMemoryMap *, bool, bool);
+    virtual bool freeWaitToPrepareVidMemory(IOAccelVidMemory *, bool, bool);
+    virtual bool freeWaitToPrepareVidMap(IOAccelMemoryMap *, bool, bool);
     virtual void unwireAllVidMemory();
     virtual void freeAllVidMemoryMappings();
     virtual void pageoffSurfaceInLinear();
-    virtual void freeWaitToPrepareSysMemory(IOAccelSysMemory *, bool);
-    virtual void freeWaitToPrepareSysMap(IOAccelMemoryMap *, bool);
+    virtual bool freeWaitToPrepareSysMemory(IOAccelSysMemory *, bool);
+    virtual bool freeWaitToPrepareSysMap(IOAccelMemoryMap *, bool);
     virtual void collectGartWirings();
     virtual void unwireAllSysMemory();
     virtual void freeAllSysMemoryMappings();
