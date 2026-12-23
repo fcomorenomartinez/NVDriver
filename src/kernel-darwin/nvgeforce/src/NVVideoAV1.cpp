@@ -274,7 +274,7 @@ uint32_t NVVideoAv1Upload::encode(const NVAV1Plan &plan,
     push.write(NVC9B0_SET_COLOC_DATA_OFFSET, NVDecPush::address(area + l.mvOffset[plan.slot]));
     push.write(NVC9B0_SET_NVDEC_STATUS_OFFSET, NVDecPush::address(upload + offsetof(NVVideoAv1Upload, status)));
     if (plan.applyGrain) {
-        const uint64_t dispBase = area + static_cast<uint64_t>(kNVAV1DisplaySlot) * l.stride;
+        const uint64_t dispBase = area + static_cast<uint64_t>(plan.outputSlot) * l.stride;
         push.write(NVC9B0_SET_DISPLAY_BUF_SIZE, static_cast<uint32_t>(l.stride >> 8));
         push.write(NVC9B0_SET_DISPLAY_BUF_LUMA_OFFSET, NVDecPush::address(dispBase));
         push.write(NVC9B0_SET_DISPLAY_BUF_CHROMA_OFFSET, NVDecPush::address(dispBase + l.lumaBytes));
