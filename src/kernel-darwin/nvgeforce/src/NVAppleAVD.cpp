@@ -25,8 +25,6 @@
 #include "NVGeForce/NVVideoRegistry.hpp"
 #include "NVGeForce/NVVideoSession.hpp"
 
-extern uint32_t gNVAV1FailLine;
-
 namespace {
 
 static IOSurfaceRoot *copyIOSurfaceRoot() {
@@ -135,7 +133,7 @@ class NVAv1AvdSession final : public NVVideoSession {
         }
     }
 
-    // Diagnostics (failure line, per-phase timing) and the destination surface mapping cache.
+    // Destination surface mapping cache.
     struct SurfMap {
         OSObject *surf; // IOSurface, or the packed 10-bit staging buffer
         IOMemoryDescriptor *md;
@@ -147,12 +145,6 @@ class NVAv1AvdSession final : public NVVideoSession {
     static constexpr uint64_t kSurfMapBudget = 2048ULL << 20;
     SurfMap surfMaps[kSurfMaps] {};
     uint64_t surfUse = 0;
-    struct Phase {
-        uint64_t sum, max;
-    };
-    Phase phase[6] {};
-    uint64_t lastReturn = 0;
-    uint32_t statFrames = 0, mapHits = 0, mapMisses = 0, failLogs = 0, hazardWaits = 0;
 
     // At most one Copy Engine detile copy stays in flight after decodeObuFrame returns, so the next frame's
     // NVDEC work overlaps it. Anything that frees or rewrites what that copy reads waits for it first.
@@ -191,41 +183,6 @@ public:
 
 private:
 
-    bool failAt(unsigned line) {
-        if (failLogs < 20U) {
-            ++failLogs;
-            IOLog("AppleAVD: decode failed at NVAppleAVD.cpp:%u (%ux%u d%u)\n", line, static_cast<unsigned>(sessionW),
-                  static_cast<unsigned>(sessionH), static_cast<unsigned>(sessionDepth));
-        }
-        return false;
-    }
-
-    void note(unsigned i, uint64_t abs) {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(abs, &ns);
-        phase[i].sum += ns;
-        if (ns > phase[i].max)
-            phase[i].max = ns;
-    }
-
-    void flushStats() {
-        if (statFrames < 120U)
-            return;
-        uint64_t avg[6], mx[6];
-        for (unsigned i = 0; i < 6U; ++i) {
-            avg[i] = phase[i].sum / statFrames / 1000ULL;
-            mx[i] = phase[i].max / 1000ULL;
-        }
-        IOLog("AppleAVD: %ux%u d%u %u frames avg/max us: cpu %llu/%llu map %llu/%llu nvdec %llu/%llu ce %llu/%llu "
-              "total %llu/%llu maps hit %u miss %u hazard waits %u gap %llu/%llu\n",
-              static_cast<unsigned>(sessionW), static_cast<unsigned>(sessionH), static_cast<unsigned>(sessionDepth),
-              statFrames, avg[0], mx[0], avg[1], mx[1], avg[2], mx[2], avg[3], mx[3], avg[4], mx[4], mapHits, mapMisses,
-              hazardWaits, avg[5], mx[5]);
-        for (auto &p : phase)
-            p = Phase {};
-        statFrames = mapHits = mapMisses = hazardWaits = 0;
-    }
-
     void dropSurf(SurfMap &m) {
         auto *rm = accel ? accel->getRmAdapter() : nullptr;
         if (m.va && m.mem && rm)
@@ -255,7 +212,6 @@ private:
         for (auto &m : surfMaps) {
             if (m.surf == surf && m.md == md && m.bytes >= bytes) {
                 m.use = ++surfUse;
-                ++mapHits;
                 return &m;
             }
             total += m.bytes;
@@ -288,7 +244,6 @@ private:
             total -= lru->bytes;
             dropSurf(*lru);
         }
-        ++mapMisses;
 
         if (md->prepare(kIODirectionInOut) != kIOReturnSuccess)
             return nullptr;
@@ -384,19 +339,19 @@ public:
         if (!dpb.address() || !bitstreamVA || !bitstreamLen || bitstreamLen > kNVAV1MaxStream)
             return true;
         if (isStale())
-            return failAt(__LINE__);
+            return false;
 
         const uint32_t padded = ((bitstreamLen + 255U) & ~255U) + 64U;
         const uint32_t allocSz = (static_cast<uint32_t>(sizeof(NVVideoAv1Upload)) + padded + 4095U) & ~4095U;
         if (allocSz > upload.length()) {
             if (!upload.allocate(accel, vas, allocSz, false))
-                return failAt(__LINE__);
+                return false;
         }
 
         auto *stream = static_cast<uint8_t *>(upload.bytes()) + sizeof(NVVideoAv1Upload);
         IOMemoryDescriptor *bsMd = IOMemoryDescriptor::withAddressRange(bitstreamVA, bitstreamLen, kIODirectionOut, clientTask);
         if (!bsMd)
-            return failAt(__LINE__);
+            return false;
         bool readOk = false;
         if (bsMd->prepare(kIODirectionOut) == kIOReturnSuccess) {
             readOk = (bsMd->readBytes(0, stream, bitstreamLen) == bitstreamLen);
@@ -404,7 +359,7 @@ public:
         }
         bsMd->release();
         if (!readOk)
-            return failAt(__LINE__);
+            return false;
 
         NVAV1Picture pic {};
         pic.sessionWidth = sessionW;
@@ -433,22 +388,21 @@ public:
         if (asyncCe)
             *asyncCe = 0;
         if (!accel || !engine || !copy || !dstSurf || !bitstreamVA || !bitstreamLen || bitstreamLen > kNVAV1MaxStream)
-            return failAt(__LINE__);
+            return false;
         if (isStale() || !accel->waitForWake())
-            return failAt(__LINE__);
-        const uint64_t t0 = mach_absolute_time();
+            return false;
 
         const uint32_t padded = ((bitstreamLen + 255U) & ~255U) + 64U;
         const uint32_t allocSz = (static_cast<uint32_t>(sizeof(NVVideoAv1Upload)) + padded + 4095U) & ~4095U;
         if (allocSz > upload.length()) {
             if (!upload.allocate(accel, vas, allocSz, false))
-                return failAt(__LINE__);
+                return false;
         }
 
         auto *stream = static_cast<uint8_t *>(upload.bytes()) + sizeof(NVVideoAv1Upload);
         IOMemoryDescriptor *bsMd = IOMemoryDescriptor::withAddressRange(bitstreamVA, bitstreamLen, kIODirectionOut, clientTask);
         if (!bsMd)
-            return failAt(__LINE__);
+            return false;
         bool readOk = false;
         if (bsMd->prepare(kIODirectionOut) == kIOReturnSuccess) {
             readOk = (bsMd->readBytes(0, stream, bitstreamLen) == bitstreamLen);
@@ -456,7 +410,7 @@ public:
         }
         bsMd->release();
         if (!readOk)
-            return failAt(__LINE__);
+            return false;
         memset(stream + bitstreamLen, 0, padded - bitstreamLen);
 
         NVAV1SeqHeader peekSeq {};
@@ -472,7 +426,7 @@ public:
             wantGrain = peekSeq.filmGrainParamsPresent;
         } else if (!dpb.address()) {
             // Cannot decode first AV1 frame without a Sequence Header OBU.
-            return failAt(__LINE__);
+            return false;
         }
         (void)hintW;
         (void)hintH;
@@ -481,7 +435,7 @@ public:
         if (!dpb.address() || wantW != sessionW || wantH != sessionH || wantDepth != sessionDepth ||
             wantGrain != sessionGrain) {
             if (!waitPend())
-                return failAt(__LINE__);
+                return false;
             if (dpb.address()) {
                 dpb.reset();
                 tracker.reset();
@@ -490,7 +444,7 @@ public:
             // Streams without film grain need no display slot; those that do not fit with two get one.
             if (!layout.derive(wantW, wantH, wantDepth, wantGrain ? kNVAV1MaxDisplaySlots : 0U) &&
                 !(wantGrain && layout.derive(wantW, wantH, wantDepth, 1U)))
-                return failAt(__LINE__);
+                return false;
             sessionW = wantW;
             sessionH = wantH;
             sessionDepth = wantDepth;
@@ -510,13 +464,8 @@ public:
         const NVAV1Admit admitSession {
             sessionW, sessionH, sessionDepth, static_cast<uint8_t>(layout.displaySlots)};
         uint32_t tileBytes = 0;
-        gNVAV1FailLine = 0;
         if (!nextTracker.admit(pic, stream, bitstreamLen, tracker, admitSession, frame, plan, tileBytes)) {
-            IOLog("AppleAVD: admit rejected at NVVideoAV1Parser.cpp:%u len=%u flags=0x%x pic %ux%u d%u\n",
-                  static_cast<unsigned>(gNVAV1FailLine), bitstreamLen, static_cast<unsigned>(pic.flags),
-                  static_cast<unsigned>(pic.sessionWidth), static_cast<unsigned>(pic.sessionHeight),
-                  static_cast<unsigned>(pic.bitDepth));
-            return failAt(__LINE__);
+            return false;
         }
 
         // Validate destination IOSurface and build 2-plane Copy Engine blit descriptors.
@@ -529,19 +478,19 @@ public:
         if (!fmtOk || dstSurf->getPlaneCount() != 2U || surfW < 16U || surfH < 16U) {
             IOLog("AppleAVD: unsupported dst surface fmt=0x%08x planes=%u %ux%u depth=%u\n",
                   pixFmt, static_cast<unsigned>(dstSurf->getPlaneCount()), surfW, surfH, sessionDepth);
-            return failAt(__LINE__);
+            return false;
         }
 
         IOMemoryDescriptor *surfMd = dstSurf->getMemoryDescriptor();
         if (!surfMd)
-            return failAt(__LINE__);
+            return false;
         const uint64_t mdLen = surfMd->getLength();
         const size_t base = dstSurf->getClientAlignedOffset();
         const size_t allocSize = dstSurf->getAllocSize();
         const uint32_t copyW = surfW < plan.outputWidth ? surfW : plan.outputWidth;
         const uint32_t copyH = surfH < plan.outputHeight ? surfH : plan.outputHeight;
         if (!copyW || !copyH)
-            return failAt(__LINE__);
+            return false;
 
         NVPagingTexBlitDesc blits[2] {};
         uint64_t copyEnd = 0;
@@ -558,7 +507,7 @@ public:
             const uint64_t need = (stOff[1] + stPitch[1] * ((copyH + 1U) >> 1) + 4095ULL) & ~4095ULL;
             if (!stage || stage->getLength() < need) {
                 if (!waitPend())
-                    return failAt(__LINE__);
+                    return false;
                 for (auto &m : surfMaps)
                     if (stage && m.surf == stage)
                         dropSurf(m);
@@ -566,7 +515,7 @@ public:
                 stage = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
                                                                     need, 4096);
                 if (!stage)
-                    return failAt(__LINE__);
+                    return false;
             }
             copyMd = stage;
             copyKey = stage;
@@ -596,7 +545,7 @@ public:
                 IOLog("AppleAVD: invalid dst plane %u bpe=%zu(want %u) pitch=%zu off=%zu sz=%zu base=%zu alloc=%zu mdLen=%llu\n",
                       i, dstSurf->getPlaneBytesPerElement(i), elemBytes, pPitch, pOff, pSize, base, allocSize,
                       static_cast<unsigned long long>(mdLen));
-                return failAt(__LINE__);
+                return false;
             }
             auto &d = blits[i];
             d.linearOffsetBytes = packed ? stOff[i] : base + pOff;
@@ -624,14 +573,14 @@ public:
         if (!pageCount || copyEnd > copyLen || pageCount > (64U * 1024U)) {
             IOLog("AppleAVD: dst bounds fail copyEnd=%llu mdLen=%llu pages=%u\n",
                   static_cast<unsigned long long>(copyEnd), static_cast<unsigned long long>(mdLen), pageCount);
-            return failAt(__LINE__);
+            return false;
         }
 
         // Clear VRAM DPB on first frame (or after dynamic resolution resize).
         vendevtBarrierRec nvdecBarrier {};
         if (!dpb.address()) {
             if (clearVram(layout.bytes, nvdecBarrier) != kIOReturnSuccess)
-                return failAt(__LINE__);
+                return false;
         }
 
         // Submit NVDEC 0xC9B0 AV1 decode unless show_existing_frame.
@@ -645,32 +594,27 @@ public:
             const uint32_t words = buffer->encode(
                 plan, layout, upload.address(), upload.address() + sizeof(NVVideoAv1Upload), dpb.address());
             if (!words)
-                return failAt(__LINE__);
+                return false;
             const NVGpfifoWireEntry entry {upload.address() + offsetof(NVVideoAv1Upload, commands), words, 1U};
             // NVDEC writes plan.slot (and a display slot when film grain applies): if the in-flight copy
             // reads either, let it finish first.
             if (pendValid && (pendSlot == plan.slot || (plan.applyGrain && pendSlot == plan.outputSlot))) {
-                ++hazardWaits;
                 if (!waitPend())
-                    return failAt(__LINE__);
+                    return false;
             }
 
             if (submit(entry, nvdecBarrier, &nvdecStamp) != kIOReturnSuccess) {
                 failed = true; // GPFIFO submission may have succeeded before stamp emission failed.
-                return failAt(__LINE__);
+                return false;
             }
             ceBarrier.count = 1U;
             ceBarrier.entries[0] = vendevtBarrierEntry {engine->getStampIndex(), nvdecStamp};
         }
 
-        const uint64_t tSubmit = mach_absolute_time();
-
         // Each destination IOSurface is pinned and mapped into this session's GPU VA once and reused; the
         // client recycles a small pool of output surfaces. The cached surface stays retained and prepared, so it cannot
         // be freed or repurposed underneath the mapping.
-        const uint64_t tMap0 = mach_absolute_time();
         SurfMap *sm = mapSurface(copyKey, copyMd, mapBytes, pageCount);
-        const uint64_t tMap1 = mach_absolute_time();
         vendevtCommandRec ceStamp {};
         auto queueCopy = [&]() -> bool {
             copy->incrementStamp();
@@ -688,9 +632,8 @@ public:
         // A map or CE submission failure does not cancel an already submitted decode.
         if (!plan.showExisting && !waitStamp(engine, nvdecStamp)) {
             failed = true;
-            return failAt(__LINE__);
+            return false;
         }
-        const uint64_t tDec = mach_absolute_time();
         const auto *vbuf = static_cast<const volatile NVVideoAv1Upload *>(upload.bytes());
         if (!plan.showExisting && (vbuf->completed != 1U || vbuf->status.error_status ||
                                    vbuf->status.slice_header_error_code)) {
@@ -703,40 +646,28 @@ public:
                 failed = true;
             else
                 tracker = nextTracker;
-            return failAt(__LINE__);
+            return false;
         }
         if (!sm || !queueCopy()) {
             failed = true;
-            return failAt(__LINE__);
+            return false;
         }
         if (asyncCe && !packed) {
             *asyncCe = ceStamp.value;
         } else {
             if (!waitPend())
-                return failAt(__LINE__);
+                return false;
             if (packed) {
                 uint8_t *dst = kernelView(dstSurf, surfMd);
                 const auto *src = static_cast<const uint8_t *>(stage->getBytesNoCopy());
                 if (!dst || !src)
-                    return failAt(__LINE__);
+                    return false;
                 for (unsigned i = 0; i < 2U; ++i)
                     for (uint32_t y = 0; y < pkRows[i]; ++y)
                         packRow10(reinterpret_cast<const uint16_t *>(src + stOff[i] + stPitch[i] * y),
                                   reinterpret_cast<uint32_t *>(dst + dOff[i] + dPitch[i] * y), pkSamples[i]);
             }
         }
-        const uint64_t tCopy = mach_absolute_time();
-        note(0, tSubmit - t0);
-        note(1, tMap1 - tMap0);
-        note(2, tDec - tMap1);
-        note(3, tCopy - tDec);
-        // Includes delivery backpressure and time outside this function.
-        if (lastReturn)
-            note(5, t0 - lastReturn);
-        lastReturn = tCopy;
-        note(4, tCopy - t0);
-        ++statFrames;
-        flushStats();
 
         tracker = nextTracker;
         return true;

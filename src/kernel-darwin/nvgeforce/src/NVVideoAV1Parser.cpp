@@ -7,10 +7,6 @@
 
 #include "NVGeForce/NVVideoAV1Decode.hpp"
 
-// Source line of the last parser rejection (racy across sessions; log only).
-uint32_t gNVAV1FailLine = 0;
-#define NV_AV1_FAIL() (gNVAV1FailLine = gNVAV1FailLine ? gNVAV1FailLine : __LINE__, false)
-
 namespace {
 
 static inline int32_t clamp32(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -139,7 +135,7 @@ static inline int64_t round2Signed(int64_t x, int shift) {
 static bool setupShearParams(const int32_t wm[6], int16_t shear[4]) {
     shear[0] = shear[1] = shear[2] = shear[3] = 0;
     if (wm[2] <= 0)
-        return NV_AV1_FAIL();
+        return false;
     const int32_t alpha = clamp32(wm[2] - (1 << 16), -32768, 32767);
     const int32_t beta = clamp32(wm[3], -32768, 32767);
     int16_t divShift = 0;
@@ -154,9 +150,9 @@ static bool setupShearParams(const int32_t wm[6], int16_t shear[4]) {
     const int32_t gR = static_cast<int32_t>(round2Signed(gamma, 6)) * 64;
     const int32_t dR = static_cast<int32_t>(round2Signed(delta, 6)) * 64;
     if (4 * (aR < 0 ? -aR : aR) + 7 * (bR < 0 ? -bR : bR) >= (1 << 16))
-        return NV_AV1_FAIL();
+        return false;
     if (4 * (gR < 0 ? -gR : gR) + 4 * (dR < 0 ? -dR : dR) >= (1 << 16))
-        return NV_AV1_FAIL();
+        return false;
     shear[0] = static_cast<int16_t>(aR);
     shear[1] = static_cast<int16_t>(bR);
     shear[2] = static_cast<int16_t>(gR);
@@ -332,7 +328,7 @@ static bool parseFilmGrain(NVAV1Bits &r, const NVAV1SeqHeader &seq, const NVAV1R
     if (!fg.updateGrain) {
         const uint32_t refIdx = r.read(3);
         if (!r.ok() || refIdx >= kNVAV1Refs || !refs[refIdx].valid)
-            return NV_AV1_FAIL();
+            return false;
         const uint16_t seed = fg.grainSeed;
         fg = refs[refIdx].filmGrain;
         fg.grainSeed = seed;
@@ -342,7 +338,7 @@ static bool parseFilmGrain(NVAV1Bits &r, const NVAV1SeqHeader &seq, const NVAV1R
     }
     fg.numYPoints = static_cast<uint8_t>(r.read(4));
     if (fg.numYPoints > 14)
-        return NV_AV1_FAIL();
+        return false;
     for (unsigned i = 0; i < fg.numYPoints; ++i) {
         fg.pointYValue[i] = static_cast<uint8_t>(r.read(8));
         fg.pointYScaling[i] = static_cast<uint8_t>(r.read(8));
@@ -355,14 +351,14 @@ static bool parseFilmGrain(NVAV1Bits &r, const NVAV1SeqHeader &seq, const NVAV1R
     } else {
         fg.numCbPoints = static_cast<uint8_t>(r.read(4));
         if (fg.numCbPoints > 10)
-            return NV_AV1_FAIL();
+            return false;
         for (unsigned i = 0; i < fg.numCbPoints; ++i) {
             fg.pointCbValue[i] = static_cast<uint8_t>(r.read(8));
             fg.pointCbScaling[i] = static_cast<uint8_t>(r.read(8));
         }
         fg.numCrPoints = static_cast<uint8_t>(r.read(4));
         if (fg.numCrPoints > 10)
-            return NV_AV1_FAIL();
+            return false;
         for (unsigned i = 0; i < fg.numCrPoints; ++i) {
             fg.pointCrValue[i] = static_cast<uint8_t>(r.read(8));
             fg.pointCrScaling[i] = static_cast<uint8_t>(r.read(8));
@@ -414,11 +410,11 @@ static bool parseSequenceHeaderPayload(const uint8_t *buf, size_t n, NVAV1SeqHea
     NVAV1SeqHeader s {};
     s.profile = static_cast<uint8_t>(r.read(3));
     if (s.profile != 0)
-        return NV_AV1_FAIL();
+        return false;
     s.stillPicture = static_cast<uint8_t>(r.bit());
     s.reducedStillPicture = static_cast<uint8_t>(r.bit());
     if (s.reducedStillPicture && !s.stillPicture)
-        return NV_AV1_FAIL();
+        return false;
 
     if (s.reducedStillPicture) {
         s.operatingPointsCnt = 1;
@@ -465,7 +461,7 @@ static bool parseSequenceHeaderPayload(const uint8_t *buf, size_t n, NVAV1SeqHea
     s.maxWidth = r.read(s.frameWidthBits) + 1;
     s.maxHeight = r.read(s.frameHeightBits) + 1;
     if (!s.maxWidth || !s.maxHeight || s.maxWidth > kNVAV1MaxDimension || s.maxHeight > kNVAV1MaxDimension)
-        return NV_AV1_FAIL();
+        return false;
 
     if (!s.reducedStillPicture) {
         s.frameIdNumbersPresent = static_cast<uint8_t>(r.bit());
@@ -510,7 +506,7 @@ static bool parseSequenceHeaderPayload(const uint8_t *buf, size_t n, NVAV1SeqHea
     s.bitDepth = highBitDepth ? 10 : 8;
     s.monoChrome = static_cast<uint8_t>(r.bit());
     if (s.monoChrome)
-        return NV_AV1_FAIL(); // 4:2:0 only
+        return false; // 4:2:0 only
     if (r.bit()) {
         s.colorPrimaries = static_cast<uint8_t>(r.read(8));
         s.transferCharacteristics = static_cast<uint8_t>(r.read(8));
@@ -521,7 +517,7 @@ static bool parseSequenceHeaderPayload(const uint8_t *buf, size_t n, NVAV1SeqHea
         s.matrixCoefficients = 2;
     }
     if (s.colorPrimaries == 1 && s.transferCharacteristics == 13 && s.matrixCoefficients == 0)
-        return NV_AV1_FAIL(); // sRGB 4:4:4 not supported on Profile 0 NV12/P010
+        return false; // sRGB 4:4:4 not supported on Profile 0 NV12/P010
     s.colorRange = static_cast<uint8_t>(r.bit());
     s.subsamplingX = 1;
     s.subsamplingY = 1;
@@ -530,7 +526,7 @@ static bool parseSequenceHeaderPayload(const uint8_t *buf, size_t n, NVAV1SeqHea
     s.filmGrainParamsPresent = static_cast<uint8_t>(r.bit());
 
     if (!r.ok())
-        return NV_AV1_FAIL();
+        return false;
     s.valid = 1;
     out = s;
     return true;
@@ -544,7 +540,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
     memset(&f, 0, sizeof(f));
     headerBytes = 0;
     if (!st.seq.valid)
-        return NV_AV1_FAIL();
+        return false;
     const auto &seq = st.seq;
     NVAV1Bits r(buf, n);
     const unsigned idLen = seq.frameIdNumbersPresent
@@ -566,7 +562,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
             if (seq.frameIdNumbersPresent)
                 r.read(idLen);
             if (!r.ok())
-                return NV_AV1_FAIL();
+                return false;
             r.byteAlign();
             headerBytes = r.position() >> 3;
             return true;
@@ -587,7 +583,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
     }
 
     if (!st.started && !f.frameIsIntra)
-        return NV_AV1_FAIL();
+        return false;
 
     f.disableCdfUpdate = static_cast<uint8_t>(r.bit());
     if (seq.seqForceScreenContentTools == 2)
@@ -656,7 +652,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
             const uint8_t lastIdx = static_cast<uint8_t>(r.read(3));
             const uint8_t goldIdx = static_cast<uint8_t>(r.read(3));
             if (!r.ok())
-                return NV_AV1_FAIL();
+                return false;
             setFrameRefs(seq, st.refs, f, lastIdx, goldIdx);
             // delta_frame_id_minus_1 is coded for every reference, with or without short signaling.
             if (seq.frameIdNumbersPresent)
@@ -675,7 +671,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
                 if (r.bit()) {
                     const uint8_t rIdx = f.refFrameIdx[i];
                     if (!st.refs[rIdx].valid)
-                        return NV_AV1_FAIL();
+                        return false;
                     f.width = st.refs[rIdx].upscaledWidth;
                     f.height = st.refs[rIdx].height;
                     f.renderWidth = f.width;
@@ -708,7 +704,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
 
     if (!r.ok() || !f.width || !f.height || f.width > kNVAV1MaxDimension || f.height > kNVAV1MaxDimension ||
         f.upscaledWidth > kNVAV1MaxDimension)
-        return NV_AV1_FAIL();
+        return false;
 
     // 5.9.15 tile_info()
     const uint32_t miCols = 2U * ((f.width + 7U) >> 3);
@@ -734,7 +730,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         uint32_t cols = 0;
         for (uint32_t start = 0; start < sbCols; start += tileWidthSb) {
             if (cols >= kNVAV1MaxTileCols)
-                return NV_AV1_FAIL();
+                return false;
             const uint32_t rem = sbCols - start;
             f.tileColWidthSb[cols++] = static_cast<uint16_t>(rem < tileWidthSb ? rem : tileWidthSb);
         }
@@ -749,7 +745,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         uint32_t rows = 0;
         for (uint32_t start = 0; start < sbRows; start += tileHeightSb) {
             if (rows >= kNVAV1MaxTileRows)
-                return NV_AV1_FAIL();
+                return false;
             const uint32_t rem = sbRows - start;
             f.tileRowHeightSb[rows++] = static_cast<uint16_t>(rem < tileHeightSb ? rem : tileHeightSb);
         }
@@ -761,7 +757,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         uint32_t cols = 0;
         while (start < sbCols) {
             if (cols >= kNVAV1MaxTileCols)
-                return NV_AV1_FAIL();
+                return false;
             const uint32_t maxW = (sbCols - start) < maxTileWidthSb ? (sbCols - start) : maxTileWidthSb;
             const uint32_t wSb = r.ns(maxW) + 1U;
             f.tileColWidthSb[cols++] = static_cast<uint16_t>(wSb);
@@ -780,7 +776,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         uint32_t rows = 0;
         while (start < sbRows) {
             if (rows >= kNVAV1MaxTileRows)
-                return NV_AV1_FAIL();
+                return false;
             const uint32_t maxH = (sbRows - start) < maxTileHeightSb ? (sbRows - start) : maxTileHeightSb;
             const uint32_t hSb = r.ns(maxH) + 1U;
             f.tileRowHeightSb[rows++] = static_cast<uint16_t>(hSb);
@@ -792,13 +788,13 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
 
     const uint32_t numTiles = static_cast<uint32_t>(f.tileCols) * f.tileRows;
     if (!numTiles || numTiles > kNVAV1MaxTiles)
-        return NV_AV1_FAIL();
+        return false;
     f.tileCount = static_cast<uint16_t>(numTiles);
 
     if (f.tileColsLog2 > 0 || f.tileRowsLog2 > 0) {
         f.contextUpdateTileId = static_cast<uint16_t>(r.read(f.tileRowsLog2 + f.tileColsLog2));
         if (f.contextUpdateTileId >= numTiles)
-            return NV_AV1_FAIL();
+            return false;
         f.tileSizeBytes = static_cast<uint8_t>(r.read(2) + 1U);
     } else {
         f.contextUpdateTileId = 0;
@@ -868,7 +864,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
         } else if (f.primaryRefFrame < 7) {
             const uint8_t pIdx = f.refFrameIdx[f.primaryRefFrame];
             if (!st.refs[pIdx].valid)
-                return NV_AV1_FAIL();
+                return false;
             memcpy(f.segFeatureEnabled, st.refs[pIdx].segFeatureEnabled, sizeof(f.segFeatureEnabled));
             memcpy(f.segFeatureData, st.refs[pIdx].segFeatureData, sizeof(f.segFeatureData));
             f.lastActiveSegId = st.refs[pIdx].lastActiveSegId;
@@ -906,7 +902,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
     } else {
         const uint8_t pIdx = f.refFrameIdx[f.primaryRefFrame];
         if (!st.refs[pIdx].valid)
-            return NV_AV1_FAIL();
+            return false;
         memcpy(f.lfRefDeltas, st.refs[pIdx].lfRefDeltas, sizeof(f.lfRefDeltas));
         memcpy(f.lfModeDeltas, st.refs[pIdx].lfModeDeltas, sizeof(f.lfModeDeltas));
     }
@@ -1083,7 +1079,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
 
     // 5.9.30 film_grain_params()
     if (!parseFilmGrain(r, seq, st.refs, f) || !r.ok())
-        return NV_AV1_FAIL();
+        return false;
 
     r.byteAlign();
     headerBytes = r.position() >> 3;
@@ -1092,7 +1088,7 @@ bool NVAV1Tracker::parseFrameHeader(const uint8_t *buf, size_t n, NVAV1Frame &f,
 
 bool NVAV1Tracker::parseTileGroup(const uint8_t *buf, size_t n, bool hasFrameHeader, NVAV1Frame &f, uint8_t *tileOut, uint32_t tileCap, bool keepRaw, const uint8_t *streamBase) {
     if (!n || !f.tileCount)
-        return NV_AV1_FAIL();
+        return false;
     NVAV1Bits r(buf, n);
     uint32_t tgStart = 0;
     uint32_t tgEnd = f.tileCount - 1U;
@@ -1100,36 +1096,36 @@ bool NVAV1Tracker::parseTileGroup(const uint8_t *buf, size_t n, bool hasFrameHea
     if (f.tileCount > 1)
         flag = r.bit();
     if (hasFrameHeader && flag)
-        return NV_AV1_FAIL();
+        return false;
     if (flag) {
         const unsigned tileBits = f.tileColsLog2 + f.tileRowsLog2;
         tgStart = r.read(tileBits);
         tgEnd = r.read(tileBits);
         if (!r.ok() || tgStart > tgEnd || tgEnd >= f.tileCount)
-            return NV_AV1_FAIL();
+            return false;
     }
     r.byteAlign();
     size_t pos = r.position() >> 3;
     if (!r.ok() || pos > n)
-        return NV_AV1_FAIL();
+        return false;
 
     for (uint32_t tileNum = tgStart; tileNum <= tgEnd; ++tileNum) {
         const bool lastTile = (tileNum == tgEnd);
         uint32_t tSize = 0;
         if (lastTile) {
             if (pos > n)
-                return NV_AV1_FAIL();
+                return false;
             tSize = static_cast<uint32_t>(n - pos);
         } else {
             if (!f.tileSizeBytes || pos + f.tileSizeBytes > n)
-                return NV_AV1_FAIL();
+                return false;
             for (unsigned b = 0; b < f.tileSizeBytes; ++b)
                 tSize |= static_cast<uint32_t>(buf[pos + b]) << (8U * b);
             tSize += 1U;
             pos += f.tileSizeBytes;
         }
         if (!tSize || pos + tSize > n)
-            return NV_AV1_FAIL();
+            return false;
         if (keepRaw && streamBase) {
             f.tileStart[tileNum] = static_cast<uint32_t>((buf + pos) - streamBase);
             f.tileSize[tileNum] = tSize;
@@ -1137,7 +1133,7 @@ bool NVAV1Tracker::parseTileGroup(const uint8_t *buf, size_t n, bool hasFrameHea
             pos += tSize;
         } else {
             if (f.totalTileBytes + tSize > tileCap)
-                return NV_AV1_FAIL();
+                return false;
             f.tileStart[tileNum] = f.totalTileBytes;
             f.tileSize[tileNum] = tSize;
             memmove(tileOut + f.totalTileBytes, buf + pos, tSize);
@@ -1152,7 +1148,7 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
     memset(&plan, 0, sizeof(plan));
     if (f.showExistingFrame) {
         if (f.frameToShowMapIdx >= kNVAV1Refs || !st.refs[f.frameToShowMapIdx].valid)
-            return NV_AV1_FAIL();
+            return false;
         const auto &ref = st.refs[f.frameToShowMapIdx];
         plan.showExisting = 1;
         plan.slot = static_cast<uint8_t>(ref.surfaceSlot);
@@ -1167,7 +1163,7 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
         (!f.codedLossless && (f.width < 66U || f.height < 66U)) ||
         f.upscaledWidth > session.sessionWidth ||
         f.height > session.sessionHeight)
-        return NV_AV1_FAIL();
+        return false;
 
     // Pick a free physical DPB slot (0..8) not currently referenced by any live ref slot.
     uint16_t pinned = 0;
@@ -1184,7 +1180,7 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
         }
     }
     if (chosen == 0xFF)
-        return NV_AV1_FAIL();
+        return false;
 
     plan.slot = chosen;
     plan.applyGrain = (session.displaySlots && f.filmGrain.applyGrain) ? 1 : 0;
@@ -1203,7 +1199,7 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
     } else {
         const uint8_t pIdx = f.refFrameIdx[f.primaryRefFrame];
         if (!st.refs[pIdx].valid)
-            return NV_AV1_FAIL();
+            return false;
         const uint8_t pSlot = static_cast<uint8_t>(st.refs[pIdx].surfaceSlot);
         plan.useDefaultCdf = 0;
         plan.probReadSlot = pSlot;
@@ -1220,13 +1216,13 @@ bool NVAV1Tracker::planFrame(const NVAV1Frame &f, const NVAV1Admit &session, NVA
         for (unsigned i = 0; i < 7; ++i) {
             const uint8_t rIdx = f.refFrameIdx[i];
             if (!st.refs[rIdx].valid)
-                return NV_AV1_FAIL();
+                return false;
             const auto &rs = st.refs[rIdx];
             if (2U * f.width < rs.upscaledWidth ||
                 2U * f.height < rs.height ||
                 f.width > 16U * rs.upscaledWidth ||
                 f.height > 16U * rs.height)
-                return NV_AV1_FAIL();
+                return false;
             plan.refSlot[i] = static_cast<uint8_t>(rs.surfaceSlot);
             plan.refWidth[i] = rs.upscaledWidth;
             plan.refHeight[i] = rs.height;
@@ -1365,13 +1361,13 @@ bool NVAV1Tracker::peekSequenceHeader(const uint8_t *buf, size_t n, NVAV1SeqHead
     while (pos < n) {
         const uint8_t hdr = buf[pos++];
         if (hdr & 0x80U)
-            return NV_AV1_FAIL();
+            return false;
         const uint8_t obuType = (hdr >> 3) & 0x0FU;
         const bool hasExt = (hdr & 0x04U) != 0;
         const bool hasSize = (hdr & 0x02U) != 0;
         if (hasExt) {
             if (pos >= n)
-                return NV_AV1_FAIL();
+                return false;
             ++pos;
         }
         uint32_t obuSize = 0;
@@ -1380,19 +1376,19 @@ bool NVAV1Tracker::peekSequenceHeader(const uint8_t *buf, size_t n, NVAV1SeqHead
             bool ok = false;
             obuSize = lr.leb128(ok);
             if (!ok)
-                return NV_AV1_FAIL();
+                return false;
             pos += lr.position() >> 3;
         } else {
             obuSize = static_cast<uint32_t>(n - pos);
         }
         if (obuSize > n - pos)
-            return NV_AV1_FAIL();
+            return false;
         const uint8_t *payload = buf + pos;
         pos += obuSize;
         if (obuType == kNVAV1ObuSequenceHeader)
             return parseSequenceHeaderPayload(payload, obuSize, out);
     }
-    return NV_AV1_FAIL();
+    return false;
 }
 
 bool NVAV1Tracker::admit(const NVAV1Picture &pic,
@@ -1406,7 +1402,7 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
     if (pic.sessionWidth != session.sessionWidth ||
         pic.sessionHeight != session.sessionHeight ||
         pic.bitDepth != session.bitDepth)
-        return NV_AV1_FAIL();
+        return false;
     if (pic.flags & kNVAV1FlagResetSession) {
         memset(&st, 0, sizeof(st));
         for (auto &ref : st.refs)
@@ -1426,13 +1422,13 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
         const size_t obuStart = pos;
         const uint8_t hdr = stream[pos++];
         if (hdr & 0x80U) // obu_forbidden_bit must be 0
-            return NV_AV1_FAIL();
+            return false;
         const uint8_t obuType = (hdr >> 3) & 0x0FU;
         const bool hasExt = (hdr & 0x04U) != 0;
         const bool hasSize = (hdr & 0x02U) != 0;
         if (hasExt) {
             if (pos >= bytes)
-                return NV_AV1_FAIL();
+                return false;
             ++pos;
         }
         uint32_t obuSize = 0;
@@ -1441,13 +1437,13 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
             bool ok = false;
             obuSize = lr.leb128(ok);
             if (!ok)
-                return NV_AV1_FAIL();
+                return false;
             pos += lr.position() >> 3;
         } else {
             obuSize = static_cast<uint32_t>(bytes - pos);
         }
         if (obuSize > bytes - pos)
-            return NV_AV1_FAIL();
+            return false;
 
         const uint8_t *payload = stream + pos;
         pos += obuSize;
@@ -1455,24 +1451,24 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
         switch (obuType) {
         case kNVAV1ObuSequenceHeader:
             if (!parseSequenceHeader(payload, obuSize))
-                return NV_AV1_FAIL();
+                return false;
             if (st.seq.bitDepth != session.bitDepth ||
                 st.seq.maxWidth > session.sessionWidth ||
                 st.seq.maxHeight > session.sessionHeight)
-                return NV_AV1_FAIL();
+                return false;
             break;
 
         case kNVAV1ObuFrameHeader: {
             if (gotFrameHeader)
-                return NV_AV1_FAIL();
+                return false;
             size_t hdrBytes = 0;
             if (!parseFrameHeader(payload, obuSize, f, hdrBytes))
-                return NV_AV1_FAIL();
+                return false;
             f.frameHeaderOffset = static_cast<uint32_t>(obuStart);
             gotFrameHeader = true;
             if (f.showExistingFrame) {
                 if (!planFrame(f, session, plan))
-                    return NV_AV1_FAIL();
+                    return false;
                 commit(f, plan);
                 outTileBytes = 0;
                 return true;
@@ -1482,32 +1478,32 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
 
         case kNVAV1ObuFrame: {
             if (gotFrameHeader)
-                return NV_AV1_FAIL();
+                return false;
             size_t hdrBytes = 0;
             if (!parseFrameHeader(payload, obuSize, f, hdrBytes))
-                return NV_AV1_FAIL();
+                return false;
             f.frameHeaderOffset = static_cast<uint32_t>(obuStart);
             gotFrameHeader = true;
             if (f.showExistingFrame) {
                 if (!planFrame(f, session, plan))
-                    return NV_AV1_FAIL();
+                    return false;
                 commit(f, plan);
                 outTileBytes = 0;
                 return true;
             }
             if (hdrBytes >= obuSize)
-                return NV_AV1_FAIL();
+                return false;
             if (!parseTileGroup(payload + hdrBytes, obuSize - hdrBytes, true, f, stream, bytes))
-                return NV_AV1_FAIL();
+                return false;
             gotTileData = true;
             break;
         }
 
         case kNVAV1ObuTileGroup:
             if (!gotFrameHeader || f.showExistingFrame)
-                return NV_AV1_FAIL();
+                return false;
             if (!parseTileGroup(payload, obuSize, false, f, stream, bytes))
-                return NV_AV1_FAIL();
+                return false;
             gotTileData = true;
             break;
 
@@ -1523,18 +1519,18 @@ bool NVAV1Tracker::admit(const NVAV1Picture &pic,
     }
 
     if (!gotFrameHeader || !gotTileData || !f.totalTileBytes)
-        return NV_AV1_FAIL();
+        return false;
     // Verify all tiles 0..tileCount-1 were populated
     for (unsigned t = 0; t < f.tileCount; ++t) {
         if (!f.tileSize[t])
-            return NV_AV1_FAIL();
+            return false;
     }
     if (pic.width && pic.width != f.upscaledWidth)
-        return NV_AV1_FAIL();
+        return false;
     if (pic.height && pic.height != f.height)
-        return NV_AV1_FAIL();
+        return false;
     if (!planFrame(f, session, plan))
-        return NV_AV1_FAIL();
+        return false;
     commit(f, plan);
     outTileBytes = f.totalTileBytes;
     return true;
