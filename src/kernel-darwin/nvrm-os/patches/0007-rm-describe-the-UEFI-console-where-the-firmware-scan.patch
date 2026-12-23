@@ -14,14 +14,14 @@ regions are reserved and adjacent. Region reservations are unchanged.
 
 Base OGKM commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
 ---
- .../gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c  | 22 +++++++++++++++++++
- 1 file changed, 22 insertions(+)
+ .../src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c  | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
 
 diff --git a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
-index 86c34a4..9e321b4 100644
+index 86c34a4..d7739f7 100644
 --- a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
 +++ b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
-@@ -2033,6 +2033,28 @@ memmgrAllocateConsoleRegion_GM107
+@@ -2033,6 +2033,22 @@ memmgrAllocateConsoleRegion_GM107
  
          regionSize = limit - base + 1;
  
@@ -38,12 +38,6 @@ index 86c34a4..9e321b4 100644
 +            if (pZeroRegion->bRsvdRegion && pZeroRegion->limit + 1 == base)
 +            {
 +                base = pZeroRegion->base;
-+            }
-+            else
-+            {
-+                NV_PRINTF(LEVEL_ERROR,
-+                          "console region at 0x%llx does not follow the zero FB region\n",
-+                          base);
 +            }
 +        }
 +
