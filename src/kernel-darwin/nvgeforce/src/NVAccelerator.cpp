@@ -3525,10 +3525,12 @@ IOAccelFenceMachine *NVAccelerator::getFenceMachine() const {
 }
 
 void NVAccelerator::systemDidWake() {
-    if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_resume(_rmAdapter);
-    }
+    const IOReturn resumed = _rmAdapter != nullptr ? nvrm_kpi_power_resume(_rmAdapter) : kIOReturnSuccess;
     super::systemDidWake();
+    if (resumed != kIOReturnSuccess) {
+        NVGFX_LOG("NVAccelerator: GPU resume failed (0x%x), keeping the accelerator quiesced", resumed);
+        return;
+    }
     handlePostResume();
 }
 

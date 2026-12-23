@@ -219,7 +219,15 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
             return kIOReturnSuccess;
         }
         const auto result = changePower(!wantOn, &newState);
-        if (leavingSleep && result == kIOReturnSuccess) {
+        if (result != kIOReturnSuccess && (enteringSleep || leavingSleep)) {
+            // IOFramebuffer completes the sleep or wake even if the head could not follow it (monitor unplugged
+            // while asleep, RM already in standby). Track the state it assumes: a stale one would swallow the next
+            // transition, and WindowServer would never hear DidWake.
+            NVRM_LOG("head[%u]: power %lu -> %lu failed (0x%x)", _headIndex, oldState, newState, result);
+            NVScopedLock guard(_fbLock);
+            _powerState = enteringSleep ? 0UL : 1UL;
+        }
+        if (leavingSleep) {
             (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
         }
         if (result == kIOReturnSuccess ? wantOn : wasOn) {

@@ -714,10 +714,7 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
             }
             markNvkmsDeviceReady(adapter);
         }
-        {
-            NVScopedLock adapterGuard(adapter->adapterLock);
-            __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
-        }
+        rmFinishStandby(adapter);
         NVRMPmHookFn postResume = nullptr;
         {
             NVScopedLock hookGuard(adapter->pmHookLock);
@@ -762,6 +759,8 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             adapter->pciDevice->setMemoryEnable(true);
             adapter->pciDevice->setBusMasterEnable(true);
             adapter->pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+            // Every resume path needs the BAR1 layout back, including the one that starts in the accelerator.
+            bar1Reapply(adapter->pciDevice);
         }
         // Re-enable interrupts before resume so GSP-RM boot/resume RPCs complete.
         for (uint32_t i = 0; i < adapter->intrCount; ++i) {
@@ -775,6 +774,11 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             (void)rm_restart_user_channels(nullptr, &adapter->nv);
         }
         if (st != NV_OK) {
+            for (uint32_t i = 0; i < adapter->intrCount; ++i) {
+                if (adapter->intrSources[i]) {
+                    adapter->intrSources[i]->disable();
+                }
+            }
             NVRM_LOG("resumeAdapter: rm_power_management(RESUME) failed (0x%x)", st);
             return kIOReturnIOError;
         }
@@ -804,10 +808,7 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
         }
 
-        {
-            NVScopedLock adapterGuard(adapter->adapterLock);
-            __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
-        }
+        rmFinishStandby(adapter);
 
         NVRMPmHookFn postResume = nullptr;
         void *hookCtx = nullptr;
@@ -1044,6 +1045,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->pciDevice = _pciDevice;
     _adapter->adapterLock = IOLockAlloc();
     _adapter->pmTransitionLock = IOLockAlloc();
+    _adapter->standbyLock = IOLockAlloc();
     _adapter->pmHookLock = IOLockAlloc();
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
@@ -1059,6 +1061,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->safeToMmap = true;
     if (_adapter->adapterLock == nullptr ||
         _adapter->pmTransitionLock == nullptr ||
+        _adapter->standbyLock == nullptr ||
         _adapter->pmHookLock == nullptr ||
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
@@ -1275,6 +1278,10 @@ void NVRMOpen::teardown() {
             IOLockFree(_adapter->pmHookLock);
             _adapter->pmHookLock = nullptr;
         }
+        if (_adapter->standbyLock != nullptr) {
+            IOLockFree(_adapter->standbyLock);
+            _adapter->standbyLock = nullptr;
+        }
         if (_adapter->pmTransitionLock != nullptr) {
             IOLockFree(_adapter->pmTransitionLock);
             _adapter->pmTransitionLock = nullptr;
@@ -1310,14 +1317,14 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
         if (powerStateOrdinal == 0) {
             (void)NVRMOpenRegistry::suspendAdapter(_adapter);
         } else {
-            bar1Reapply(_pciDevice);
-            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess &&
-                !__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
-                startDisplayClients(false);
-            }
-            if (_powerSourceService != nullptr) {
-                refreshPowerSourceFromService(_powerSourceService, true);
+            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess) {
+                if (!__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
+                    startDisplayClients(false);
+                }
+                if (_powerSourceService != nullptr) {
+                    refreshPowerSourceFromService(_powerSourceService, true);
+                }
             }
         }
     }

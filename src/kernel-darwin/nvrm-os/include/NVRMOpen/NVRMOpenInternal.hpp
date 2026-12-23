@@ -17,6 +17,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 
@@ -83,6 +84,9 @@ private:
 };
 
 struct NVRMOpenAdapter;
+namespace NVRMOpenRegistry {
+struct NVRMStandbyRelease;
+}
 
 struct nv_dma_device {
     NVRMOpenAdapter *adapter;
@@ -752,6 +756,10 @@ struct NVRMOpenAdapter {
     os_work_queue *workQueue;
     IOLock *adapterLock;
     IOLock *pmTransitionLock;
+    IOLock *standbyLock;
+    NVRMOpenRegistry::NVRMStandbyRelease *standbyHead;
+    NVRMOpenRegistry::NVRMStandbyRelease *standbyTail;
+    thread_t standbyDrainThread;
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
@@ -998,6 +1006,8 @@ IOReturn rmMemoryImportPhysOwned(NVRMOpenAdapter *adapter,
 void rmMemoryRetain(NVRMMemoryHandle *handle);
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+// Carries out the teardown queued during standby and clears adapter->suspended.
+void rmFinishStandby(NVRMOpenAdapter *adapter);
 
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,

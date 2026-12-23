@@ -1500,7 +1500,7 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
         return kIOReturnBadArgument;
     }
     *outVaspace = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -1565,10 +1565,122 @@ static bool rmDropReservation(NVRMOpenAdapter *adapter, NVRMVaReservation &slot)
     return true;
 }
 
+static void destroyMemory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+static void destroyVaspace(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
+
+// RM cannot unmap or free anything while it is in standby: the call fails and the object leaks, or a GPU mapping
+// outlives the system pages behind it. Teardown that arrives then is queued in arrival order and carried out by
+// rmFinishStandby(), before any new work reaches the GPU.
+enum class NVRMStandbyOp : uint32_t { FreeVaspace, FreeMemory, UnmapGpuVa, FreeChannel };
+
+struct NVRMStandbyRelease {
+    NVRMStandbyRelease *next;
+    NVRMStandbyOp op;
+    void *object;
+    NVRMVASpaceHandle *vaspace;
+    uint64_t gpuVa;
+};
+
+static bool deferToResume(NVRMOpenAdapter *adapter,
+                          NVRMStandbyOp op,
+                          void *object,
+                          NVRMVASpaceHandle *vaspace = nullptr,
+                          uint64_t gpuVa = 0) {
+    // Shutdown also marks the adapter suspended, but there is no resume to wait for.
+    if (!__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE ||
+        __atomic_load_n(&adapter->standbyDrainThread, __ATOMIC_ACQUIRE) == current_thread()) {
+        return false;
+    }
+    auto *item = static_cast<NVRMStandbyRelease *>(IOMallocZero(sizeof(NVRMStandbyRelease)));
+    if (item == nullptr) {
+        return false;
+    }
+    item->op = op;
+    item->object = object;
+    item->vaspace = vaspace;
+    item->gpuVa = gpuVa;
+    {
+        NVScopedLock guard(adapter->standbyLock);
+        // Rechecked under the lock: rmFinishStandby() clears the flag only with the queue empty.
+        if (__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+            if (op == NVRMStandbyOp::UnmapGpuVa) {
+                rmMemoryRetain(static_cast<NVRMMemoryHandle *>(object));
+                if (vaspace != nullptr) {
+                    OSIncrementAtomic(&vaspace->refCount);
+                }
+            }
+            if (adapter->standbyTail != nullptr) {
+                adapter->standbyTail->next = item;
+            } else {
+                adapter->standbyHead = item;
+            }
+            adapter->standbyTail = item;
+            return true;
+        }
+    }
+    IOFree(item, sizeof(NVRMStandbyRelease));
+    return false;
+}
+
+void rmFinishStandby(NVRMOpenAdapter *adapter) {
+    uint32_t count = 0;
+    uint32_t failed = 0;
+    __atomic_store_n(&adapter->standbyDrainThread, current_thread(), __ATOMIC_RELEASE);
+    for (;;) {
+        NVRMStandbyRelease *item = nullptr;
+        {
+            NVScopedLock guard(adapter->standbyLock);
+            item = adapter->standbyHead;
+            if (item == nullptr) {
+                __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
+                break;
+            }
+            adapter->standbyHead = item->next;
+            if (item->next == nullptr) {
+                adapter->standbyTail = nullptr;
+            }
+        }
+        switch (item->op) {
+        case NVRMStandbyOp::FreeVaspace:
+            destroyVaspace(adapter, static_cast<NVRMVASpaceHandle *>(item->object));
+            break;
+        case NVRMStandbyOp::FreeMemory:
+            destroyMemory(adapter, static_cast<NVRMMemoryHandle *>(item->object));
+            break;
+        case NVRMStandbyOp::UnmapGpuVa: {
+            auto *memory = static_cast<NVRMMemoryHandle *>(item->object);
+            if (rmMemoryUnmapGpuVa(adapter, item->vaspace, memory, item->gpuVa) != kIOReturnSuccess) {
+                ++failed;
+            }
+            rmMemoryRelease(adapter, memory);
+            if (item->vaspace != nullptr) {
+                rmVaspaceFree(adapter, item->vaspace);
+            }
+            break;
+        }
+        case NVRMStandbyOp::FreeChannel:
+            rmChannelFree(adapter, static_cast<NVRMChannelHandle *>(item->object));
+            break;
+        }
+        IOFree(item, sizeof(NVRMStandbyRelease));
+        ++count;
+    }
+    __atomic_store_n(&adapter->standbyDrainThread, static_cast<thread_t>(nullptr), __ATOMIC_RELEASE);
+    if (count != 0) {
+        NVRM_LOG("standby: carried out %u queued RM releases (%u failed)", count, failed);
+    }
+}
+
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
-    if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1) {
+    if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1 ||
+        deferToResume(adapter, NVRMStandbyOp::FreeVaspace, vaspace)) {
         return;
     }
+    destroyVaspace(adapter, vaspace);
+}
+
+static void destroyVaspace(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
 #ifdef DEBUG
     if (vaspace->reservationAttempts) {
         NVRM_DBG("Sysmem VA allocation attempts=%llu reserved binds=%llu",
@@ -1709,7 +1821,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
     *outHandle = nullptr;
     memset(outDesc, 0, sizeof(*outDesc));
 
-    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -1944,7 +2057,7 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outHandle = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseInputPages();
         return kIOReturnNotReady;
     }
@@ -2062,9 +2175,13 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (adapter == nullptr || handle == nullptr) {
         return;
     }
-    if (OSDecrementAtomic(&handle->refCount) > 1) {
+    if (OSDecrementAtomic(&handle->refCount) > 1 || deferToResume(adapter, NVRMStandbyOp::FreeMemory, handle)) {
         return;
     }
+    destroyMemory(adapter, handle);
+}
+
+static void destroyMemory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (adapter->rmClientReady) {
         if (handle->cpuMapped && handle->kernelCpuAddr != nullptr) {
             rmUnmapMem(adapter->rmClient, adapter->rmDevice, handle->hMemory, handle->kernelCpuAddr, 0);
@@ -2165,7 +2282,9 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outGpuVa = 0;
-    if (!adapter->rmClientReady || memory->hMemory == 0) {
+    if (!adapter->rmClientReady ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+        memory->hMemory == 0) {
         return kIOReturnNotReady;
     }
 
@@ -2293,6 +2412,9 @@ IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
     const NvHandle hDma = vaspace ? vaspace->hVirtMem : adapter->rmDefaultVirtMem;
     if (vaspace && !vaspace->hVASpace) {
         return kIOReturnIOError;
+    }
+    if (deferToResume(adapter, NVRMStandbyOp::UnmapGpuVa, memory, vaspace, gpuVa)) {
+        return kIOReturnSuccess;
     }
     NVScopedLock guard(vaspace ? vaspace->reservationLock : nullptr);
     NVRMVaReservation *mapped = nullptr;
@@ -2632,7 +2754,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     *outChannel = nullptr;
     memset(outInfo, 0, sizeof(*outInfo));
 
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     if (params->engineType == NVRM_ENGINE_COPY && (!adapter->asyncCopyEngineCount || !adapter->info.classes.clsCopy)) {
@@ -2833,6 +2955,9 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     ch->zcullReady = false;
     if (!adapter)
         adapter = ch->adapter;
+    if (adapter && deferToResume(adapter, NVRMStandbyOp::FreeChannel, ch)) {
+        return;
+    }
     const bool live = adapter && __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
     if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && ch->zcullMemory)) {
         // Preserve the VAS and save area until successful RM client destruction.
