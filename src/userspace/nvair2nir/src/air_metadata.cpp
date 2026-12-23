@@ -7,6 +7,8 @@
 
 #include "nvair_internal.hpp"
 
+#include "compiler/shader_enums.h"
+
 #include <cstring>
 #include <unordered_set>
 
@@ -65,6 +67,31 @@ static uint32_t md_as_function_idx(const AirModule &mod, uint32_t ref_1based) {
         return kInvalidId;
     }
     return v->func_index;
+}
+
+static uint32_t predicate_global(const AirModule &mod, const AirMetadata &tuple, size_t &i) {
+    if (i < tuple.operands.size()) {
+        const auto *predicate = resolve_md_1based(mod, tuple.operands[i++]);
+        if (predicate && predicate->kind == MdKind::Tuple && !predicate->operands.empty()) {
+            const auto *value = resolve_md_1based(mod, predicate->operands.front());
+            if (value && value->kind == MdKind::Value)
+                return value->value_id;
+        }
+    }
+    return kInvalidId;
+}
+
+static void parse_target(const AirModule &mod, const AirMetadata &tuple, size_t &i, uint32_t &slot, uint32_t &global) {
+    slot = kInvalidId;
+    if (i >= tuple.operands.size())
+        return;
+    const auto id = tuple.operands[i++];
+    uint64_t v;
+    if (md_as_u64(mod, id, v)) {
+        if (v <= UINT32_MAX)
+            slot = static_cast<uint32_t>(v);
+    } else if (const auto *value = resolve_md_1based(mod, id); value && value->kind == MdKind::Value)
+        global = value->value_id;
 }
 
 static void parse_mesh_io_tuple(const AirModule &mod, const AirMetadata &tup, uint32_t field_idx, AirOutDesc &desc) {
@@ -200,9 +227,9 @@ static void parse_mesh_type_info(const AirModule &mod, const AirMetadata &info, 
     }
 }
 
-static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArgDesc &desc, AirEntryPoint *ep) {
+static bool parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArgDesc &desc, AirEntryPoint *ep) {
     if (tup.operands.empty()) {
-        return;
+        return true;
     }
     uint64_t idx = 0;
     size_t i = 0;
@@ -212,6 +239,7 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
     }
 
     bool has_location_index = false;
+    bool exceeds_varying_range = false;
     while (i < tup.operands.size()) {
         std::string tag;
         if (!md_as_string(mod, tup.operands[i], tag)) {
@@ -220,7 +248,15 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         }
         ++i;
 
-        if (tag == "air.buffer" || tag == "air.visible_function_table") {
+        if (tag == "air.function_constant") {
+            desc.predicate = predicate_global(mod, tup, i);
+        } else if (tag == "air.render_target") {
+            desc.semantic = ArgSemantic::Framebuffer;
+            parse_target(mod, tup, i, desc.location_index, desc.location_global_val);
+            has_location_index = true;
+        } else if (tag == "air.visible_function_table") {
+            desc.semantic = ArgSemantic::VisibleFunctionTable;
+        } else if (tag == "air.buffer") {
             desc.semantic = ArgSemantic::Buffer;
         } else if (tag == "air.constant") {
             desc.semantic = ArgSemantic::Buffer;
@@ -270,6 +306,8 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
                 uint64_t loc = 0;
                 std::string aname;
                 if (md_as_u64(mod, tup.operands[i], loc)) {
+                    if (loc >= MAX_VARYING)
+                        return false;
                     desc.user_loc = static_cast<uint32_t>(loc);
                     desc.has_explicit_location = true;
                     ++i;
@@ -347,7 +385,8 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         } else if (tag == "air.location") {
             uint64_t loc = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], loc)) {
-                desc.location_index = static_cast<uint32_t>(loc);
+                exceeds_varying_range |= loc >= MAX_VARYING;
+                desc.location_index = loc > UINT32_MAX ? kInvalidId : static_cast<uint32_t>(loc);
                 has_location_index = true;
                 ++i;
             }
@@ -355,7 +394,8 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             uint64_t loc = 0, arr = 1;
             if (i < tup.operands.size()) {
                 if (md_as_u64(mod, tup.operands[i], loc)) {
-                    desc.location_index = static_cast<uint32_t>(loc);
+                    exceeds_varying_range |= loc >= MAX_VARYING;
+                    desc.location_index = loc > UINT32_MAX ? kInvalidId : static_cast<uint32_t>(loc);
                     has_location_index = true;
                     ++i;
                 } else {
@@ -369,11 +409,12 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             }
             if (i < tup.operands.size()) {
                 if (md_as_u64(mod, tup.operands[i], arr)) {
-                    desc.array_size = static_cast<uint32_t>(arr > 0 ? arr : 1);
+                    desc.array_size = arr > UINT32_MAX ? kInvalidId : static_cast<uint32_t>(arr);
                     ++i;
                 } else {
                     const AirMetadata *am = resolve_md_1based(mod, tup.operands[i]);
                     if (am && am->kind == MdKind::Value) {
+                        desc.array_size = 0;
                         ++i;
                     }
                 }
@@ -391,7 +432,7 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         } else if (tag == "air.read_write") {
             desc.access = NVAIR_ACCESS_READ_WRITE;
         } else if (tag == "air.sample") {
-            if (desc.semantic == ArgSemantic::StageInput) {
+            if (desc.semantic == ArgSemantic::StageInput || desc.semantic == ArgSemantic::BarycentricCoord) {
                 desc.interp_loc = InterpLoc::Sample;
             } else {
                 desc.access = NVAIR_ACCESS_SAMPLE;
@@ -411,13 +452,28 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
         } else if (tag == "air.arg_type_align_size") {
             uint64_t alignment = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], alignment)) {
-                desc.alignment = alignment <= UINT8_MAX ? static_cast<uint32_t>(alignment) : 0u;
+                if (desc.semantic == ArgSemantic::ObjectPayload) {
+                    if (!alignment ||
+                        alignment > NVAIR_MAX_PAYLOAD_BYTES ||
+                        (alignment & (alignment - 1u)) ||
+                        (desc.alignment && desc.alignment != alignment)) {
+                        desc.alignment = UINT32_MAX;
+                    } else {
+                        desc.alignment = static_cast<uint32_t>(alignment);
+                    }
+                } else {
+                    desc.alignment = alignment <= UINT8_MAX ? static_cast<uint32_t>(alignment) : 0u;
+                }
                 ++i;
             }
         } else if (tag == "air.arg_type_size") {
             uint64_t sz = 0;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], sz)) {
-                desc.elem_size = static_cast<uint32_t>(sz);
+                if (desc.semantic == ArgSemantic::ObjectPayload &&
+                    (!sz || sz > NVAIR_MAX_PAYLOAD_BYTES || (desc.elem_size && desc.elem_size != sz)))
+                    desc.elem_size = UINT32_MAX;
+                else
+                    desc.elem_size = static_cast<uint32_t>(sz);
                 ++i;
             }
         } else if (tag == "air.arg_type_name") {
@@ -434,17 +490,22 @@ static void parse_arg_tuple(const AirModule &mod, const AirMetadata &tup, AirArg
             desc.unused = true;
         }
     }
+    desc.has_location = has_location_index;
     if (desc.semantic == ArgSemantic::StageInput && has_location_index) {
+        // The semantic may follow the location, and resource slots have different bounds.
+        if (exceeds_varying_range)
+            return false;
         desc.user_loc = desc.location_index;
         desc.has_explicit_location = true;
     }
     // AIR encodes [[threadgroup(N)]] arguments as "air.buffer" with address space 3.
-    if (desc.semantic == ArgSemantic::Buffer && desc.address_space == 3u) {
+    if (desc.semantic == ArgSemantic::Buffer && desc.address_space == NVAIR_ADDRESS_SPACE_THREADGROUP) {
         desc.semantic = ArgSemantic::Threadgroup;
     }
+    return true;
 }
 
-static void parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uint32_t field_idx, AirOutDesc &desc) {
+static bool parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uint32_t field_idx, AirOutDesc &desc) {
     desc.field_index = field_idx;
     size_t i = 0;
     while (i < tup.operands.size()) {
@@ -455,28 +516,24 @@ static void parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
         }
         ++i;
 
-        if (tag == "air.position") {
+        if (tag == "air.function_constant") {
+            desc.predicate = predicate_global(mod, tup, i);
+        } else if (tag == "air.position") {
             desc.semantic = OutSemantic::Position;
         } else if (tag == "air.point_size") {
             desc.semantic = OutSemantic::PointSize;
-        } else if (tag == "air.render_target") {
-            desc.semantic = OutSemantic::RenderTarget;
-            uint64_t rt = 0;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], rt)) {
-                desc.index = static_cast<uint32_t>(rt);
-                ++i;
+        } else if (tag == "air.render_target" || tag == "air.dual_source_blending") {
+            const bool dual = tag == "air.dual_source_blending";
+            if (!dual) {
+                desc.semantic = OutSemantic::RenderTarget;
+                parse_target(mod, tup, i, desc.index, desc.location_global_val);
             }
-            uint64_t bidx = 0;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], bidx)) {
-                desc.blend_index = static_cast<uint32_t>(bidx);
+            uint64_t index = dual ? 1 : desc.blend_index;
+            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], index))
                 ++i;
-            }
-        } else if (tag == "air.dual_source_blending") {
-            uint64_t bidx = 1;
-            if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], bidx)) {
-                ++i;
-            }
-            desc.blend_index = static_cast<uint32_t>(bidx);
+            if (index > 1)
+                return false;
+            desc.blend_index = static_cast<uint32_t>(index);
         } else if (tag == "air.depth") {
             desc.semantic = OutSemantic::Depth;
         } else if (tag == "air.depth_qualifier") {
@@ -520,26 +577,25 @@ static void parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
             desc.semantic = OutSemantic::Layer;
         } else if (tag == "air.viewport_array_index") {
             desc.semantic = OutSemantic::ViewportIndex;
-        } else if (tag == "air.location" || tag == "air.location_index") {
+        } else if (tag == "air.vertex_output" || tag == "air.location" || tag == "air.location_index") {
+            const bool vertex = tag == "air.vertex_output";
+            if (vertex)
+                desc.semantic = OutSemantic::UserOutput;
             uint64_t loc = 0;
+            std::string name;
             if (i < tup.operands.size() && md_as_u64(mod, tup.operands[i], loc)) {
+                if (loc >= MAX_VARYING)
+                    return false;
                 desc.user_loc = static_cast<uint32_t>(loc);
                 desc.has_explicit_location = true;
                 ++i;
-            }
-        } else if (tag == "air.vertex_output") {
-            desc.semantic = OutSemantic::UserOutput;
-            if (i < tup.operands.size()) {
-                uint64_t loc = 0;
-                std::string aname;
-                if (md_as_u64(mod, tup.operands[i], loc)) {
-                    desc.user_loc = static_cast<uint32_t>(loc);
-                    desc.has_explicit_location = true;
-                    ++i;
-                } else if (md_as_string(mod, tup.operands[i], aname) && aname.rfind("air.", 0) != 0) {
-                    desc.attr_name = aname;
-                    ++i;
-                }
+            } else if (!vertex) {
+                return false;
+            } else if (i < tup.operands.size() &&
+                       md_as_string(mod, tup.operands[i], name) &&
+                       !name.starts_with("air.")) {
+                desc.attr_name = name;
+                ++i;
             }
         } else if (tag == "air.arg_type_name") {
             if (i < tup.operands.size()) {
@@ -553,6 +609,7 @@ static void parse_output_tuple(const AirModule &mod, const AirMetadata &tup, uin
             }
         }
     }
+    return true;
 }
 
 static NVAirStatus parse_stage_entries(const AirModule &mod,
@@ -560,7 +617,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                                        NVAirStage stage,
                                        const uint16_t air_ver[3],
                                        const uint16_t metal_ver[3],
-                                       bool is_gl_glsl,
+                                       const std::string &language,
                                        std::vector<AirEntryPoint> &out_entries,
                                        std::string &out_err) {
     auto it = mod.named_metadata.find(md_key);
@@ -589,27 +646,17 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
         if (entry_md->operands.size() > 1) {
             const AirMetadata *out_list = resolve_md_1based(mod, entry_md->operands[1]);
             if (out_list && out_list->kind == MdKind::Tuple) {
-                std::unordered_set<uint32_t> explicit_out_locs;
                 for (uint32_t oi = 0; oi < out_list->operands.size(); ++oi) {
                     const AirMetadata *ot = resolve_md_1based(mod, out_list->operands[oi]);
                     if (!ot || ot->kind != MdKind::Tuple) {
                         continue;
                     }
                     AirOutDesc od;
-                    parse_output_tuple(mod, *ot, oi, od);
-                    if (od.semantic == OutSemantic::UserOutput && od.has_explicit_location) {
-                        explicit_out_locs.insert(od.user_loc);
+                    if (!parse_output_tuple(mod, *ot, oi, od)) {
+                        out_err = "Invalid output location or blend index";
+                        return NVAIR_ERR_UNSUPPORTED_IR;
                     }
                     ep.outputs.push_back(std::move(od));
-                }
-                uint32_t user_loc_counter = 0;
-                for (auto &od : ep.outputs) {
-                    if (od.semantic == OutSemantic::UserOutput && !od.has_explicit_location && !od.attr_name.empty()) {
-                        while (explicit_out_locs.count(user_loc_counter)) {
-                            ++user_loc_counter;
-                        }
-                        od.user_loc = user_loc_counter++;
-                    }
                 }
             }
         }
@@ -626,7 +673,10 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                     }
                     AirArgDesc ad;
                     ad.arg_index = ai;
-                    parse_arg_tuple(mod, *at, ad, &ep);
+                    if (!parse_arg_tuple(mod, *at, ad, &ep)) {
+                        out_err = "Invalid stage input location";
+                        return NVAIR_ERR_UNSUPPORTED_IR;
+                    }
                     if (ad.semantic == ArgSemantic::StageInput && ad.has_explicit_location) {
                         explicit_in_locs.insert(ad.user_loc);
                     }
@@ -644,7 +694,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                             }
                         }
                     }
-                    if (ad.semantic == ArgSemantic::Buffer && ad.address_space == 3u) {
+                    if (ad.semantic == ArgSemantic::Buffer && ad.address_space == NVAIR_ADDRESS_SPACE_THREADGROUP) {
                         ad.semantic = ArgSemantic::Threadgroup;
                     } else if (ad.semantic == ArgSemantic::Buffer && ad.address_space == 0u) {
                         ad.address_space = 1u;
@@ -667,12 +717,15 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                 // Reserve vertex stream buffer slots 2..17 in vertex shaders so UBOs/TF never collide.
                 constexpr uint32_t kGlVsStreamMask = 0x0003FFFCu;
                 bool is_gl_tag_air = false;
+                bool has_instance_id = false;
                 uint32_t used_buf_mask = (stage == NVAIR_STAGE_VERTEX) ? kGlVsStreamMask : 0u;
                 for (const auto &ad : ep.args) {
+                    has_instance_id |=
+                        ad.semantic == ArgSemantic::InstanceId && ad.arg_index < mod.functions[fn_idx].arg_vals.size();
                     if (ad.is_gl_default_uniform || ad.is_gl_uniform || ad.is_gl_tf_buffer || ad.has_gl_binding) {
                         is_gl_tag_air = true;
                     }
-                    if (ad.semantic == ArgSemantic::Buffer &&
+                    if ((ad.semantic == ArgSemantic::Buffer || ad.semantic == ArgSemantic::VisibleFunctionTable) &&
                         !ad.is_gl_default_uniform &&
                         !ad.is_gl_uniform &&
                         !ad.is_gl_tf_buffer &&
@@ -680,6 +733,8 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                         used_buf_mask |= (1u << ad.location_index);
                     }
                 }
+                ep.metal_instance_id =
+                    stage == NVAIR_STAGE_VERTEX && language == "Metal" && !is_gl_tag_air && has_instance_id;
                 const std::string gl_prefix = (stage == NVAIR_STAGE_VERTEX)     ? "vs_"
                                               : (stage == NVAIR_STAGE_FRAGMENT) ? "fs_"
                                                                                 : "";
@@ -742,7 +797,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                         }
                     }
                 }
-                if (is_gl_glsl) {
+                if (language.rfind("OpenGL", 0) == 0) {
                     // GLSL core AIR pre-assigns location_index without air.arg_name (0 = default UBO, VS 18+ / FS 2+ =
                     // UBOs).
                     for (auto &ad : ep.args) {
@@ -777,21 +832,32 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
             if (!md_as_string(mod, extra->operands[0], tag)) {
                 continue;
             }
-            if (stage == NVAIR_STAGE_COMPUTE &&
-                (tag == "air.max_work_group_size" || tag == "air.max_total_threads_per_threadgroup")) {
+            if (stage == NVAIR_STAGE_OBJECT && tag == "air.max_mesh_work_groups") {
                 uint64_t n = 0;
                 if (extra->operands.size() != 2 ||
                     !md_as_u64(mod, extra->operands[1], n) ||
                     !n ||
-                    n > 1024 ||
+                    n > UINT32_MAX ||
+                    (ep.max_mesh_workgroups && ep.max_mesh_workgroups != n)) {
+                    out_err = "Invalid mesh grid limit";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                ep.max_mesh_workgroups = static_cast<uint32_t>(n);
+            } else if ((stage == NVAIR_STAGE_COMPUTE || stage == NVAIR_STAGE_OBJECT || stage == NVAIR_STAGE_MESH) &&
+                       (tag == "air.max_work_group_size" || tag == "air.max_total_threads_per_threadgroup")) {
+                uint64_t n = 0;
+                if (extra->operands.size() != 2 ||
+                    !md_as_u64(mod, extra->operands[1], n) ||
+                    !n ||
+                    n > NVAIR_MAX_WORKGROUP_THREADS ||
                     (ep.max_threads_per_threadgroup && n != ep.max_threads_per_threadgroup)) {
-                    out_err = "Invalid compute threadgroup limit";
+                    out_err = "Invalid threadgroup limit";
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 ep.max_threads_per_threadgroup = static_cast<uint16_t>(n);
             } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
                 uint64_t n = 0;
-                if (md_as_u64(mod, extra->operands[1], n) && n > 0 && n <= 1024) {
+                if (md_as_u64(mod, extra->operands[1], n) && n > 0 && n <= NVAIR_MAX_WORKGROUP_THREADS) {
                     ep.workgroup_size[0] = static_cast<uint16_t>(n);
                     ep.workgroup_size[1] = 1;
                     ep.workgroup_size[2] = 1;
@@ -805,12 +871,12 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
                                     md_as_u64(mod, extra->operands[1], x) &&
                                     md_as_u64(mod, extra->operands[2], y) &&
                                     md_as_u64(mod, extra->operands[3], z);
-                if (stage == NVAIR_STAGE_COMPUTE &&
+                if ((stage == NVAIR_STAGE_COMPUTE || stage == NVAIR_STAGE_OBJECT || stage == NVAIR_STAGE_MESH) &&
                     (!parsed ||
                      !nvair_workgroup_threads(x, y, z) ||
                      (ep.has_fixed_workgroup_size &&
                       (x != ep.workgroup_size[0] || y != ep.workgroup_size[1] || z != ep.workgroup_size[2])))) {
-                    out_err = "Invalid required compute threadgroup size";
+                    out_err = "Invalid required threadgroup size";
                     return NVAIR_ERR_UNSUPPORTED_IR;
                 }
                 if (parsed) {
@@ -839,9 +905,7 @@ static NVAirStatus parse_stage_entries(const AirModule &mod,
     return NVAIR_OK;
 }
 
-NVAirStatus decode_air_entry_points(const AirModule &mod,
-                                    std::vector<AirEntryPoint> &out_entries,
-                                    std::string &out_err) {
+NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &out_entries, std::string &out_err) {
     out_entries.clear();
 
     uint16_t air_ver[3] {2, 4, 0};
@@ -860,19 +924,14 @@ NVAirStatus decode_air_entry_points(const AirModule &mod,
         }
     }
 
-    bool is_gl_glsl = false;
+    std::string language;
     auto lit = mod.named_metadata.find("air.language_version");
     if (lit != mod.named_metadata.end() && !lit->second.empty()) {
         const AirMetadata *lm = resolve_md_0based(mod, lit->second[0]);
         if (lm && lm->kind == MdKind::Tuple) {
             size_t base = 0;
-            std::string lang;
-            if (!lm->operands.empty() && md_as_string(mod, lm->operands[0], lang)) {
+            if (!lm->operands.empty() && md_as_string(mod, lm->operands[0], language))
                 base = 1;
-                if (lang.rfind("OpenGL", 0) == 0) {
-                    is_gl_glsl = true;
-                }
-            }
             for (size_t i = 0; i < 3 && (base + i) < lm->operands.size(); ++i) {
                 uint64_t n = 0;
                 if (md_as_u64(mod, lm->operands[base + i], n)) {
@@ -882,63 +941,77 @@ NVAirStatus decode_air_entry_points(const AirModule &mod,
         }
     }
 
-    NVAirStatus st = parse_stage_entries(
-        mod, "air.vertex", NVAIR_STAGE_VERTEX, air_ver, metal_ver, is_gl_glsl, out_entries, out_err);
+    NVAirStatus st =
+        parse_stage_entries(mod, "air.vertex", NVAIR_STAGE_VERTEX, air_ver, metal_ver, language, out_entries, out_err);
     if (st != NVAIR_OK) {
         return st;
     }
     st = parse_stage_entries(
-        mod, "air.fragment", NVAIR_STAGE_FRAGMENT, air_ver, metal_ver, is_gl_glsl, out_entries, out_err);
+        mod, "air.fragment", NVAIR_STAGE_FRAGMENT, air_ver, metal_ver, language, out_entries, out_err);
     if (st != NVAIR_OK) {
         return st;
     }
-    st = parse_stage_entries(
-        mod, "air.kernel", NVAIR_STAGE_COMPUTE, air_ver, metal_ver, is_gl_glsl, out_entries, out_err);
+    st =
+        parse_stage_entries(mod, "air.kernel", NVAIR_STAGE_COMPUTE, air_ver, metal_ver, language, out_entries, out_err);
     if (st != NVAIR_OK) {
         return st;
     }
-    st = parse_stage_entries(mod, "air.mesh", NVAIR_STAGE_MESH, air_ver, metal_ver, is_gl_glsl, out_entries, out_err);
+    st = parse_stage_entries(mod, "air.mesh", NVAIR_STAGE_MESH, air_ver, metal_ver, language, out_entries, out_err);
     if (st != NVAIR_OK) {
         return st;
     }
-    st = parse_stage_entries(
-        mod, "air.object", NVAIR_STAGE_OBJECT, air_ver, metal_ver, is_gl_glsl, out_entries, out_err);
+    st = parse_stage_entries(mod, "air.object", NVAIR_STAGE_OBJECT, air_ver, metal_ver, language, out_entries, out_err);
     if (st != NVAIR_OK) {
         return st;
     }
 
-    // Decode !air.function_constants: { global_ptr, type_str, name_str, index, optional } or { global_ptr, index }.
     auto fcit = mod.named_metadata.find("air.function_constants");
     if (fcit != mod.named_metadata.end()) {
-        auto &mut_mod = const_cast<AirModule &>(mod);
         for (uint32_t md_id : fcit->second) {
-            const AirMetadata *fcm = resolve_md_0based(mod, md_id);
-            if (!fcm || fcm->kind != MdKind::Tuple || fcm->operands.size() < 2) {
-                continue;
+            const auto *tuple = resolve_md_0based(mod, md_id);
+            if (!tuple || tuple->kind != MdKind::Tuple || tuple->operands.size() < 2) {
+                out_err = "Invalid AIR function constant declaration";
+                return NVAIR_ERR_UNSUPPORTED_IR;
             }
-            const AirMetadata *gv_md = resolve_md_1based(mod, fcm->operands[0]);
-            if (!gv_md || gv_md->kind != MdKind::Value) {
-                continue;
+            const auto &fields = tuple->operands;
+            const auto *global = resolve_md_1based(mod, fields.front());
+            // Short declarations put the index immediately after the global. Named ones insert type and name.
+            const bool named = fields.size() >= 4;
+            uint64_t index = 0, required = 0;
+            if (!global ||
+                global->kind != MdKind::Value ||
+                !md_as_u64(mod, fields[named ? 3 : 1], index) ||
+                index > UINT32_MAX ||
+                (fields.size() >= 5 && !md_as_u64(mod, fields[4], required))) {
+                out_err = "Invalid AIR function constant metadata";
+                return NVAIR_ERR_UNSUPPORTED_IR;
             }
-            uint64_t fc_index = 0;
-            bool got_index = false;
-            if (fcm->operands.size() >= 4 && md_as_u64(mod, fcm->operands[3], fc_index)) {
-                got_index = true;
-                std::string fc_name;
-                if (md_as_string(mod, fcm->operands[2], fc_name) && !fc_name.empty()) {
-                    mut_mod.func_const_names[gv_md->value_id] = fc_name;
-                }
-            } else if (md_as_u64(mod, fcm->operands[1], fc_index)) {
-                got_index = true;
-            }
-            if (got_index) {
-                mut_mod.func_const_globals[gv_md->value_id] = static_cast<uint32_t>(fc_index);
-            }
+            const auto id = global->value_id;
+            mod.func_const_globals[id] = static_cast<uint32_t>(index);
+            std::string name;
+            if (named && md_as_string(mod, fields[2], name) && !name.empty())
+                mod.func_const_names[id] = name;
+            if (required)
+                mod.required_constants.push_back(id);
         }
     }
 
     if (out_entries.empty()) {
-        // Fallback: expose non-declaration functions if raw LLVM bitcode lacks !air.* metadata.
+        for (const char *key : {"air.vertex",
+                                "air.fragment",
+                                "air.kernel",
+                                "air.mesh",
+                                "air.object",
+                                "air.tile",
+                                "air.geometry",
+                                "air.tess_control",
+                                "air.tess_evaluation"}) {
+            if (mod.named_metadata.count(key)) {
+                out_err = std::string("Unsupported or invalid AIR entry metadata: ") + key;
+                return NVAIR_ERR_UNSUPPORTED_IR;
+            }
+        }
+        // Raw LLVM bitcode without stage metadata may still describe a compute kernel.
         for (uint32_t i = 0; i < mod.functions.size(); ++i) {
             if (!mod.functions[i].is_declaration) {
                 AirEntryPoint ep;

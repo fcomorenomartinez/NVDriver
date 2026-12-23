@@ -18,6 +18,7 @@ struct NVAirCompiler {
     struct nv_device_info dev;
     struct nak_compiler *nak;
     uint8_t matrix_k;
+    nvair::ShaderCache cache;
 };
 
 namespace nvair {
@@ -31,7 +32,7 @@ struct ResultHolder {
 };
 
 struct LinkedAirUnit {
-    std::string name;
+    uint32_t function_index = kInvalidId;
     uint64_t function_id = 0;
     AirModule mod;
     NVAirCompileOptions opts {};
@@ -75,6 +76,13 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
 
+NVAirStatus compile_checked(NVAirCompiler *compiler,
+                            nir_shader *nir,
+                            const NVAirCompileOptions *options,
+                            struct nak_shader_bin *&bin,
+                            std::string &err,
+                            bool *requires_matrix = nullptr);
+
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
@@ -92,9 +100,18 @@ struct FixedCbufReads {
     void apply(NVAirReflection &refl) const;
 };
 
+inline bool is_shared_access(nir_intrinsic_op op) {
+    return op == nir_intrinsic_load_shared ||
+           op == nir_intrinsic_store_shared ||
+           op == nir_intrinsic_shared_atomic ||
+           op == nir_intrinsic_shared_atomic_swap;
+}
+
+void nvair_guard_shared(nir_shader *shader);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
 void nvair_opt_conditional_accumulations(nir_shader *shader);
-void nvair_opt_pipeline_tiles(nir_shader *shader);
+unsigned nvair_opt_global_chunks(nir_shader *shader);
+bool nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);

@@ -20,7 +20,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 12U
+#define NVRM_OPEN_KPI_VERSION 14U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -49,6 +49,19 @@ typedef enum NVRMDisplayCapability {
     NVRM_DISPLAYLESS,
     NVRM_DISPLAY_CAPABLE,
 } NVRMDisplayCapability;
+
+typedef struct NVRMZcullInfo {
+    uint32_t widthAlignPixels;
+    uint32_t heightAlignPixels;
+    uint32_t pixelSquaresByAliquots;
+    uint32_t aliquotTotal;
+    uint32_t zcullRegionByteMultiplier;
+    uint32_t zcullRegionHeaderSize;
+    uint32_t zcullSubregionHeaderSize;
+    uint32_t subregionCount;
+    uint32_t subregionWidthAlignPixels;
+    uint32_t subregionHeightAlignPixels;
+} NVRMZcullInfo;
 
 typedef struct NVRMGpuInfo {
     uint32_t kpiVersion;
@@ -83,6 +96,7 @@ typedef struct NVRMGpuInfo {
     NVRMGpuClassTable classes;
     char chipName[64];
     uint16_t chipset;
+    NVRMZcullInfo zcull;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
@@ -118,6 +132,7 @@ typedef struct NVRMChannelInfo {
     uint32_t pushbufDwords;
     uint32_t clsGpfifo;
     uint8_t extendedBaseSupported;
+    const bool *zcullReady;
 } NVRMChannelInfo;
 
 #define NVRM_MEM_FLAG_VIDMEM (1U << 0)
@@ -138,6 +153,7 @@ typedef struct NVRMChannelInfo {
 #define NVRM_MEM_FLAG_DEPTH_MASK (0x1FU << 10)
 #define NVRM_MEM_FLAG_BLOCK_LINEAR (1U << 15)
 #define NVRM_MEM_FLAG_SCANOUT (1U << 16)
+#define NVRM_MEM_FLAG_ALLOW_4K (1U << 17)
 
 typedef struct NVRMMemoryDesc {
     uint64_t sizeBytes;
@@ -223,6 +239,9 @@ typedef struct NVRMDisplayCscMatrix {
     int32_t m[3][4];
 } NVRMDisplayCscMatrix;
 
+#define NVRM_DISPLAY_DEGAMMA_SRGB 0x10DE000000000010ULL
+#define NVRM_DISPLAY_DEGAMMA_LINEAR 0x10DE000000000020ULL
+
 typedef struct NVRMDisplayLutUpdate {
     const uint16_t *red;
     const uint16_t *green;
@@ -230,7 +249,8 @@ typedef struct NVRMDisplayLutUpdate {
     uint32_t entryCount;
     uint32_t bitWidth;
     uint8_t enabled;
-    uint8_t reserved[3];
+    uint8_t isFp16;
+    uint8_t reserved[2];
 } NVRMDisplayLutUpdate;
 
 typedef struct NVRMDisplayLayerFlip {
@@ -312,6 +332,9 @@ NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle);
 NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 
 NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+
+NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
+    NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, uint64_t gpuVa, uint64_t length, uint32_t *outKind);
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,
                                          NVRMVASpaceHandle *vaspace,

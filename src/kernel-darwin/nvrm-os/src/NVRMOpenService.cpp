@@ -653,6 +653,11 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
         __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
     }
 
+    // Drain any in-flight userspace I2C/AUX exchange before entering standby.
+    {
+        NVScopedLock bus(adapter->displayI2cLock);
+    }
+
     // Drain any in-flight on-demand telemetry RPC before entering standby.
     {
         NVScopedLock telGuard(adapter->rmTelemetryLock);
@@ -663,6 +668,7 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
     const bool hadNvkms = hasNvkmsDevice(adapter);
     if (hadNvkms) {
         drainNvkmsDevice(adapter);
+        finishNvkmsPreflight(adapter->nvkmsKapiDevice);
         {
             NVScopedLock kmsGuard(getNvkmsLock());
             nvKmsSuspend(adapter->nv.gpu_id);
@@ -870,10 +876,7 @@ static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         }
         nvkmsNotifyHeadEvent(adapter, h, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
         nvkmsFreeHeadAuxSurfaces(adapter, h, dev, td);
-        if (td.scanoutSurf && kapi.destroySurface) {
-            kapi.destroySurface(dev, td.scanoutSurf);
-        }
-        OSSafeReleaseNULL(td.scanoutRange);
+        td.scanout.release(kapi, dev);
     }
 
     {
@@ -1045,6 +1048,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
     _adapter->displayTopologyLock = IOLockAlloc();
+    _adapter->displayI2cLock = IOLockAlloc();
     _adapter->backlightLock = IOLockAlloc();
     _displayStartLock = IOLockAlloc();
     _adapter->rmTelemetryLock = IOLockAlloc();
@@ -1059,6 +1063,7 @@ bool NVRMOpen::start(IOService *provider) {
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
         _adapter->displayTopologyLock == nullptr ||
+        _adapter->displayI2cLock == nullptr ||
         _adapter->backlightLock == nullptr ||
         _displayStartLock == nullptr ||
         _adapter->rmTelemetryLock == nullptr ||
@@ -1250,6 +1255,10 @@ void NVRMOpen::teardown() {
             IOLockFree(_adapter->backlightLock);
             _adapter->backlightLock = nullptr;
         }
+        if (_adapter->displayI2cLock) {
+            IOLockFree(_adapter->displayI2cLock);
+            _adapter->displayI2cLock = nullptr;
+        }
         if (_adapter->displayTopologyLock != nullptr) {
             IOLockFree(_adapter->displayTopologyLock);
             _adapter->displayTopologyLock = nullptr;
@@ -1350,6 +1359,10 @@ void NVRMOpen::refreshPowerSourceFromService(IOService *service, bool notifyRm) 
     const bool changed = NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent);
     if (notifyRm && changed && _adapter != nullptr && _adapter->rmAdapterInit) {
         rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
+        NVNvkmsDeviceRef dev(_adapter);
+        if (dev.get()) {
+            NVRMOpenRegistry::finishNvkmsPreflight(dev.get());
+        }
         NVRM_DBG("Power source sync: ac=%u battery=%u", acPlugged ? 1U : 0U, batteryPresent ? 1U : 0U);
     }
 }
@@ -2333,6 +2346,11 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
                     // Only a successful query can establish that this GPU has no display heads.
                     _adapter->nvkmsResInfo = resources;
                     const NvU32 n = resources->numHeads;
+                    NVRM_DBG("Display resources: heads=%u cursor=%u ilut=%u olut=%u",
+                             n,
+                             resources->caps.maxCursorSizeInPixels,
+                             resources->lutCaps.layer[NVKMS_KAPI_LAYER_PRIMARY_IDX].ilut.lutEntries,
+                             resources->lutCaps.olut.lutEntries);
                     hwHeadCount = (n <= NVKMS_KAPI_MAX_HEADS) ? n : NVKMS_KAPI_MAX_HEADS;
                     _adapter->info.displayCapability = hwHeadCount ? NVRM_DISPLAY_CAPABLE : NVRM_DISPLAYLESS;
                 } else if (resources) {

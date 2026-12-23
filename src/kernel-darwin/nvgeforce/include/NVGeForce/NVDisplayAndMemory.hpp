@@ -198,6 +198,7 @@ static constexpr uint32_t kNVResInfoFlagCompressed = (1U << 1);
 static constexpr uint32_t kNVResInfoFlagVram = (1U << 2);
 static constexpr uint32_t kNVResInfoFlagBlockLinear = (1U << 3);
 static constexpr uint32_t kNVResInfoFlagStatusMapped = (1U << 4);
+static constexpr uint32_t kNVResInfoFlagPteVerified = (1U << 5);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000U;
 
@@ -375,6 +376,9 @@ public:
     uint32_t getHeight() const { return _height; }
     uint32_t getPitch() const { return _pitch; }
     uint32_t getLinearPitch() const;
+    bool resolveDisplayPixelFormat(uint32_t *outFmt) const;
+    IOAccelMemory *preparedMemory() const;
+    bool matchesPreparedKind(NVRMVASpaceHandle *vas, uint32_t expectedKind) const;
     NVVidMemory *retainDisplayMemory();
     bool pinForDisplay(NVVidMemory *memory);
     void unpinForDisplay(NVVidMemory *memory);
@@ -496,6 +500,8 @@ private:
         NVMemoryMap *map;
         NVRMVASpaceHandle *vas;
         uint64_t gpuVa;
+        uint32_t kind;
+        uint32_t resetGeneration;
     };
     static constexpr uint32_t kInlineBindings = 4U;
     Binding _localBindings[kInlineBindings] {};
@@ -505,7 +511,12 @@ private:
     uint32_t _bindingOps = 0;
     bool _retiring = false;
     bool _bindingFault = false;
+    uint32_t _purgeGeneration = 0;
+    bool _purgeable = false;
 
+    bool isPrivateAllocation();
+    bool readResetGeneration(uint32_t &generation) const;
+    uint32_t verifiedKindLocked(NVRMVASpaceHandle *vas) const;
     bool growBindingsLocked();
     bool bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length);
     bool unbindTask(NVMemoryMap *map);
@@ -543,14 +554,16 @@ public:
     }
     bool isSubAllocated() const { return (_vramSlabIdx >= 0); }
     bool consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv);
-    bool isCompressed() const { return (_rmMemDesc.flags & NVRM_MEM_FLAG_COMPRESSED) != 0; }
-    uint32_t getPteKind() const { return _rmMemDesc.pteKind; }
     uint64_t getPagingTag() const { return _pagingTag; }
     bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa);
 
     void lockMaps();
     void unlockMaps();
 
+    virtual IOAccelMemoryMap *createMappingInTaskAtAddressLength(IOAccelTask *task,
+                                                                 unsigned int options,
+                                                                 unsigned long long address,
+                                                                 unsigned long long length) APPLE_KEXT_OVERRIDE;
     virtual void unwire() APPLE_KEXT_OVERRIDE;
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool init(IOGraphicsAccelerator2 *accel,

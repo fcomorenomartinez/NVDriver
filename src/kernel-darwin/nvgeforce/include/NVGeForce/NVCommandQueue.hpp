@@ -27,6 +27,20 @@ IOAccelResource2 *nvMergeResourceEventsIntoBarrier(NVChannel *channel,
 static constexpr uint32_t kNVKernelCmdGpfifoSubmit = 0x00010000U;
 static constexpr uint32_t kNVKernelCmdStampRelease = 0x00010001U;
 static constexpr uint32_t kNVKernelCmdSyncResource = 0x00010002U;
+static constexpr uint32_t kNVKernelCmdRequirePteKinds = 0x00010003U;
+static constexpr uint32_t kNVPteRequirementsVersion = 1U;
+
+struct NVPteRequirement {
+    uint32_t resourceId;
+    uint32_t kind;
+};
+
+struct NVKernelCmdRequirePteKinds {
+    IOAccelKernelCommand header;
+    uint32_t count;
+    uint32_t version;
+};
+static_assert(sizeof(NVKernelCmdRequirePteKinds) == 16 && sizeof(NVPteRequirement) == 8);
 
 static constexpr uint32_t kNVSyncOpVidToSys = 0U;
 static constexpr uint32_t kNVSyncOpSysToVid = 1U;
@@ -38,6 +52,8 @@ static constexpr uint32_t kNVSubmitFlagNeedSysmemRead = (1U << 1);
 static constexpr uint32_t kNVSubmitFlagNeedSysmemWrite = (1U << 2);
 static constexpr uint32_t kNVSubmitFlagAsyncCopy = (1U << 3);
 static constexpr uint32_t kNVSubmitFlagComputeOnly = (1U << 4);
+static constexpr uint32_t kNVSubmitFlagReuseChannel = (1U << 5);
+static constexpr uint32_t kNVSubmitFlagInitChannel = (1U << 6);
 
 class NVBlockFence : public IOAccelBlockFence {
     OSDeclareDefaultStructors(NVBlockFence);
@@ -79,6 +95,7 @@ private:
 public:
     bool isResourceWrite(uint32_t index) const;
     IOAccelResource2 *findResourceById(uint32_t resourceId) const;
+    bool matchesPteKinds(const IOAccelKernelCommand *command, uint32_t size, NVRMVASpaceHandle *vas) const;
 
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual bool initWithSharedResourceList(IOAccelShared2 *shared,
@@ -86,10 +103,13 @@ public:
                                             IOAccelDeviceShmem *shmem) APPLE_KEXT_OVERRIDE;
 };
 
+static constexpr uint32_t kNVGpfifoSync = 1U << 0;
+static constexpr uint32_t kNVGpfifoOptionalZcull = 1U << 1;
+
 struct NVGpfifoWireEntry {
     uint64_t gpuVa; // 4-byte aligned GPU VA (up to 49-bit with Blackwell extended base)
     uint32_t dwordCount;
-    uint32_t flags; // bit 0: sync
+    uint32_t flags;
 };
 
 struct NVKernelCmdGpfifoSubmit {
@@ -181,6 +201,7 @@ private:
     uint32_t _gpPut = 0;
     uint32_t _retiredGpGet = 0;
     uint32_t _lastStampGpPut = 0;
+    uint32_t _progressTarget = 0;
     uint64_t _pbPutTotal = 0;
     uint64_t _pbRetiredTotal = 0;
     NVPbFence _pbFences[kPbFenceRingSize] {};
@@ -189,6 +210,7 @@ private:
     uint32_t _extendedBase = 0;
     bool _extBaseValid = false;
     bool _needSubchBind = true;
+    bool _metalReady[2] {};
     bool _hasSubmittedStamp = false;
     uint32_t _lastSubmittedStamp = 0;
     uint32_t _resetGeneration = 0;
@@ -202,10 +224,18 @@ private:
     IOAccelEvent _pendingEvent {};
 
     void sweepRetiredPushbufLocked();
+    bool hasHardwareGpGet() const;
     IOReturn waitForGpfifoSpaceLocked(uint32_t neededSlots);
+    IOReturn waitForSemaphoreLocked(volatile uint32_t *word, uint32_t target, bool allowWhileSleeping);
+    IOReturn drainGpfifoLocked();
+    IOReturn writeGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
     IOReturn waitForStampValueLocked(uint32_t targetStamp, bool allowWhileSleeping = false);
     IOReturn waitForLastStampLocked(bool allowWhileSleeping = false);
     IOReturn reservePushbufSpaceLocked(uint32_t dwords, uint32_t *outStartDword, uint64_t *outBaseTotal);
+    IOReturn appendEntriesLocked(const NVGpfifoWireEntry *entries,
+                                 uint32_t count,
+                                 uint32_t generation,
+                                 uint32_t &submitted);
     IOReturn appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync);
     void recordOwnStampFenceLocked(uint32_t stampValue);
     bool validBarrier(const vendevtBarrierRec *barrier) const;
@@ -253,7 +283,8 @@ public:
                                       int32_t startTsSlot,
                                       uint32_t startTsTag,
                                       bool kickDoorbell = false,
-                                      bool *outEmitted = nullptr);
+                                      bool *outEmitted = nullptr,
+                                      uint32_t submitFlags = 0);
     void flushDoorbell();
     IOReturn emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                                  const vendevtCommandRec *stamp,
@@ -298,6 +329,7 @@ public:
     void resumeFromSleep();
     void setPriority(uint32_t priorityLevel);
     bool hasPendingStamp() const;
+    bool metalReady(bool computeOnly) const { return __atomic_load_n(&_metalReady[computeOnly], __ATOMIC_ACQUIRE); }
     bool needsSubchBind() const { return __atomic_load_n(&_needSubchBind, __ATOMIC_ACQUIRE); }
 
     virtual void free() APPLE_KEXT_OVERRIDE;

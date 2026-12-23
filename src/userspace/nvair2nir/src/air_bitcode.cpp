@@ -9,10 +9,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace nvair {
 
 static constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
+
+static constexpr uint32_t kInstLoadAtomic = 41;
+static constexpr uint32_t kInstStoreAtomicOld = 42;
+static constexpr uint32_t kInstStoreAtomic = 45;
+static constexpr uint32_t kInstAtomicRmw = 59;
 
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,
@@ -168,6 +174,7 @@ struct BitcodeParser {
     BitReader br;
     AirModule &mod;
     std::string &err;
+    NVAirStatus error_status = NVAIR_ERR_PARSE_BITCODE;
     std::string strtab;
     uint32_t module_version = 0;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs;
@@ -576,12 +583,19 @@ struct BitcodeParser {
                 break;
             }
             case 12: { // VECTOR
+                if (ops.size() < 2 || ops.size() > 3 || !ops[0] || ops[1] > UINT32_MAX) {
+                    err = "invalid vector type record";
+                    return false;
+                }
+                if (ops.size() == 3 && ops[2]) {
+                    err = "Scalable vectors are unsupported in AIR";
+                    error_status = NVAIR_ERR_UNSUPPORTED_IR;
+                    return false;
+                }
                 AirType t;
                 t.kind = TypeKind::Vector;
-                if (ops.size() >= 2) {
-                    t.num_elems = ops[0];
-                    t.elem_type = static_cast<uint32_t>(ops[1]);
-                }
+                t.num_elems = ops[0];
+                t.elem_type = static_cast<uint32_t>(ops[1]);
                 mod.types.push_back(t);
                 break;
             }
@@ -715,7 +729,7 @@ struct BitcodeParser {
                 v.kind = ValueKind::ConstNull;
                 break;
             case 3:  // UNDEF
-            case 25: // POISON
+            case 26: // POISON
                 v.kind = ValueKind::ConstUndef;
                 break;
             case 4: // INTEGER
@@ -752,16 +766,18 @@ struct BitcodeParser {
                 break;
             case 10: // CE_BINOP
             case 11: // CE_CAST
-            case 12: // CE_GEP
+            case ConstOldGep:
             case 13: // CE_SELECT
             case 14: // CE_EXTRACTELT
             case 15: // CE_INSERTELT
             case 16: // CE_SHUFFLEVEC
             case 17: // CE_CMP
-            case 20: // CE_INBOUNDS_GEP
-            case 24: // CE_GEP_WITH_INRANGE_INDEX
-            case 26: // CE_GEP_OLD
-            case 27: // CE_UNOP
+            case ConstInboundsGep:
+            case ConstOldInrangeGep:
+            case ConstInrangeGep:
+            case ConstGep:
+            case 25: // CE_UNOP
+            case 27: // DSO_LOCAL_EQUIVALENT
                 v.kind = ValueKind::ConstExpr;
                 v.expr_op = code;
                 if (!ops.empty()) {
@@ -1203,17 +1219,7 @@ struct BitcodeParser {
                     return false;
                 }
                 const uint32_t raw_op = static_cast<uint32_t>(ops[oi++]);
-                const bool is_fp =
-                    (ty < mod.types.size()) && (mod.types[ty].kind == TypeKind::Float ||
-                                                mod.types[ty].kind == TypeKind::Half ||
-                                                mod.types[ty].kind == TypeKind::Double ||
-                                                mod.types[ty].kind == TypeKind::BFloat ||
-                                                (mod.types[ty].kind == TypeKind::Vector &&
-                                                 mod.types[ty].elem_type < mod.types.size() &&
-                                                 (mod.types[mod.types[ty].elem_type].kind == TypeKind::Float ||
-                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Half ||
-                                                  mod.types[mod.types[ty].elem_type].kind == TypeKind::Double)));
-
+                const bool is_fp = is_float_type(mod, ty);
                 BinOpKind bop = BinOpKind::Add;
                 switch (raw_op) {
                 case 0:
@@ -1584,8 +1590,7 @@ struct BitcodeParser {
                 break;
             }
             case 20: // INST_LOAD
-            case 40: // INST_LOADATOMIC
-            {
+            case kInstLoadAtomic: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     err = "malformed INST_LOAD";
@@ -1595,7 +1600,7 @@ struct BitcodeParser {
                 inst.op = InstOp::Load;
                 inst.operands.assign({ptr});
                 const size_t rem = ops.size() - oi;
-                const size_t expected_no_ty = (code == 40) ? 4u : 2u;
+                const size_t expected_no_ty = (code == kInstLoadAtomic) ? 4u : 2u;
                 if (rem > expected_no_ty) {
                     inst.type_id = static_cast<uint32_t>(ops[oi++]);
                 } else {
@@ -1608,7 +1613,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
                 }
-                if (code == 40 && oi < ops.size()) {
+                if (code == kInstLoadAtomic && oi < ops.size()) {
                     inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
                 }
                 emit_inst(std::move(inst), true, false);
@@ -1616,15 +1621,14 @@ struct BitcodeParser {
             }
             case 24: // INST_STORE_OLD
             case 44: // INST_STORE
-            case 41: // INST_STOREATOMIC_OLD
-            case 45: // INST_STOREATOMIC
-            {
+            case kInstStoreAtomicOld:
+            case kInstStoreAtomic: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId, val = 0, val_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     err = "malformed INST_STORE ptr";
                     return false;
                 }
-                if (code == 44 || code == 45) {
+                if (code == 44 || code == kInstStoreAtomic) {
                     if (!decode_val_type_pair(ops, oi, val, val_ty)) {
                         err = "malformed INST_STORE val";
                         return false;
@@ -1644,7 +1648,7 @@ struct BitcodeParser {
                 if (oi < ops.size()) {
                     inst.is_volatile = (ops[oi++] != 0);
                 }
-                if ((code == 41 || code == 45) && oi < ops.size()) {
+                if ((code == kInstStoreAtomicOld || code == kInstStoreAtomic) && oi < ops.size()) {
                     inst.atomic_ordering = static_cast<uint32_t>(ops[oi++]);
                 }
                 emit_inst(std::move(inst), false, false);
@@ -1774,13 +1778,12 @@ struct BitcodeParser {
                 break;
             }
             case 38: // INST_ATOMICRMW_OLD
-            case 55: // INST_ATOMICRMW
-            {
+            case kInstAtomicRmw: {
                 uint32_t ptr = 0, ptr_ty = kInvalidId, val = 0, val_ty = kInvalidId;
                 if (!decode_val_type_pair(ops, oi, ptr, ptr_ty)) {
                     return false;
                 }
-                if (code == 55) {
+                if (code == kInstAtomicRmw) {
                     if (!decode_val_type_pair(ops, oi, val, val_ty)) {
                         return false;
                     }
@@ -2237,8 +2240,12 @@ struct BitcodeParser {
                         ++oi; // linkage
                     }
                     if (oi < ops.size()) {
-                        const uint32_t a = static_cast<uint32_t>(ops[oi++]);
-                        gv.align = (a > 0 && a <= 31u) ? (1u << (a - 1u)) : 0u;
+                        const auto a = ops[oi++];
+                        if (a > std::numeric_limits<uint32_t>::digits) {
+                            err = "Global alignment out of range";
+                            return false;
+                        }
+                        gv.align = a ? 1u << (a - 1u) : 0u;
                     }
                 }
                 mod.values.push_back(std::move(gv));
@@ -2463,6 +2470,15 @@ uint64_t AirModule::type_align_bytes(uint32_t ty_id) const {
     }
 }
 
+uint64_t AirModule::function_constant_size(uint32_t ty_id) const {
+    // Metal supplies packed lanes even when the AIR global occupies a padded vector slot.
+    if (ty_id < types.size() && types[ty_id].kind == TypeKind::Vector) {
+        const auto &t = types[ty_id];
+        return t.num_elems * type_size_bytes(t.elem_type);
+    }
+    return type_size_bytes(ty_id);
+}
+
 uint64_t AirModule::type_size_bytes(uint32_t ty_id) const {
     if (ty_id >= types.size()) {
         return 0;
@@ -2568,7 +2584,7 @@ NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_
         if (out_err.empty()) {
             out_err = "failed to parse LLVM bitcode stream";
         }
-        return NVAIR_ERR_PARSE_BITCODE;
+        return parser.error_status;
     }
     return NVAIR_OK;
 }

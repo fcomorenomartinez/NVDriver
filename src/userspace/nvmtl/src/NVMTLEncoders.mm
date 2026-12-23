@@ -5,23 +5,17 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#import "nvmtl_internal.hpp"
+#import "NVMTLRenderPass.hpp"
 #import <objc/message.h>
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 
-static NVMTLLoadAction toHwLoadAction(MTLLoadAction a) {
-    switch (a) {
-    case MTLLoadActionLoad:
-        return NVMTL_LOAD_LOAD;
-    case MTLLoadActionClear:
-        return NVMTL_LOAD_CLEAR;
-    case MTLLoadActionDontCare:
-    default:
-        return NVMTL_LOAD_DONT_CARE;
-    }
-}
+static constexpr uint32_t kMaxChunkDw = 1u << 20;
+static constexpr uint32_t kRenderPushDwords = 2048u;
+static constexpr uint32_t kAllVertexStreams = (1u << NVMTL_MAX_VERTEX_STREAMS) - 1u;
+static constexpr NSUInteger kComputeBlitThreshold = 64u * 1024u;
 
 static NVMTLPrimitiveType toHwPrimitiveType(MTLPrimitiveType p) {
     switch (p) {
@@ -40,13 +34,70 @@ static NVMTLPrimitiveType toHwPrimitiveType(MTLPrimitiveType p) {
 }
 
 static uint64_t resolveBufferGpuVa(id<MTLBuffer> buf, NSUInteger offset) {
-    if (!buf) {
+    const uint64_t base = buf.gpuAddress;
+    return base && offset <= UINT64_MAX - base ? base + offset : 0;
+}
+
+// Linked function IDs are pipeline-local even when table bindings outlive a pipeline switch.
+using NVMTLFunctionTableOwners = std::unordered_map<NSUInteger, id>;
+
+static bool recordTableOwner(NVMTLFunctionTableOwners &owners, NSUInteger index, id pipeline) {
+    try {
+        return owners.emplace(index, pipeline).second;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+static bool compatibleFunctionTables(const NVMTLFunctionTableOwners &owners, id pipeline) {
+    for (const auto &entry : owners)
+        if (entry.second != pipeline)
+            return false;
+    return true;
+}
+
+static bool resolveIcbPipeline(id pipeline,
+                               bool inheritBuffers,
+                               std::initializer_list<const NVMTLFunctionTableOwners *> stages,
+                               uint64_t &templateVa) {
+    if (inheritBuffers) {
+        for (const auto *owners : stages) {
+            if (owners->empty())
+                continue;
+            // Explicit slots must select the same pipeline as every inherited table.
+            if (!pipeline)
+                pipeline = owners->begin()->second;
+            if (!compatibleFunctionTables(*owners, pipeline))
+                return false;
+        }
+    }
+    templateVa = [pipeline icbTemplateGpuVa];
+    return !pipeline || templateVa;
+}
+
+static bool validVisibleFunctionTables(NVMTLDevice *device,
+                                       NVAirStage stage,
+                                       const id<MTLVisibleFunctionTable> _Nullable *_Nonnull tables,
+                                       NSRange range) {
+    if (!tables || !functionTableRangeFits(range, NV_ROOT_CBUF_MAX_BUFFERS))
+        return false;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(tables[i]);
+        if (table && (![table isKindOfClass:[NVMTLVisibleFunctionTable class]] ||
+                      table.nvDevice != device ||
+                      table.stage != stage ||
+                      !table.pipeline))
+            return false;
+    }
+    return true;
+}
+
+static uint64_t drawBufferAddress(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger size, NSUInteger alignment) {
+    const NSUInteger length = buffer.length;
+    if (offset % alignment || offset > length || size > length - offset)
         return 0u;
-    }
-    if ([buf respondsToSelector:@selector(gpuAddress)]) {
-        return [buf gpuAddress] + static_cast<uint64_t>(offset);
-    }
-    return 0u;
+    const uint64_t base = resolveBufferGpuVa(buffer, 0u);
+    return base && offset <= UINT64_MAX - base ? base + offset : 0u;
 }
 
 static uint32_t resolveTextureHandle(id<MTLTexture> tex) {
@@ -59,9 +110,20 @@ static uint32_t resolveTextureHandle(id<MTLTexture> tex) {
 static uint32_t resolveSamplerHandle(id<MTLSamplerState> samp) {
     if (samp && [samp isKindOfClass:[NVMTLSamplerState class]]) {
         // Bindless texture handles pack TSC index in bits [31:20] and TIC index in bits [19:0].
-        return (static_cast<NVMTLSamplerState *>(samp).tscSlot & 0xfffu) << 20u;
+        return nvmtlSamplerHandle(static_cast<NVMTLSamplerState *>(samp).tscSlot);
     }
     return 0u;
+}
+
+static uint32_t boundTextureAccess(id<MTLTexture> texture) {
+    constexpr NSUInteger allowed =
+        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    for (id<MTLTexture> view = texture; view; view = view.parentTexture) {
+        const MTLTextureUsage usage = view.usage;
+        if (!(usage & MTLTextureUsageShaderRead) || (usage & ~allowed))
+            return kNVMTLResAccessReadWrite;
+    }
+    return kNVMTLResAccessRead;
 }
 
 static uint32_t toResAccessFromUsage(MTLResourceUsage usage) {
@@ -69,7 +131,11 @@ static uint32_t toResAccessFromUsage(MTLResourceUsage usage) {
     if ((usage & MTLResourceUsageWrite) != 0u) {
         access |= kNVMTLResAccessWrite;
     }
-    if ((usage & (MTLResourceUsageRead | static_cast<MTLResourceUsage>(1u << 2))) != 0u) {
+    // Older clients can still submit the sample bit independently of read.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if ((usage & (MTLResourceUsageRead | MTLResourceUsageSample)) != 0u) {
+#pragma clang diagnostic pop
         access |= kNVMTLResAccessRead;
     }
     return access ? access : kNVMTLResAccessRead;
@@ -82,46 +148,96 @@ static void trackHeapResources(NVMTLCommandBuffer *cmdBuf, id<MTLHeap> heap) {
     [cmdBuf trackHeap:heap access:kNVMTLResAccessReadWrite];
 }
 
-static void emitFullscreenBlitPass(NVMTLDevice *dev,
+static uint32_t allocateBlitTic(NVMTLDevice *dev,
+                                NVMTLCommandBuffer *cmdBuf,
+                                NVMTLTexture *source,
+                                uint32_t level,
+                                uint32_t slice,
+                                NVMTLTextureViewType type) {
+    const NVMTLTextureLayout *layout = source.hwLayout;
+    if (!layout || level >= layout->mip_levels || !source.textureGpuVa) {
+        return 0u;
+    }
+    NVMTLTextureViewDesc view {};
+    view.mtl_pixel_format = static_cast<uint64_t>(source.pixelFormat);
+    view.view_type = type;
+    view.base_level = level;
+    view.num_levels = 1u;
+    view.base_array_layer = slice;
+    view.array_len = 1u;
+    view.swizzle[0] = NVMTL_SWIZZLE_R;
+    view.swizzle[1] = NVMTL_SWIZZLE_G;
+    view.swizzle[2] = NVMTL_SWIZZLE_B;
+    view.swizzle[3] = NVMTL_SWIZZLE_A;
+    NVMTLTicDesc tic {};
+    if (!nvmtl_texture_pack_tic(dev.hwInfo, layout, &view, source.textureGpuVa, &tic)) {
+        return 0u;
+    }
+    const uint32_t slot = [dev allocTicSlotWithDescriptor:&tic cubeFaces:nullptr];
+    if (slot) {
+        [cmdBuf deferFreeTicSlot:slot];
+    }
+    return slot;
+}
+
+static bool emitFullscreenBlitPass(NVMTLDevice *dev,
                                    NVMTLCommandBuffer *cmdBuf,
                                    const NVMTLShaderCodeSlice &vs,
                                    const NVMTLShaderCodeSlice &fs,
                                    NVMTLTexture *dstTex,
                                    uint32_t dstLevel,
                                    uint32_t dstSlice,
-                                   uint32_t dstW,
-                                   uint32_t dstH,
                                    uint32_t srcTicSlot,
                                    uint32_t srcSampHandle,
-                                   uint32_t baseDraw0,
-                                   uint32_t baseDraw2 = 0u) {
-    if (!dev || !cmdBuf || !dstTex || !vs.valid || !fs.valid || dstW == 0u || dstH == 0u) {
-        return;
+                                   bool depth,
+                                   uint32_t draw0,
+                                   uint32_t depthFilter = 0u,
+                                   bool yInvert = false,
+                                   const NVMTLRenderPassDesc *pass = nullptr) {
+    const NVMTLTextureLayout *layout = dstTex.hwLayout;
+    if (!layout || dstLevel >= layout->mip_levels || dstLevel >= 32u || !srcTicSlot) {
+        return false;
     }
-
+    const uint32_t dstW = pass ? pass->render_width : std::max(1u, layout->width >> dstLevel);
+    const uint32_t dstH = pass ? pass->render_height : std::max(1u, layout->height >> dstLevel);
     [cmdBuf trackResource:vs.backingBuffer access:kNVMTLResAccessRead];
     [cmdBuf trackResource:fs.backingBuffer access:kNVMTLResAccessRead];
     [cmdBuf trackResource:dstTex access:kNVMTLResAccessWrite];
 
-    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:2048u];
+    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:kRenderPushDwords];
     const NVMTLDeviceInfo *hw = dev.hwInfo;
-    nvmtl_emit_barrier(hw, pb);
 
     NVMTLRenderPassDesc rp {};
     rp.render_width = dstW;
     rp.render_height = dstH;
     rp.layer_count = 1u;
     rp.sample_count = 1u;
-    rp.color_count = 1u;
-    rp.color[0].enabled = true;
-    rp.color[0].is_compressed = dstTex.isCompressedVram ? true : false;
-    rp.color[0].layout = dstTex.hwLayout;
-    rp.color[0].gpu_va = dstTex.textureGpuVa;
-    rp.color[0].mip_level = dstLevel;
-    rp.color[0].base_slice = dstSlice;
-    rp.color[0].slice_count = 1u;
-    rp.color[0].load_action = NVMTL_LOAD_DONT_CARE;
-    nvmtl_emit_render_pass_begin(hw, pb, &rp);
+    if (depth) {
+        rp.depth_stencil.has_depth = true;
+        rp.depth_stencil.has_stencil = false;
+        rp.depth_stencil.is_compressed = [cmdBuf trackCompressedAttachment:dstTex];
+        rp.depth_stencil.layout = layout;
+        rp.depth_stencil.gpu_va = dstTex.textureGpuVa;
+        rp.depth_stencil.mip_level = dstLevel;
+        rp.depth_stencil.base_slice = dstSlice;
+        rp.depth_stencil.slice_count = 1u;
+        rp.depth_stencil.depth_load_action = NVMTL_LOAD_DONT_CARE;
+        rp.depth_stencil.stencil_load_action = NVMTL_LOAD_DONT_CARE;
+    } else {
+        rp.color_count = 1u;
+        rp.color[0].enabled = true;
+        rp.color[0].is_compressed = [cmdBuf trackCompressedAttachment:dstTex];
+        rp.color[0].layout = layout;
+        rp.color[0].mtl_pixel_format = static_cast<uint64_t>(dstTex.pixelFormat);
+        rp.color[0].gpu_va = dstTex.textureGpuVa;
+        rp.color[0].mip_level = dstLevel;
+        rp.color[0].base_slice = dstSlice;
+        rp.color[0].slice_count = 1u;
+        rp.color[0].load_action = NVMTL_LOAD_DONT_CARE;
+    }
+    if (!nvmtl_emit_barrier(hw, pb) || !nvmtl_emit_render_pass_begin(hw, pb, &rp)) {
+        return false;
+    }
 
     NVMTLRenderPipelineHW pipe {};
     pipe.vertex_shader.enabled = true;
@@ -134,134 +250,42 @@ static void emitFullscreenBlitPass(NVMTLDevice *dev,
     pipe.fragment_shader.num_gprs = fs.numGprs;
     pipe.rasterization_enabled = true;
     pipe.sample_count = 1u;
-    pipe.color_count = 1u;
-    pipe.blend[0].write_mask = 0xfu;
-    nvmtl_emit_render_pipeline(hw, pb, &pipe);
+    pipe.fragment_shader.writes_depth = depth;
+    pipe.color_count = rp.color_count;
+    pipe.blend[0].write_mask = NVMTL_WRITE_ALL;
 
     NVMTLRasterState rs {};
     rs.cull_mode = NVMTL_CULL_NONE;
     rs.front_face = NVMTL_WINDING_CW;
     rs.fill_mode = NVMTL_FILL_SOLID;
-    rs.depth_clip = false;
-    nvmtl_emit_raster_state(hw, pb, &rs);
-
+    rs.line_width = 1.0f;
     NVMTLDepthStencilStateHW ds {};
+    ds.depth_test_enable = depth;
+    ds.depth_write_enable = depth;
     ds.depth_compare = NVMTL_CMP_ALWAYS;
-    nvmtl_emit_depth_stencil_state(hw, pb, &ds, 0u, 0u, false, false);
-
     NVMTLViewport vp {0.0, 0.0, static_cast<double>(dstW), static_cast<double>(dstH), 0.0, 1.0};
     NVMTLScissorRect sc {0u, 0u, dstW, dstH};
-    nvmtl_emit_viewport(hw, pb, 0u, &vp);
-    nvmtl_emit_scissor(hw, pb, 0u, &sc);
-
+    if (!nvmtl_emit_render_pipeline(hw, pb, &pipe) ||
+        !nvmtl_emit_raster_state(hw, pb, &rs) ||
+        !nvmtl_emit_depth_stencil_state(hw, pb, &ds, 0u, 0u, depth, false) ||
+        !nvmtl_emit_viewport(hw, pb, 0u, &vp) ||
+        !nvmtl_emit_scissor(hw, pb, 0u, &sc)) {
+        return false;
+    }
     NVMTLRootCbuf fsCb {};
+    fsCb.sample_count = rp.sample_count;
     fsCb.textures[0] = srcTicSlot;
     fsCb.samplers[0] = srcSampHandle;
-    fsCb.base_draw[0] = baseDraw0;
-    fsCb.base_draw[2] = baseDraw2;
-    NVMTLGpuSlabAlloc cbSlab = [cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    if (cbSlab.valid && cbSlab.cpuPtr) {
-        memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
-        nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
-    } else {
-        [cmdBuf markPushBufferError];
-        return;
+    fsCb.base_draw[0] = draw0;
+    fsCb.base_draw[1] = depthFilter;
+    fsCb.base_draw[2] = yInvert ? dstH : 0u;
+    NVMTLGpuSlabAlloc cbSlab = [cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    if (!cbSlab.valid || !cbSlab.cpuPtr) {
+        return false;
     }
-    nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
-}
-
-static void emitFullscreenDepthResolvePass(NVMTLDevice *dev,
-                                           NVMTLCommandBuffer *cmdBuf,
-                                           const NVMTLShaderCodeSlice &vs,
-                                           const NVMTLShaderCodeSlice &fs,
-                                           NVMTLTexture *dstTex,
-                                           uint32_t dstLevel,
-                                           uint32_t dstSlice,
-                                           uint32_t dstW,
-                                           uint32_t dstH,
-                                           uint32_t srcTicSlot,
-                                           uint32_t sampleCount,
-                                           uint32_t filterMode,
-                                           uint32_t yInvertHeight = 0u) {
-    if (!dev || !cmdBuf || !dstTex || !vs.valid || !fs.valid || dstW == 0u || dstH == 0u) {
-        return;
-    }
-
-    [cmdBuf trackResource:vs.backingBuffer access:kNVMTLResAccessRead];
-    [cmdBuf trackResource:fs.backingBuffer access:kNVMTLResAccessRead];
-    [cmdBuf trackResource:dstTex access:kNVMTLResAccessWrite];
-
-    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:2048u];
-    const NVMTLDeviceInfo *hw = dev.hwInfo;
-    nvmtl_emit_barrier(hw, pb);
-
-    NVMTLRenderPassDesc rp {};
-    rp.render_width = dstW;
-    rp.render_height = dstH;
-    rp.layer_count = 1u;
-    rp.sample_count = 1u;
-    rp.color_count = 0u;
-    rp.depth_stencil.has_depth = true;
-    rp.depth_stencil.has_stencil = false;
-    rp.depth_stencil.is_compressed = dstTex.isCompressedVram ? true : false;
-    rp.depth_stencil.layout = dstTex.hwLayout;
-    rp.depth_stencil.gpu_va = dstTex.textureGpuVa;
-    rp.depth_stencil.mip_level = dstLevel;
-    rp.depth_stencil.base_slice = dstSlice;
-    rp.depth_stencil.slice_count = 1u;
-    rp.depth_stencil.depth_load_action = NVMTL_LOAD_DONT_CARE;
-    rp.depth_stencil.stencil_load_action = NVMTL_LOAD_DONT_CARE;
-    nvmtl_emit_render_pass_begin(hw, pb, &rp);
-
-    NVMTLRenderPipelineHW pipe {};
-    pipe.vertex_shader.enabled = true;
-    pipe.vertex_shader.hdr_gpu_va = vs.gpuVa;
-    pipe.vertex_shader.total_size = vs.totalSize;
-    pipe.vertex_shader.num_gprs = vs.numGprs;
-    pipe.fragment_shader.enabled = true;
-    pipe.fragment_shader.writes_depth = true;
-    pipe.fragment_shader.early_fragment_tests = false;
-    pipe.fragment_shader.hdr_gpu_va = fs.gpuVa;
-    pipe.fragment_shader.total_size = fs.totalSize;
-    pipe.fragment_shader.num_gprs = fs.numGprs;
-    pipe.rasterization_enabled = true;
-    pipe.sample_count = 1u;
-    pipe.color_count = 0u;
-    nvmtl_emit_render_pipeline(hw, pb, &pipe);
-
-    NVMTLRasterState rs {};
-    rs.cull_mode = NVMTL_CULL_NONE;
-    rs.front_face = NVMTL_WINDING_CW;
-    rs.fill_mode = NVMTL_FILL_SOLID;
-    rs.depth_clip = false;
-    rs.line_width = 1.0f;
-    nvmtl_emit_raster_state(hw, pb, &rs);
-
-    NVMTLDepthStencilStateHW ds {};
-    ds.depth_test_enable = true;
-    ds.depth_write_enable = true;
-    ds.depth_compare = NVMTL_CMP_ALWAYS;
-    nvmtl_emit_depth_stencil_state(hw, pb, &ds, 0u, 0u, true, false);
-
-    NVMTLViewport vp {0.0, 0.0, static_cast<double>(dstW), static_cast<double>(dstH), 0.0, 1.0};
-    NVMTLScissorRect sc {0u, 0u, dstW, dstH};
-    nvmtl_emit_viewport(hw, pb, 0u, &vp);
-    nvmtl_emit_scissor(hw, pb, 0u, &sc);
-
-    NVMTLRootCbuf fsCb {};
-    fsCb.textures[0] = srcTicSlot;
-    fsCb.base_draw[0] = sampleCount;
-    fsCb.base_draw[1] = filterMode;
-    fsCb.base_draw[2] = yInvertHeight;
-    NVMTLGpuSlabAlloc cbSlab = [cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    if (cbSlab.valid && cbSlab.cpuPtr) {
-        memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
-        nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
-    } else {
-        [cmdBuf markPushBufferError];
-        return;
-    }
-    nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
+    memcpy(cbSlab.cpuPtr, &fsCb, sizeof(fsCb));
+    return nvmtl_emit_bind_root_cbuf_graphics(hw, pb, cbSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT) &&
+           nvmtl_emit_draw_primitives(hw, pb, NVMTL_PRIM_TRIANGLE, 0u, 3u, 1u, 0u);
 }
 
 static uint32_t toFenceRenderStages(MTLRenderStages stages) {
@@ -289,506 +313,146 @@ static uint32_t toHwRenderStageMask(MTLRenderStages stages) {
     return mask;
 }
 
-static bool emitStageScopedFenceWait(NVMTLCommandBuffer *cmdBuf,
-                                     const NVMTLDeviceInfo *hw,
-                                     NVMTLPushBuf *pb,
-                                     id<MTLFence> fence,
-                                     NVMTLFenceEngine waitEngine,
-                                     uint32_t waitStageMask) {
-    uint32_t srcStages = 0u;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        srcStages = [nvFence lastUpdatedStages];
-        const uint64_t semVa = nvFence.semGpuVa;
-        const uint32_t targetVal = [nvFence currentSignalValue];
-        if (semVa != 0u && targetVal > 0u) {
-            if (cmdBuf && nvFence.semBackingBuffer) {
-                [cmdBuf trackResource:nvFence.semBackingBuffer access:kNVMTLResAccessRead];
-            }
-            nvmtl_emit_fence_acquire(hw, pb, waitEngine, semVa, targetVal);
-        }
-    }
-    const uint32_t renderMask = kNVMTLFenceStageRenderVertex | kNVMTLFenceStageRenderFragment;
-    if (srcStages == kNVMTLFenceStageBlit && waitStageMask == kNVMTLFenceStageBlit) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
-    } else if (srcStages == kNVMTLFenceStageCompute && waitStageMask == kNVMTLFenceStageCompute) {
-        nvmtl_emit_compute_barrier(hw, pb);
+struct DetachedResource {
+    id resource;
+    uint32_t access;
+};
+
+static bool emitFencePacket(NVMTLCommandBuffer *cmdBuf,
+                            const NVMTLDeviceInfo *hw,
+                            NVMTLPushBuf *pb,
+                            id<MTLFence> fence,
+                            NVMTLFenceEngine engine,
+                            uint32_t releaseStages,
+                            uint32_t hwStages = 0u,
+                            std::vector<NVMTLFenceOp> *detached = nullptr) {
+    if (!fence || ![fence isKindOfClass:[NVMTLFence class]])
         return true;
-    } else if (srcStages == kNVMTLFenceStageBlit && waitStageMask == kNVMTLFenceStageCompute) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        nvmtl_emit_compute_barrier_scoped(hw, pb, false, true, true, true);
+    auto *nvFence = static_cast<NVMTLFence *>(fence);
+    const uint64_t semVa = nvFence.semGpuVa;
+    if (!hw || !pb || !pb->base || pb->overflowed || !semVa)
         return false;
-    } else if (srcStages == kNVMTLFenceStageCompute && waitStageMask == kNVMTLFenceStageBlit) {
-        nvmtl_emit_compute_barrier_scoped(hw, pb, true, true, false, false);
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
-    } else if (srcStages != 0u && (srcStages & ~renderMask) == 0u && (waitStageMask & ~renderMask) == 0u) {
-        if (cmdBuf) {
-            [cmdBuf markUsedGraphicsEngine];
-        }
-        uint32_t hwAfter = ((srcStages & kNVMTLFenceStageRenderVertex) ? NVMTL_STAGE_BIT_VERTEX : 0u) |
-                           ((srcStages & kNVMTLFenceStageRenderFragment) ? NVMTL_STAGE_BIT_FRAGMENT : 0u);
-        uint32_t hwBefore = ((waitStageMask & kNVMTLFenceStageRenderVertex) ? NVMTL_STAGE_BIT_VERTEX : 0u) |
-                            ((waitStageMask & kNVMTLFenceStageRenderFragment) ? NVMTL_STAGE_BIT_FRAGMENT : 0u);
-        nvmtl_emit_render_stage_barrier(hw, pb, hwAfter, hwBefore);
-        return false;
-    } else if (waitEngine == NVMTL_FENCE_ENGINE_COMPUTE) {
-        nvmtl_emit_compute_barrier(hw, pb);
-        return true;
-    } else if (waitEngine == NVMTL_FENCE_ENGINE_COPY) {
-        nvmtl_emit_copy_barrier(hw, pb);
-        return false;
+
+    NVMTLFenceOp op {nvFence, nullptr, releaseStages};
+    NVMTLFenceOp *pending;
+    if (detached) {
+        if (!appendCommandRecord(*detached, op))
+            return false;
+        pending = &detached->back();
     } else {
-        if (cmdBuf) {
-            [cmdBuf markUsedGraphicsEngine];
+        pending = [cmdBuf recordFenceOperation:op];
+        if (!pending)
+            return false;
+    }
+    // Submission order determines both signal and wait values, even when the wait was encoded first.
+    return releaseStages ? nvmtl_emit_fence_release(hw, pb, engine, hwStages, semVa, 0u, &pending->payload)
+                         : nvmtl_emit_fence_acquire(hw, pb, engine, semVa, 0u, &pending->payload);
+}
+
+struct NVMTLEncoderSample {
+    NVMTLCounterSampleBuffer *buffer;
+    NSUInteger start;
+    NSUInteger end;
+};
+
+template <class Descriptor>
+static bool planEncoderSamples(NVMTLCommandBuffer *cmdBuf,
+                               Descriptor *descriptor,
+                               std::vector<NVMTLEncoderSample> &samples) {
+    auto *attachments = [descriptor sampleBufferAttachments];
+    for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
+        auto *attachment = attachments[i];
+        if (![attachment.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
+            continue;
+        auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(attachment.sampleBuffer);
+        NVMTLEncoderSample sample {buffer, attachment.startOfEncoderSampleIndex, attachment.endOfEncoderSampleIndex};
+        if (!appendCommandRecord(samples, sample)) {
+            [cmdBuf markPushBufferError];
+            return false;
         }
-        nvmtl_emit_barrier(hw, pb);
+    }
+    for (const auto &sample : samples)
+        [cmdBuf trackResource:sample.buffer];
+    return true;
+}
+
+static bool emitEncoderSamples(NVMTLCommandBuffer *cmdBuf,
+                               const std::vector<NVMTLEncoderSample> &samples,
+                               bool start,
+                               decltype(&nvmtl_emit_timestamp_compute) emit) {
+    for (const auto &sample : samples) {
+        const NSUInteger index = start ? sample.start : sample.end;
+        if (index < sample.buffer.sampleCount && !emit(cmdBuf.nvDevice.hwInfo,
+                                                       [cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords],
+                                                       sample.buffer.backingGpuVa + index * kNVMTLCounterReportBytes,
+                                                       true))
+            return false;
+    }
+    return true;
+}
+
+static bool finishRenderPass(NVMTLDevice *dev, NVMTLCommandBuffer *cmdBuf, const NVMTLRenderPass &pass) {
+    NVMTLRenderPassDesc resolves {};
+    if (!pass.planStores(dev.hwInfo, resolves))
+        return false;
+    if (pass.zcullCandidate)
+        [cmdBuf finishZcullWithStore:pass.depth.store == MTLStoreActionStore &&
+                                     !pass.depth.resolve.texture &&
+                                     !resolves.depth_stencil.has_depth];
+    for (const auto &sample : pass.samples) {
+        for (NSUInteger index : sample.end) {
+            if (index < sample.buffer.sampleCount &&
+                !nvmtl_emit_timestamp_3d(dev.hwInfo,
+                                         [cmdBuf ensurePushSpaceDwords:kNVMTLTimestampDwords],
+                                         sample.buffer.backingGpuVa + index * kNVMTLCounterReportBytes,
+                                         true))
+                return false;
+        }
+    }
+    if (!resolves.color_count && !resolves.depth_stencil.has_depth)
         return true;
-    }
-}
-
-struct NVMTLResolveOp {
-    __unsafe_unretained NVMTLTexture *srcTex;
-    uint32_t srcLevel;
-    uint32_t srcSlice;
-    __unsafe_unretained NVMTLTexture *dstTex;
-    uint32_t dstLevel;
-    uint32_t dstSlice;
-    uint32_t sliceCount;
-    bool isDepth;
-    bool yInvert;
-    uint32_t colorIndex;
-    uint32_t depthFilter;
-};
-
-struct NVMTLEndSampleOp {
-    __unsafe_unretained NVMTLCounterSampleBuffer *sampleBuffer;
-    uint32_t sampleIndex;
-};
-
-static uint32_t toHwDepthResolveFilter(MTLMultisampleDepthResolveFilter filter) {
-    switch (filter) {
-    case MTLMultisampleDepthResolveFilterMin:
-        return 1u;
-    case MTLMultisampleDepthResolveFilterMax:
-        return 2u;
-    case MTLMultisampleDepthResolveFilterSample0:
-    default:
-        return 0u;
-    }
-}
-
-static bool storeActionWantsResolve(MTLStoreAction action) {
-    return action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
-}
-
-static void executeResolveOps(NVMTLDevice *dev,
-                              NVMTLCommandBuffer *cmdBuf,
-                              const std::vector<NVMTLResolveOp> &ops,
-                              const MTLStoreAction colorStoreActions[NVMTL_MAX_COLOR_TARGETS],
-                              MTLStoreAction depthStoreAction) {
-    if (!dev || !cmdBuf || ops.empty()) {
-        return;
-    }
-    NVMTLShaderCodeSlice vs = [dev builtinShaderSlice:NVAIR_BUILTIN_FULLSCREEN_VS];
-    if (!vs.valid) {
-        return;
-    }
+    const auto vs = [dev builtinShaderSlice:NVAIR_BUILTIN_FULLSCREEN_VS];
     NVMTLShaderCodeSlice colorFs {};
     NVMTLShaderCodeSlice depthFs {};
-    for (const NVMTLResolveOp &op : ops) {
-        if (op.isDepth) {
-            if (!storeActionWantsResolve(depthStoreAction)) {
-                continue;
-            }
-            if (!depthFs.valid) {
-                depthFs = [dev builtinShaderSlice:NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS];
-            }
-            if (!depthFs.valid) {
-                continue;
-            }
-        } else {
-            if (op.colorIndex >= NVMTL_MAX_COLOR_TARGETS ||
-                !storeActionWantsResolve(colorStoreActions[op.colorIndex])) {
-                continue;
-            }
-            if (!colorFs.valid) {
-                colorFs = [dev builtinShaderSlice:NVAIR_BUILTIN_MSAA_RESOLVE_FS];
-            }
-            if (!colorFs.valid) {
-                continue;
-            }
+    if (resolves.color_count)
+        colorFs = [dev builtinShaderSlice:NVAIR_BUILTIN_MSAA_RESOLVE_FS];
+    if (resolves.depth_stencil.has_depth)
+        depthFs = [dev builtinShaderSlice:NVAIR_BUILTIN_MSAA_DEPTH_RESOLVE_FS];
+    if (!vs.valid || (resolves.color_count && !colorFs.valid) || (resolves.depth_stencil.has_depth && !depthFs.valid))
+        return false;
+    auto resolve = [&](const NVMTLRenderPass::Attachment &slot, const auto &src, const auto &dst, bool depth) {
+        auto *target = static_cast<NVMTLTexture *>(slot.resolve.texture);
+        [cmdBuf trackResource:slot.texture access:kNVMTLResAccessRead];
+        for (uint32_t layer = 0; layer < resolves.layer_count; ++layer) {
+            const uint32_t tic =
+                allocateBlitTic(dev, cmdBuf, slot.texture, src.mip_level, src.base_slice + layer, NVMTL_VIEW_2D);
+            if (!tic || !emitFullscreenBlitPass(dev,
+                                                cmdBuf,
+                                                vs,
+                                                depth ? depthFs : colorFs,
+                                                target,
+                                                dst.mip_level,
+                                                dst.base_slice + layer,
+                                                tic,
+                                                0u,
+                                                depth,
+                                                pass.hw.sample_count,
+                                                depth ? static_cast<uint32_t>(pass.depthFilter) : 0u,
+                                                slot.resolve.yInvert,
+                                                &resolves))
+                return false;
         }
-
-        const NVMTLTextureLayout *srcLay = op.srcTex.hwLayout;
-        const NVMTLTextureLayout *dstLay = op.dstTex.hwLayout;
-        if (!srcLay || !dstLay || op.srcTex.textureGpuVa == 0u || op.dstTex.textureGpuVa == 0u) {
-            continue;
-        }
-        const uint32_t slices = op.sliceCount ? op.sliceCount : 1u;
-        uint32_t dstW = dstLay->width >> op.dstLevel;
-        uint32_t dstH = dstLay->height >> op.dstLevel;
-        if (dstW == 0u)
-            dstW = 1u;
-        if (dstH == 0u)
-            dstH = 1u;
-        for (uint32_t s = 0u; s < slices; ++s) {
-            NVMTLTextureViewDesc view {};
-            view.mtl_pixel_format = srcLay->mtl_pixel_format;
-            view.view_type = NVMTL_VIEW_2D;
-            view.base_level = op.srcLevel;
-            view.num_levels = 1u;
-            view.base_array_layer = op.srcSlice + s;
-            view.array_len = 1u;
-            view.swizzle[0] = NVMTL_SWIZZLE_R;
-            view.swizzle[1] = NVMTL_SWIZZLE_G;
-            view.swizzle[2] = NVMTL_SWIZZLE_B;
-            view.swizzle[3] = NVMTL_SWIZZLE_A;
-            NVMTLTicDesc tic {};
-            if (!nvmtl_texture_pack_tic(dev.hwInfo, srcLay, &view, op.srcTex.textureGpuVa, &tic)) {
-                continue;
-            }
-            uint32_t tmpTic = [dev allocTicSlotWithDescriptor:&tic];
-            if (tmpTic == 0u) {
-                continue;
-            }
-            [cmdBuf deferFreeTicSlot:tmpTic];
-            if (op.isDepth) {
-                emitFullscreenDepthResolvePass(dev,
-                                               cmdBuf,
-                                               vs,
-                                               depthFs,
-                                               op.dstTex,
-                                               op.dstLevel,
-                                               op.dstSlice + s,
-                                               dstW,
-                                               dstH,
-                                               tmpTic,
-                                               static_cast<uint32_t>(op.srcTex.sampleCount),
-                                               op.depthFilter,
-                                               op.yInvert ? dstH : 0u);
-            } else {
-                emitFullscreenBlitPass(dev,
-                                       cmdBuf,
-                                       vs,
-                                       colorFs,
-                                       op.dstTex,
-                                       op.dstLevel,
-                                       op.dstSlice + s,
-                                       dstW,
-                                       dstH,
-                                       tmpTic,
-                                       0u,
-                                       static_cast<uint32_t>(op.srcTex.sampleCount),
-                                       op.yInvert ? dstH : 0u);
-            }
-        }
+        return true;
+    };
+    for (uint32_t i = 0; i < resolves.color_count; ++i) {
+        if (resolves.color[i].enabled && !resolve(pass.color[i], pass.hw.color[i], resolves.color[i], false))
+            return false;
     }
-}
-
-static void prepareRenderPassOnCommandBuffer(NVMTLDevice *dev,
-                                             NVMTLCommandBuffer *cmdBuf,
-                                             MTLRenderPassDescriptor *descriptor,
-                                             NVMTLRenderPassDesc *outRp,
-                                             MTLStoreAction outColorStores[NVMTL_MAX_COLOR_TARGETS],
-                                             MTLStoreAction *outDepthStore,
-                                             MTLStoreAction *outStencilStore,
-                                             NSMutableArray **ioResolveTexRefs,
-                                             std::vector<NVMTLResolveOp> *outResolveOps,
-                                             NSMutableArray **ioSampleBufRefs,
-                                             std::vector<NVMTLEndSampleOp> *outEndSamples) {
-    memset(outRp, 0, sizeof(*outRp));
-    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        outColorStores[i] = MTLStoreActionDontCare;
-    }
-    *outDepthStore = MTLStoreActionDontCare;
-    *outStencilStore = MTLStoreActionDontCare;
-
-    uint32_t width = static_cast<uint32_t>(descriptor.renderTargetWidth);
-    uint32_t height = static_cast<uint32_t>(descriptor.renderTargetHeight);
-    const uint32_t layerCount =
-        descriptor.renderTargetArrayLength ? static_cast<uint32_t>(descriptor.renderTargetArrayLength) : 1u;
-    uint32_t maxColor = 0u;
-
-    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
-        if (!att || !att.texture) {
-            continue;
-        }
-        [cmdBuf trackResource:att.texture];
-        outColorStores[i] = att.storeAction;
-        if ([att.texture isKindOfClass:[NVMTLTexture class]]) {
-            NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(att.texture);
-            NVMTLColorAttachmentHW *dst = &outRp->color[i];
-            dst->enabled = true;
-            dst->is_compressed = nvTex.isCompressedVram ? true : false;
-            dst->layout = nvTex.hwLayout;
-            dst->gpu_va = nvTex.textureGpuVa;
-            dst->mip_level = static_cast<uint32_t>(att.level + nvTex.parentRelativeLevel);
-            uint32_t baseSlice = (nvTex.textureType == MTLTextureType3D)
-                                     ? static_cast<uint32_t>(att.depthPlane)
-                                     : static_cast<uint32_t>(att.slice + nvTex.parentRelativeSlice);
-            dst->base_slice = baseSlice;
-            dst->slice_count = layerCount;
-            dst->load_action = toHwLoadAction(att.loadAction);
-            dst->clear_color[0] = att.clearColor.red;
-            dst->clear_color[1] = att.clearColor.green;
-            dst->clear_color[2] = att.clearColor.blue;
-            dst->clear_color[3] = att.clearColor.alpha;
-            maxColor = i + 1u;
-            uint32_t mipW = static_cast<uint32_t>(nvTex.width >> att.level);
-            uint32_t mipH = static_cast<uint32_t>(nvTex.height >> att.level);
-            if (mipW == 0u)
-                mipW = 1u;
-            if (mipH == 0u)
-                mipH = 1u;
-            if (width == 0u)
-                width = mipW;
-            if (height == 0u)
-                height = mipH;
-            if (outRp->sample_count == 0u)
-                outRp->sample_count = static_cast<uint32_t>(nvTex.sampleCount);
-
-            if (att.resolveTexture &&
-                [att.resolveTexture isKindOfClass:[NVMTLTexture class]] &&
-                nvTex.sampleCount > 1u) {
-                NVMTLTexture *resTex = static_cast<NVMTLTexture *>(att.resolveTexture);
-                [cmdBuf trackResource:resTex];
-                if (!*ioResolveTexRefs) {
-                    *ioResolveTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
-                }
-                [*ioResolveTexRefs addObject:nvTex];
-                [*ioResolveTexRefs addObject:resTex];
-                NVMTLResolveOp op {};
-                op.srcTex = nvTex;
-                op.srcLevel = dst->mip_level;
-                op.srcSlice = dst->base_slice;
-                op.dstTex = resTex;
-                op.dstLevel = static_cast<uint32_t>(att.resolveLevel + resTex.parentRelativeLevel);
-                op.dstSlice = (resTex.textureType == MTLTextureType3D)
-                                  ? static_cast<uint32_t>(att.resolveDepthPlane)
-                                  : static_cast<uint32_t>(att.resolveSlice + resTex.parentRelativeSlice);
-                op.sliceCount = layerCount;
-                op.isDepth = false;
-                SEL yInvSel = sel_registerName("yInvert");
-                if ([att respondsToSelector:yInvSel]) {
-                    op.yInvert = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(att, yInvSel) ? true : false;
-                }
-                op.colorIndex = i;
-                outResolveOps->push_back(op);
-            }
-        }
-    }
-
-    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *satt = descriptor.stencilAttachment;
-    if (datt) {
-        *outDepthStore = datt.storeAction;
-    }
-    if (satt) {
-        *outStencilStore = satt.storeAction;
-    }
-    id<MTLTexture> dsTex = datt.texture ? datt.texture : satt.texture;
-    if (dsTex && [dsTex isKindOfClass:[NVMTLTexture class]]) {
-        [cmdBuf trackResource:dsTex];
-        NVMTLTexture *nvDs = static_cast<NVMTLTexture *>(dsTex);
-        const NSUInteger dsLevel = datt.texture ? datt.level : satt.level;
-        const NSUInteger dsSlice = datt.texture ? datt.slice : satt.slice;
-        outRp->depth_stencil.has_depth = (datt && datt.texture != nil);
-        outRp->depth_stencil.has_stencil = (satt && satt.texture != nil);
-        outRp->depth_stencil.is_compressed = nvDs.isCompressedVram ? true : false;
-        outRp->depth_stencil.layout = nvDs.hwLayout;
-        outRp->depth_stencil.gpu_va = nvDs.textureGpuVa;
-        outRp->depth_stencil.mip_level = static_cast<uint32_t>(dsLevel + nvDs.parentRelativeLevel);
-        outRp->depth_stencil.base_slice = static_cast<uint32_t>(dsSlice + nvDs.parentRelativeSlice);
-        outRp->depth_stencil.slice_count = layerCount;
-        if (datt &&
-            datt.texture &&
-            satt &&
-            satt.texture &&
-            datt.texture != satt.texture &&
-            [satt.texture isKindOfClass:[NVMTLTexture class]]) {
-            NVMTLTexture *nvSt = static_cast<NVMTLTexture *>(satt.texture);
-            [cmdBuf trackResource:nvSt];
-            outRp->depth_stencil.stencil_is_compressed = nvSt.isCompressedVram ? true : false;
-            outRp->depth_stencil.stencil_layout = nvSt.hwLayout;
-            outRp->depth_stencil.stencil_gpu_va = nvSt.textureGpuVa;
-            outRp->depth_stencil.stencil_mip_level = static_cast<uint32_t>(satt.level + nvSt.parentRelativeLevel);
-            outRp->depth_stencil.stencil_base_slice = static_cast<uint32_t>(satt.slice + nvSt.parentRelativeSlice);
-        }
-        outRp->depth_stencil.depth_load_action = datt ? toHwLoadAction(datt.loadAction) : NVMTL_LOAD_DONT_CARE;
-        outRp->depth_stencil.stencil_load_action = satt ? toHwLoadAction(satt.loadAction) : NVMTL_LOAD_DONT_CARE;
-        outRp->depth_stencil.clear_depth = datt ? static_cast<float>(datt.clearDepth) : 1.0f;
-        outRp->depth_stencil.clear_stencil = satt ? static_cast<uint8_t>(satt.clearStencil & 0xffu) : 0u;
-        uint32_t mipW = static_cast<uint32_t>(nvDs.width >> dsLevel);
-        uint32_t mipH = static_cast<uint32_t>(nvDs.height >> dsLevel);
-        if (mipW == 0u)
-            mipW = 1u;
-        if (mipH == 0u)
-            mipH = 1u;
-        if (width == 0u)
-            width = mipW;
-        if (height == 0u)
-            height = mipH;
-        if (outRp->sample_count == 0u)
-            outRp->sample_count = static_cast<uint32_t>(nvDs.sampleCount);
-
-        if (datt &&
-            datt.texture &&
-            datt.resolveTexture &&
-            [datt.resolveTexture isKindOfClass:[NVMTLTexture class]] &&
-            nvDs.sampleCount > 1u) {
-            NVMTLTexture *resTex = static_cast<NVMTLTexture *>(datt.resolveTexture);
-            [cmdBuf trackResource:resTex];
-            if (!*ioResolveTexRefs) {
-                *ioResolveTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [*ioResolveTexRefs addObject:nvDs];
-            [*ioResolveTexRefs addObject:resTex];
-            NVMTLResolveOp op {};
-            op.srcTex = nvDs;
-            op.srcLevel = outRp->depth_stencil.mip_level;
-            op.srcSlice = outRp->depth_stencil.base_slice;
-            op.dstTex = resTex;
-            op.dstLevel = static_cast<uint32_t>(datt.resolveLevel + resTex.parentRelativeLevel);
-            op.dstSlice = static_cast<uint32_t>(datt.resolveSlice + resTex.parentRelativeSlice);
-            op.sliceCount = layerCount;
-            op.isDepth = true;
-            SEL yInvSel = sel_registerName("yInvert");
-            if ([datt respondsToSelector:yInvSel]) {
-                op.yInvert = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(datt, yInvSel) ? true : false;
-            }
-            op.depthFilter = toHwDepthResolveFilter(datt.depthResolveFilter);
-            outResolveOps->push_back(op);
-        }
-    }
-
-    if (descriptor.visibilityResultBuffer) {
-        [cmdBuf trackResource:descriptor.visibilityResultBuffer];
-    }
-
-    outRp->render_width = width ? width : 1u;
-    outRp->render_height = height ? height : 1u;
-    outRp->layer_count = layerCount;
-    outRp->sample_count = outRp->sample_count ? outRp->sample_count : 1u;
-    outRp->color_count = maxColor;
-
-    if ([descriptor respondsToSelector:@selector(getSamplePositions:count:)]) {
-        const NSUInteger programmedCount = [descriptor getSamplePositions:nullptr count:0u];
-        if (programmedCount > 0u && programmedCount <= 8u) {
-            MTLSamplePosition customPos[8] {};
-            const NSUInteger posCount = [descriptor getSamplePositions:customPos count:programmedCount];
-            if (posCount > 0u) {
-                outRp->has_custom_sample_positions = true;
-                for (uint32_t si = 0u; si < 8u; ++si) {
-                    if (si < posCount) {
-                        int px = static_cast<int>(lroundf(customPos[si].x * 16.0f));
-                        int py = static_cast<int>(lroundf(customPos[si].y * 16.0f));
-                        if (px < 0)
-                            px = 0;
-                        else if (px > 15)
-                            px = 15;
-                        if (py < 0)
-                            py = 0;
-                        else if (py > 15)
-                            py = 15;
-                        outRp->sample_pos_x[si] = static_cast<uint8_t>(px);
-                        outRp->sample_pos_y[si] = static_cast<uint8_t>(py);
-                    } else {
-                        outRp->sample_pos_x[si] = 8u;
-                        outRp->sample_pos_y[si] = 8u;
-                    }
-                }
-            }
-        }
-    }
-
-    const size_t needDw = 312u + static_cast<size_t>(layerCount) * (static_cast<size_t>(maxColor) + 2u) * 6u;
-    NVMTLPushBuf *pb = [cmdBuf ensurePushSpaceDwords:needDw];
-    nvmtl_emit_render_pass_begin(dev.hwInfo, pb, outRp);
-
-    if ([descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLRenderPassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
-        for (NSUInteger i = 0u; i < 4u; ++i) {
-            MTLRenderPassSampleBufferAttachmentDescriptor *sa = sba[i];
-            if (!sa || !sa.sampleBuffer || ![sa.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
-                continue;
-            }
-            NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(sa.sampleBuffer);
-            [cmdBuf trackResource:csb];
-            if (!*ioSampleBufRefs) {
-                *ioSampleBufRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [*ioSampleBufRefs addObject:csb];
-            auto emitStart = [&](NSUInteger idx) {
-                if (idx != MTLCounterDontSample && idx < csb.sampleCount) {
-                    uint64_t va = csb.backingGpuVa + static_cast<uint64_t>(idx) * 16ull;
-                    nvmtl_emit_timestamp_3d(dev.hwInfo, [cmdBuf ensurePushSpaceDwords:16u], va, true);
-                }
-            };
-            emitStart(sa.startOfVertexSampleIndex);
-            emitStart(sa.startOfFragmentSampleIndex);
-            auto recordEnd = [&](NSUInteger idx) {
-                if (idx != MTLCounterDontSample && idx < csb.sampleCount) {
-                    NVMTLEndSampleOp op {csb, static_cast<uint32_t>(idx)};
-                    outEndSamples->push_back(op);
-                }
-            };
-            recordEnd(sa.endOfVertexSampleIndex);
-            recordEnd(sa.endOfFragmentSampleIndex);
-        }
-    }
+    return !resolves.depth_stencil.has_depth ||
+           resolve(pass.depth, pass.hw.depth_stencil, resolves.depth_stencil, true);
 }
 
 static constexpr size_t kDetachedPushBytes = 64u * 1024u;
-
-static void packCustomSamplePositions(const NVMTLRenderPassDesc &rp, BOOL *outHasCustom, uint32_t outLocs[4]) {
-    if (!outHasCustom || !outLocs) {
-        return;
-    }
-    *outHasCustom = rp.has_custom_sample_positions ? YES : NO;
-    if (!rp.has_custom_sample_positions) {
-        outLocs[0] = 0x88888888u;
-        outLocs[1] = 0x88888888u;
-        outLocs[2] = 0x88888888u;
-        outLocs[3] = 0x88888888u;
-        return;
-    }
-    outLocs[0] = (static_cast<uint32_t>((rp.sample_pos_y[0] << 4) | rp.sample_pos_x[0]) << 0u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[1] << 4) | rp.sample_pos_x[1]) << 8u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[2] << 4) | rp.sample_pos_x[2]) << 16u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[3] << 4) | rp.sample_pos_x[3]) << 24u);
-    outLocs[1] = (static_cast<uint32_t>((rp.sample_pos_y[4] << 4) | rp.sample_pos_x[4]) << 0u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[5] << 4) | rp.sample_pos_x[5]) << 8u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[6] << 4) | rp.sample_pos_x[6]) << 16u) |
-                 (static_cast<uint32_t>((rp.sample_pos_y[7] << 4) | rp.sample_pos_x[7]) << 24u);
-    outLocs[2] = 0x88888888u;
-    outLocs[3] = 0x88888888u;
-}
-
-static void readRenderPassOpenGLFlags(MTLRenderPassDescriptor *descriptor,
-                                      bool *outOpenGLMode,
-                                      bool *outPointCoordYFlip) {
-    bool glMode = false;
-    bool yFlip = false;
-    if (descriptor) {
-        SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if ([descriptor respondsToSelector:glModeSel]) {
-            glMode = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, glModeSel) ? true : false;
-        }
-        SEL yFlipSel = sel_registerName("pointCoordYFlipEnabled");
-        if ([descriptor respondsToSelector:yFlipSel]) {
-            yFlip = reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(descriptor, yFlipSel) ? true : false;
-        }
-    }
-    if (outOpenGLMode) {
-        *outOpenGLMode = glMode;
-    }
-    if (outPointCoordYFlip) {
-        *outPointCoordYFlip = yFlip;
-    }
-}
 
 static void initRootCbufNullBuffers(NVMTLRootCbuf &cbuf, uint64_t zeroPageVa) {
     if (zeroPageVa == 0ull) {
@@ -806,6 +470,10 @@ struct NVMTLCbufBinding {
     uint64_t va;
     uint32_t size;
 };
+
+static bool validIndirectRange(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger size) {
+    return (offset & 3u) == 0u && offset <= buffer.length && size <= buffer.length - offset;
+}
 
 template <typename Allocate>
 static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
@@ -827,9 +495,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         const uint32_t span = required ? required : len;
         const uint32_t bounded = span > NV_HW_CBUF_MAX_BYTES ? NV_HW_CBUF_MAX_BYTES : span;
         const uint32_t copyBytes = len < bounded ? len : bounded;
-        const uint32_t allocBytes = (bounded + 255u) & ~255u;
+        const uint32_t allocBytes = (bounded + kNVMTLSlabMask) & ~kNVMTLSlabMask;
         NVMTLGpuSlabAlloc tmp = allocate(allocBytes);
-        if (tmp.valid && tmp.gpuVa && pb && (tmp.cpuPtr || allocBytes == copyBytes)) {
+        if (tmp.valid && tmp.gpuVa && tmp.size >= allocBytes && pb && (tmp.cpuPtr || allocBytes == copyBytes)) {
             if (allocBytes > copyBytes) {
                 memset(static_cast<uint8_t *>(tmp.cpuPtr) + copyBytes, 0, allocBytes - copyBytes);
             }
@@ -838,10 +506,69 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 return {tmp.gpuVa, allocBytes};
             }
         }
+        return {};
     }
-    const uint32_t size = required >= 4096u ? 4096u : (required + 255u) & ~255u;
-    return {dev.zeroPageGpuVa, size ? size : 256u};
+    const uint32_t size = required >= kNVMTLPageBytes ? kNVMTLPageBytes : (required + kNVMTLSlabMask) & ~kNVMTLSlabMask;
+    return {dev.zeroPageGpuVa, size ? size : kNVMTLSlabAlignment};
 }
+
+struct NVMTLDispatchPlan {
+    struct Axis {
+        uint32_t grid;
+        uint32_t nominal;
+        uint32_t groups;
+        uint32_t tail;
+        uint32_t limit;
+        uint32_t runs;
+
+        void configure(NSUInteger extent, NSUInteger stride, NSUInteger count, uint32_t maxGroups) {
+            grid = static_cast<uint32_t>(extent);
+            nominal = static_cast<uint32_t>(stride);
+            groups = static_cast<uint32_t>(count);
+            const uint32_t last = grid - (groups - 1u) * nominal;
+            tail = last < nominal ? last : 0u;
+            limit = maxGroups;
+            const uint32_t full = groups - (tail != 0u);
+            runs = (full > limit ? 1u + (full - 1u) / limit : (full != 0u)) + (tail != 0u);
+        }
+    };
+
+    Axis axes[3];
+    size_t count;
+    bool partial;
+
+    NVMTLDispatchPlan(MTLSize grid, MTLSize threads, MTLSize groups) {
+        // Only height and depth are restricted to 16-bit group counts in a QMD.
+        axes[0].configure(grid.width, threads.width, groups.width, UINT32_MAX);
+        axes[1].configure(grid.height, threads.height, groups.height, UINT16_MAX);
+        axes[2].configure(grid.depth, threads.depth, groups.depth, UINT16_MAX);
+        count = static_cast<size_t>(axes[0].runs) * axes[1].runs * axes[2].runs;
+        partial = axes[0].tail || axes[1].tail || axes[2].tail;
+    }
+
+    bool needsOrigin() const { return partial || count > 1u; }
+
+    void select(size_t index, NVMTLRootCbuf &root, NVAirQmdDesc &qd) const {
+        for (unsigned i = 0; i < 3; ++i) {
+            const Axis &axis = axes[i];
+            uint32_t run = 0u;
+            if (axis.runs > 1u) {
+                run = static_cast<uint32_t>(index % axis.runs);
+                index /= axis.runs;
+            }
+            const bool last = axis.tail && run == axis.runs - 1u;
+            const uint32_t origin = last ? axis.groups - 1u : run * axis.limit;
+            const uint32_t full = axis.groups - (axis.tail != 0u);
+            root.grid_threads[i] = axis.grid;
+            root.grid_groups[i] = axis.groups;
+            root.dispatch_tg[i] = axis.nominal;
+            root.group_origin[i] = origin;
+            root.tg_threads[i] = last ? axis.tail : axis.nominal;
+            qd.grid_size[i] = last ? 1u : std::min(full - origin, axis.limit);
+            qd.local_size[i] = static_cast<uint16_t>(root.tg_threads[i]);
+        }
+    }
+};
 
 @implementation NVMTLRenderCommandEncoder {
     NVMTLCommandBuffer *_cmdBuf;
@@ -850,9 +577,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     BOOL _detachedEnded;
     BOOL _detachedMerged;
     BOOL _detOverflowError;
-    BOOL _hasCustomSampleLocs;
-    uint32_t _customSampleLocs[4];
-    NSMutableArray *_detachedResources;
+    std::vector<DetachedResource> _detachedResources;
+    std::vector<NVMTLFenceOp> _detachedFenceOps;
     NSMutableArray<NVMTLBuffer *> *_detachedSlabs;
     uint8_t *_detSlabCpu;
     uint64_t _detSlabGpu;
@@ -866,15 +592,17 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     std::vector<uint32_t> _detFreeTscs;
     uint32_t _detReqSlm;
     uint32_t _detReqCrs;
+    std::vector<NVAirIcbRenderPrepParams *> _detTemplateDemand;
 
     NVMTLRenderPipelineState *_pipeline;
     const NVMTLRenderPipelineHW *_emittedHwPipe;
     NVMTLDepthStencilState *_depthStencil;
     NVMTLHW3DState _hw3d;
-    NVMTLViewport _viewports[16];
-    NVMTLScissorRect _scissors[16];
+    NVMTLViewport _viewports[NVMTL_MAX_VIEWPORTS];
+    NVMTLScissorRect _scissors[NVMTL_MAX_VIEWPORTS];
     uint16_t _viewportValidMask;
     uint16_t _scissorValidMask;
+    NVMTLFunctionTableOwners _vsTableOwners, _fsTableOwners, _objTableOwners, _meshTableOwners;
     NVMTLRootCbuf _vsCbuf;
     NVMTLRootCbuf _fsCbuf;
     NVMTLRootCbuf _objCbuf;
@@ -885,6 +613,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     uint64_t _fsBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _objBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _objBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
+    uint32_t _objectLines;
     uint32_t _objTgLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
     uint64_t _meshBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _meshBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
@@ -908,21 +637,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     uint64_t _visBufLen;
     bool _visActive;
     uint64_t _visOffset;
-    MTLStoreAction _colorStoreActions[NVMTL_MAX_COLOR_TARGETS];
-    MTLStoreAction _depthStoreAction;
-    MTLStoreAction _stencilStoreAction;
-    NVMTLTexture *_colorAttachTex[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _colorAttachLevel[NVMTL_MAX_COLOR_TARGETS];
-    uint32_t _colorAttachSlice[NVMTL_MAX_COLOR_TARGETS];
-    NVMTLTexture *_depthAttachTex;
-    uint32_t _depthAttachLevel;
-    uint32_t _depthAttachSlice;
-    uint32_t _depthResolveFilter;
-    uint32_t _rpLayerCount;
-    NSMutableArray *_resolveTexRefs;
-    std::vector<NVMTLResolveOp> _resolveOps;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    std::unique_ptr<NVMTLRenderPass> _pass;
+    std::unique_ptr<NVMTLRenderPass::ResolveChanges> _resolveChanges;
+    uint32_t _sampleCount;
+    NVAirRenderTargetFormats _formats;
 }
 
 - (id)device {
@@ -932,20 +650,20 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 - (void)syncCanonicalRasterState {
     const bool wantGlMode = _hw3d.pass_opengl_mode || _hw3d.pipeline_opengl_mode;
     const bool wantPointLl = (_hw3d.pipeline_point_coord_lower_left != _hw3d.pass_point_coord_y_flip);
-    const bool wantPrimEn =
-        _hw3d.pipeline_is_mesh ? false : (_hw3d.prim_restart_override ? _hw3d.prim_restart_override_enable : true);
+    const bool wantPrimEn = !_hw3d.pipeline_is_mesh && _hw3d.primitive_restart_enabled;
     const uint32_t wantPrimIdx =
         _hw3d.prim_restart_override
             ? _hw3d.prim_restart_override_index
-            : (_hw3d.indexed_prim_restart_valid ? _hw3d.indexed_prim_restart_index : 0xffffffffu);
+            : (_hw3d.indexed_prim_restart_valid ? _hw3d.indexed_prim_restart_index : UINT32_MAX);
 
     if (_hw3d.raster.opengl_mode != wantGlMode) {
         _hw3d.raster.opengl_mode = wantGlMode;
         _rasterDirty = true;
-        for (uint32_t i = 0u; i < 16u; ++i) {
+        for (uint32_t i = 0u; i < NVMTL_MAX_VIEWPORTS; ++i) {
             if ((_viewportValidMask & (1u << i)) != 0u) {
                 _viewports[i].opengl_mode = wantGlMode;
-                nvmtl_emit_viewport(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u], i, &_viewports[i]);
+                if (!nvmtl_emit_viewport(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u], i, &_viewports[i]))
+                    [self markEncodingError];
             }
         }
     }
@@ -962,13 +680,30 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
 }
 
-- (void)initCommonStateWithRenderWidth:(uint32_t)renderWidth
-                          renderHeight:(uint32_t)renderHeight
-                              hasDepth:(BOOL)hasDepth
-                            hasStencil:(BOOL)hasStencil
-                      visibilityBuffer:(nullable id<MTLBuffer>)visBuf {
-    const bool passGl = _hw3d.pass_opengl_mode;
-    const bool passYFlip = _hw3d.pass_point_coord_y_flip;
+- (bool)matchesRenderPass:(const NVMTLRenderPipelineHW *)pipeline {
+    if (!pipeline || pipeline->sample_count != _sampleCount)
+        return false;
+    const auto &requested = pipeline->formats;
+    auto matches = [](uint16_t format, uint16_t attachment) {
+        return format == MTLPixelFormatInvalid || format == attachment;
+    };
+    for (unsigned i = 0; i < NVMTL_MAX_COLOR_TARGETS; ++i)
+        if (!matches(requested.color[i], _formats.color[i]))
+            return false;
+    return matches(requested.depth, _formats.depth) && matches(requested.stencil, _formats.stencil);
+}
+
+- (void)initCommonStateWithPass:(const NVMTLRenderPass &)pass {
+    const bool passGl = pass.openGLMode;
+    const bool passYFlip = pass.pointCoordYFlip;
+    const uint32_t renderWidth = pass.hw.render_width;
+    const uint32_t renderHeight = pass.hw.render_height;
+    id<MTLBuffer> visBuf = pass.visibilityBuffer;
+    _sampleCount = pass.hw.sample_count;
+    for (unsigned i = 0; i < pass.hw.color_count; ++i)
+        _formats.color[i] = static_cast<uint16_t>(pass.color[i].texture.pixelFormat);
+    _formats.depth = static_cast<uint16_t>(pass.depth.texture.pixelFormat);
+    _formats.stencil = static_cast<uint16_t>(pass.stencil.texture.pixelFormat);
     memset(&_hw3d, 0, sizeof(_hw3d));
     _hw3d.pass_opengl_mode = passGl;
     _hw3d.pass_point_coord_y_flip = passYFlip;
@@ -979,8 +714,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _hw3d.raster.opengl_mode = passGl;
     _hw3d.raster.viewport_transform_disable = false;
     _hw3d.raster.point_coord_lower_left = passYFlip;
+    _hw3d.primitive_restart_enabled = true;
     _hw3d.raster.primitive_restart_enable = true;
-    _hw3d.raster.primitive_restart_index = 0xffffffffu;
+    _hw3d.raster.primitive_restart_index = UINT32_MAX;
     _hw3d.raster.point_size = 1.0f;
     _hw3d.raster.depth_bounds_enable = false;
     _hw3d.raster.depth_bounds_min = 0.0f;
@@ -988,7 +724,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _hw3d.raster.line_width = 1.0f;
     _nullBufferBindsEnabled = false;
     _rasterDirty = true;
-    _dsDirty = false;
+    _dsDirty = true;
     _vsCbufDirty = true;
     _fsCbufDirty = true;
     _objCbufDirty = true;
@@ -997,8 +733,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _lastVsCbVa = 0u;
     _lastObjCbVa = 0u;
     _lastMeshCbVa = 0u;
-    _hasDepth = hasDepth ? true : false;
-    _hasStencil = hasStencil ? true : false;
+    _hasDepth = pass.hw.depth_stencil.has_depth;
+    _hasStencil = pass.hw.depth_stencil.has_stencil;
     _frontStencilRef = 0u;
     _backStencilRef = 0u;
     _drawId = 0u;
@@ -1011,6 +747,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     memset(&_fsCbuf, 0, sizeof(_fsCbuf));
     memset(&_objCbuf, 0, sizeof(_objCbuf));
     memset(&_meshCbuf, 0, sizeof(_meshCbuf));
+    _fsCbuf.sample_count = std::max(1u, _sampleCount);
+    nvmtl_pack_sample_positions(&pass.hw, _fsCbuf.sample_locs);
     const uint64_t zeroVa = _nvDevice.zeroPageGpuVa;
     initRootCbufNullBuffers(_vsCbuf, zeroVa);
     initRootCbufNullBuffers(_fsCbuf, zeroVa);
@@ -1044,12 +782,13 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _viewportValidMask = 1u;
     _scissors[0] = defaultSc;
     _scissorValidMask = 1u;
-    nvmtl_emit_viewport(_nvDevice.hwInfo, pb, 0u, &defaultVp);
-    nvmtl_emit_scissor(_nvDevice.hwInfo, pb, 0u, &defaultSc);
+    if (!nvmtl_emit_viewport(_nvDevice.hwInfo, pb, 0u, &defaultVp) ||
+        !nvmtl_emit_scissor(_nvDevice.hwInfo, pb, 0u, &defaultSc))
+        [self markEncodingError];
 }
 
 - (void)allocateDetachedPushSlab {
-    _detPushSlab = [self allocTempBytes:kDetachedPushBytes align:256u];
+    _detPushSlab = [self allocTempBytes:kDetachedPushBytes align:kNVMTLSlabAlignment];
     _detFlushedDwords = 0u;
     if (_detPushSlab.valid && _detPushSlab.cpuPtr && _detPushSlab.gpuVa != 0u) {
         nvmtl_push_init(&_detPb,
@@ -1077,9 +816,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     entry.gpu_va = _detPb.gpu_va + static_cast<uint64_t>(_detFlushedDwords) * sizeof(uint32_t);
     entry.dword_count = static_cast<uint32_t>(pendingDw);
     entry.flags = sync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-    _detGpfifo.push_back(entry);
+    if (!appendCommandRecord(_detGpfifo, entry)) {
+        _detOverflowError = YES;
+        return;
+    }
     _detFlushedDwords = totalDw;
-    if (_detPb.limit - _detPb.cur < 2048) {
+    if (_detPb.limit - _detPb.cur < kRenderPushDwords) {
         [self allocateDetachedPushSlab];
     }
 }
@@ -1112,8 +854,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (align < 16u) {
         align = 16u;
     }
+    if ((align & (align - 1u)) || _detSlabCursor > SIZE_MAX - (align - 1u)) {
+        _detOverflowError = YES;
+        return out;
+    }
     size_t off = (_detSlabCursor + align - 1u) & ~(align - 1u);
-    if (!_detSlabCpu || _detSlabGpu == 0u || off + size > _detSlabCap) {
+    if (!_detSlabCpu || !_detSlabGpu || off > _detSlabCap || size > _detSlabCap - off) {
         NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:size];
         if (!slab) {
             _detOverflowError = YES;
@@ -1123,6 +869,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         _detSlabCpu = static_cast<uint8_t *>([slab contents]);
         _detSlabGpu = [slab gpuAddress];
         _detSlabCap = [slab length];
+        if (!_detSlabCpu || !_detSlabGpu || _detSlabCap < size) {
+            _detOverflowError = YES;
+            return out;
+        }
         _detSlabCursor = 0u;
         off = 0u;
     }
@@ -1142,7 +892,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         [_cmdBuf trackResource:resource access:access];
         return;
     }
-    [_detachedResources addObject:resource];
+    if (!appendCommandRecord(_detachedResources, DetachedResource {resource, access}))
+        _detOverflowError = YES;
 }
 
 - (void)trackRes:(nullable id)resource {
@@ -1166,8 +917,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     if (!_isDetached) {
         [_cmdBuf deferFreeTicSlot:slot];
-    } else {
-        _detFreeTics.push_back(slot);
+    } else if (!appendCommandRecord(_detFreeTics, slot)) {
+        [_nvDevice freeTicSlot:slot];
+        _detOverflowError = YES;
     }
 }
 
@@ -1193,7 +945,6 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         return;
     }
     [self flushDetachedPushWithSync:NO];
-    static constexpr uint32_t kMaxChunkDw = 0x100000u;
     uint32_t rem = dwords;
     uint64_t curVa = gpuVa;
     BOOL first = YES;
@@ -1203,7 +954,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         entry.gpu_va = curVa;
         entry.dword_count = chunk;
         entry.flags = (first && syncWait) ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-        _detGpfifo.push_back(entry);
+        if (!appendCommandRecord(_detGpfifo, entry)) {
+            _detOverflowError = YES;
+            return;
+        }
         curVa += static_cast<uint64_t>(chunk) * sizeof(uint32_t);
         rem -= chunk;
         first = NO;
@@ -1225,7 +979,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                                     descriptor:(MTLRenderPassDescriptor *)descriptor {
-    if (!commandBuffer || !descriptor) {
+    auto pass = NVMTLRenderPass::prepare(commandBuffer, descriptor);
+    if (!pass) {
         return nil;
     }
     self = [super initWithCommandBuffer:commandBuffer descriptor:descriptor];
@@ -1237,59 +992,17 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _nvDevice = commandBuffer.nvDevice;
     _isDetached = NO;
 
-    NVMTLRenderPassDesc rp {};
-    NSMutableArray *resolveRefs = nil;
-    NSMutableArray *sampleRefs = nil;
-    prepareRenderPassOnCommandBuffer(_nvDevice,
-                                     _cmdBuf,
-                                     descriptor,
-                                     &rp,
-                                     _colorStoreActions,
-                                     &_depthStoreAction,
-                                     &_stencilStoreAction,
-                                     &resolveRefs,
-                                     &_resolveOps,
-                                     &sampleRefs,
-                                     &_endSampleOps);
-    _resolveTexRefs = resolveRefs;
-    _sampleBufRefs = sampleRefs;
-    _rpLayerCount = rp.layer_count ? rp.layer_count : 1u;
-    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTLRenderPassColorAttachmentDescriptor *att = descriptor.colorAttachments[i];
-        if (att && att.texture && [att.texture isKindOfClass:[NVMTLTexture class]]) {
-            _colorAttachTex[i] = static_cast<NVMTLTexture *>(att.texture);
-            _colorAttachLevel[i] = rp.color[i].mip_level;
-            _colorAttachSlice[i] = rp.color[i].base_slice;
-        }
+    if (!pass->begin(_cmdBuf, false)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
+        return nil;
     }
-    MTLRenderPassDepthAttachmentDescriptor *datt = descriptor.depthAttachment;
-    if (datt && datt.texture && [datt.texture isKindOfClass:[NVMTLTexture class]]) {
-        _depthAttachTex = static_cast<NVMTLTexture *>(datt.texture);
-        _depthAttachLevel = rp.depth_stencil.mip_level;
-        _depthAttachSlice = rp.depth_stencil.base_slice;
-        _depthResolveFilter = toHwDepthResolveFilter(datt.depthResolveFilter);
-    }
-    packCustomSamplePositions(rp, &_hasCustomSampleLocs, _customSampleLocs);
-    readRenderPassOpenGLFlags(descriptor, &_hw3d.pass_opengl_mode, &_hw3d.pass_point_coord_y_flip);
-
-    [self initCommonStateWithRenderWidth:rp.render_width
-                            renderHeight:rp.render_height
-                                hasDepth:rp.depth_stencil.has_depth ? YES : NO
-                              hasStencil:rp.depth_stencil.has_stencil ? YES : NO
-                        visibilityBuffer:descriptor.visibilityResultBuffer];
+    _pass = std::move(pass);
+    [self initCommonStateWithPass:*_pass];
     return self;
 }
 
-- (nullable instancetype)initDetachedWithDevice:(NVMTLDevice *)device
-                                    renderWidth:(uint32_t)renderWidth
-                                   renderHeight:(uint32_t)renderHeight
-                                       hasDepth:(BOOL)hasDepth
-                                     hasStencil:(BOOL)hasStencil
-                               visibilityBuffer:(nullable id<MTLBuffer>)visibilityBuffer
-                                     openGLMode:(BOOL)openGLMode
-                                pointCoordYFlip:(BOOL)pointCoordYFlip
-                            hasCustomSampleLocs:(BOOL)hasCustomSampleLocs
-                               customSampleLocs:(nullable const uint32_t *)customSampleLocs {
+- (nullable instancetype)initDetachedWithDevice:(NVMTLDevice *)device pass:(const NVMTLRenderPass &)pass {
     if (!device) {
         return nil;
     }
@@ -1303,19 +1016,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _isDetached = YES;
     _detachedEnded = NO;
     _detachedMerged = NO;
-    _hasCustomSampleLocs = hasCustomSampleLocs;
-    if (hasCustomSampleLocs && customSampleLocs) {
-        memcpy(_customSampleLocs, customSampleLocs, sizeof(_customSampleLocs));
-    } else {
-        _customSampleLocs[0] = 0x88888888u;
-        _customSampleLocs[1] = 0x88888888u;
-        _customSampleLocs[2] = 0x88888888u;
-        _customSampleLocs[3] = 0x88888888u;
-    }
-    _hw3d.pass_opengl_mode = openGLMode ? true : false;
-    _hw3d.pass_point_coord_y_flip = pointCoordYFlip ? true : false;
-    _detachedResources = [[NSMutableArray alloc] initWithCapacity:16];
     _detachedSlabs = [[NSMutableArray alloc] initWithCapacity:2];
+    if (!_detachedSlabs)
+        return nil;
     _detSlabCpu = nullptr;
     _detSlabGpu = 0u;
     _detSlabCap = 0u;
@@ -1323,15 +1026,13 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _detReqSlm = 0u;
     _detReqCrs = 0u;
     [self allocateDetachedPushSlab];
-
-    [self initCommonStateWithRenderWidth:(renderWidth ? renderWidth : 1u)
-                            renderHeight:(renderHeight ? renderHeight : 1u)hasDepth:hasDepth
-                              hasStencil:hasStencil
-                        visibilityBuffer:visibilityBuffer];
-    return self;
+    if (_detOverflowError)
+        return nil;
+    [self initCommonStateWithPass:pass];
+    return _detOverflowError ? nil : self;
 }
 
-- (void)mergeIntoCommandBuffer:(NVMTLCommandBuffer *)commandBuffer {
+- (void)mergeIntoCommandBuffer:(NVMTLCommandBuffer *)commandBuffer pass:(NVMTLRenderPass &)pass {
     if (!_isDetached || _detachedMerged || !commandBuffer) {
         return;
     }
@@ -1339,27 +1040,41 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         [self endEncoding];
     }
     _detachedMerged = YES;
+    if (_resolveChanges) {
+        _resolveChanges->apply(pass);
+        _resolveChanges.reset();
+    }
     if (_detOverflowError) {
         [commandBuffer markPushBufferError];
     }
     if (_detReqSlm > 0u || _detReqCrs > 0u) {
         [commandBuffer recordSlmForBytesPerLane:_detReqSlm crsBytesPerWarp:_detReqCrs];
     }
-    for (id res in _detachedResources) {
-        if ([res isKindOfClass:[NVMTLSamplerState class]])
-            [commandBuffer keepSampler:res];
+    for (const auto &entry : _detachedResources) {
+        if ([entry.resource isKindOfClass:[NVMTLSamplerState class]])
+            [commandBuffer keepSampler:entry.resource];
         else
-            [commandBuffer trackResource:res];
+            [commandBuffer trackResource:entry.resource access:entry.access];
     }
-    [_detachedResources removeAllObjects];
+    _detachedResources.clear();
     if (_detachedSlabs.count > 0u) {
         [commandBuffer adoptTransientSlabs:_detachedSlabs];
         [_detachedSlabs removeAllObjects];
     }
+    for (const auto &op : _detachedFenceOps) {
+        if (![commandBuffer recordFenceOperation:op]) {
+            [commandBuffer markPushBufferError];
+            break;
+        }
+    }
+    _detachedFenceOps.clear();
     for (uint32_t slot : _detFreeTics) {
         [commandBuffer deferFreeTicSlot:slot];
     }
     _detFreeTics.clear();
+    for (auto *params : _detTemplateDemand)
+        [commandBuffer recordRenderTemplateDemand:params];
+    _detTemplateDemand.clear();
     for (uint32_t slot : _detFreeTscs)
         [commandBuffer deferFreeTscSlot:slot];
     _detFreeTscs.clear();
@@ -1401,31 +1116,34 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _visActive = false;
 }
 
-- (void)bindStageHwCbufs:(const NVMTLStageHwCbufs *)hwCbufs
+- (bool)bindStageHwCbufs:(const NVMTLStageHwCbufs *)hwCbufs
             fromRootCbuf:(const NVMTLRootCbuf *)rootCbuf
                stageMask:(uint32_t)stageMask
                  pushBuf:(NVMTLPushBuf *)pb {
     if (!hwCbufs || !rootCbuf || !pb || hwCbufs->num_cbufs == 0u) {
-        return;
+        return hwCbufs && rootCbuf && pb;
     }
     const uint32_t n = hwCbufs->num_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : hwCbufs->num_cbufs;
     NVMTLCbufBinding bindings[NV_MAX_HW_CBUFS] {};
     bool didCopy = false;
-    auto allocate = [&](uint32_t bytes) { return [self allocTempBytes:bytes align:256u]; };
+    auto allocate = [&](uint32_t bytes) { return [self allocTempBytes:bytes align:kNVMTLSlabAlignment]; };
     for (uint32_t k = 0u; k < n; ++k) {
         bindings[k] =
             resolveHwCbuf(_nvDevice, pb, *rootCbuf, hwCbufs->slots[k], hwCbufs->max_bytes[k], allocate, didCopy);
+        if (!bindings[k].va)
+            return false;
     }
-    if (didCopy) {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
-    }
+    if (didCopy && !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
+        return false;
     for (uint32_t k = 0u; k < n; ++k) {
-        nvmtl_emit_bind_cbuf_graphics(
-            _nvDevice.hwInfo, pb, 1u + k, bindings[k].va, bindings[k].size, stageMask, (k + 1u == n));
+        if (!nvmtl_emit_bind_cbuf_graphics(
+                _nvDevice.hwInfo, pb, 1u + k, bindings[k].va, bindings[k].size, stageMask, (k + 1u == n)))
+            return false;
     }
+    return true;
 }
 
-- (void)failRootAllocation {
+- (void)markEncodingError {
     if (_isDetached) {
         _detOverflowError = YES;
     } else {
@@ -1433,14 +1151,64 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
 }
 
-- (void)flushDrawStateWithBaseVertex:(int32_t)baseVertex baseInstance:(uint32_t)baseInstance {
+- (void)invalidateZcull {
+    if (_pass && _pass->zcullCandidate) {
+        [_cmdBuf finishZcullWithStore:NO];
+        _pass->zcullCandidate = false;
+    }
+}
+
+- (void)prepareDrawZcull {
+    if (!_pass || !_pass->zcullCandidate)
+        return;
+    const auto *pipe = _emittedHwPipe;
+    if (!pipe || pipe->fragment_shader.writes_depth) {
+        [self invalidateZcull];
+        return;
+    }
+    if (!pipe->rasterization_enabled || !_depthStencil)
+        return;
+    const auto ds = _depthStencil.hwState;
+    if (!ds.depth_test_enable) {
+        if (ds.depth_write_enable && !_hw3d.ds_write_disabled)
+            [self invalidateZcull];
+        return;
+    }
+    switch (ds.depth_compare) {
+    case NVMTL_CMP_LESS:
+    case NVMTL_CMP_LESS_EQUAL:
+        [_cmdBuf selectZcullDirection:NO];
+        break;
+    case NVMTL_CMP_GREATER:
+    case NVMTL_CMP_GREATER_EQUAL:
+        [_cmdBuf selectZcullDirection:YES];
+        break;
+    default:
+        [self invalidateZcull];
+    }
+}
+
+- (bool)flushDrawStateWithBaseVertex:(int32_t)baseVertex baseInstance:(uint32_t)baseInstance {
+    if (!compatibleFunctionTables(_vsTableOwners, _pipeline) || !compatibleFunctionTables(_fsTableOwners, _pipeline))
+        return false;
     if (_pipeline) {
         [self requireSlm:_pipeline.maxSlmBytesPerLane crs:_pipeline.maxCrsBytesPerWarp];
     }
-    NVMTLPushBuf *pb = [self pushBufEnsureDwords:2048u];
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:kRenderPushDwords];
+    if (!pb || !pb->base || pb->overflowed)
+        return false;
+    if (_pipeline && !_pipeline.isMeshPipeline && _emittedHwPipe != _pipeline.hwPipeline) {
+        NVMTLRenderPipelineHW pipe = *_pipeline.hwPipeline;
+        pipe.opengl_mode |= _hw3d.pass_opengl_mode;
+        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &pipe)) {
+            return false;
+        }
+        _emittedHwPipe = _pipeline.hwPipeline;
+    }
     [self syncCanonicalRasterState];
     if (_rasterDirty) {
-        nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster);
+        if (!nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster))
+            return false;
         _rasterDirty = false;
         if (!_hw3d.pipeline_is_mesh) {
             _hw3d.hw_prim_restart_disabled_by_mesh = false;
@@ -1458,8 +1226,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             dshw.front.write_mask = 0u;
             dshw.back.write_mask = 0u;
         }
-        nvmtl_emit_depth_stencil_state(
-            _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil);
+        if (!nvmtl_emit_depth_stencil_state(
+                _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil))
+            return false;
         _dsDirty = false;
     }
     if (_vsStreamDirtyMask != 0u && _pipeline) {
@@ -1471,14 +1240,15 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             const NVMTLVertexStreamLayoutHW &sl = hwPipe->vertex_streams[i];
             if (sl.enabled) {
                 const bool bound = (_vsBufBaseVa[i] != 0u || _vsCbuf.buffer_sizes[i] != 0u);
-                nvmtl_emit_vertex_buffer(_nvDevice.hwInfo,
-                                         pb,
-                                         i,
-                                         bound ? _vsCbuf.buffers[i] : 0ull,
-                                         bound ? _vsCbuf.buffer_sizes[i] : 0u,
-                                         sl.stride,
-                                         sl.per_instance,
-                                         sl.divisor);
+                if (!nvmtl_emit_vertex_buffer(_nvDevice.hwInfo,
+                                              pb,
+                                              i,
+                                              bound ? _vsCbuf.buffers[i] : 0ull,
+                                              bound ? _vsCbuf.buffer_sizes[i] : 0u,
+                                              sl.stride,
+                                              sl.per_instance,
+                                              sl.divisor))
+                    return false;
             }
         }
         _vsStreamDirtyMask = 0u;
@@ -1498,99 +1268,104 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     const bool perSample = (_pipeline &&
                             _pipeline.hwPipeline->fragment_shader.uses_sample_shading &&
                             _pipeline.hwPipeline->sample_count > 1u);
-    uint32_t wantMasks[4];
-    if (perSample) {
-        wantMasks[0] = 0x00020001u;
-        wantMasks[1] = 0x00080004u;
-        wantMasks[2] = 0x00200010u;
-        wantMasks[3] = 0x00800040u;
-    } else {
-        wantMasks[0] = 0xffffffffu;
-        wantMasks[1] = 0xffffffffu;
-        wantMasks[2] = 0xffffffffu;
-        wantMasks[3] = 0xffffffffu;
-    }
-    const uint32_t sc = _pipeline ? _pipeline.hwPipeline->sample_count : 1u;
-    uint32_t wantLocs[4] {0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u};
-    if (_hasCustomSampleLocs) {
-        memcpy(wantLocs, _customSampleLocs, sizeof(wantLocs));
-    } else if (sc == 2u) {
-        wantLocs[0] = 0x8888cc44u;
-    } else if (sc == 4u) {
-        wantLocs[0] = 0xeaa26e26u;
-    } else if (sc >= 8u) {
-        wantLocs[0] = 0x359db759u;
-        wantLocs[1] = 0x1ffbc1d3u;
-    }
-    if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0 ||
-        memcmp(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs)) != 0) {
+    uint32_t wantMasks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
+    nvmtlSampleMasks(wantMasks, perSample);
+    if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0) {
         memcpy(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks));
-        memcpy(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs));
         _fsCbufDirty = true;
     }
 
-    if (_vsCbufDirty || _lastVsCbVa == 0u) {
-        NVMTLGpuSlabAlloc vsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-        if (vsSlab.valid && vsSlab.cpuPtr) {
-            memcpy(vsSlab.cpuPtr, &_vsCbuf, sizeof(_vsCbuf));
-            _lastVsCbVa = vsSlab.gpuVa;
-            nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, vsSlab.gpuVa, NVMTL_STAGE_BIT_VERTEX);
-        } else {
-            [self failRootAllocation];
-            return;
-        }
-        if (_pipeline) {
-            [self bindStageHwCbufs:_pipeline.vsHwCbufs
-                      fromRootCbuf:&_vsCbuf
-                         stageMask:NVMTL_STAGE_BIT_VERTEX
-                           pushBuf:pb];
-        }
-        _vsCbufDirty = false;
-    }
-
-    if (_fsCbufDirty) {
-        NVMTLGpuSlabAlloc fsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-        if (fsSlab.valid && fsSlab.cpuPtr) {
-            memcpy(fsSlab.cpuPtr, &_fsCbuf, sizeof(_fsCbuf));
-            nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, fsSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
-        } else {
-            [self failRootAllocation];
-            return;
-        }
-        if (_pipeline) {
-            [self bindStageHwCbufs:_pipeline.fsHwCbufs
-                      fromRootCbuf:&_fsCbuf
-                         stageMask:NVMTL_STAGE_BIT_FRAGMENT
-                           pushBuf:pb];
-        }
-        _fsCbufDirty = false;
-    }
+    auto bind = [&](const NVMTLRootCbuf &root, const NVMTLStageHwCbufs *cbufs, uint32_t stage) {
+        const NVMTLGpuSlabAlloc slab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+        if (!slab.valid || !slab.cpuPtr || !slab.gpuVa || slab.size < sizeof(root))
+            return false;
+        memcpy(slab.cpuPtr, &root, sizeof(root));
+        if (!nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, slab.gpuVa, stage) ||
+            (_pipeline && ![self bindStageHwCbufs:cbufs fromRootCbuf:&root stageMask:stage pushBuf:pb]))
+            return false;
+        if (stage == NVMTL_STAGE_BIT_VERTEX)
+            _lastVsCbVa = slab.gpuVa;
+        return true;
+    };
+    if ((_vsCbufDirty || !_lastVsCbVa) && !bind(_vsCbuf, _pipeline.vsHwCbufs, NVMTL_STAGE_BIT_VERTEX))
+        return false;
+    if (_fsCbufDirty && !bind(_fsCbuf, _pipeline.fsHwCbufs, NVMTL_STAGE_BIT_FRAGMENT))
+        return false;
+    _vsCbufDirty = false;
+    _fsCbufDirty = false;
+    return !pb->overflowed;
 }
 
-- (void)flushMeshDrawStateWithGrid:(MTLSize)gridGroups
+- (bool)flushMeshDrawStateWithGrid:(MTLSize)gridGroups
                        gridThreads:(MTLSize)gridThreads
                              objTg:(MTLSize)objTg
-                            meshTg:(MTLSize)meshTg {
-    if (!_pipeline || !_pipeline.isMeshPipeline) {
-        return;
-    }
+                            meshTg:(MTLSize)meshTg
+                           partial:(bool)partial {
+    if (!objTg.width)
+        objTg = [_pipeline defaultMeshGroup:true];
+    if (!meshTg.width)
+        meshTg = [_pipeline defaultMeshGroup:false];
+    if (!_pipeline.isMeshPipeline ||
+        (_pipeline.hasObjectShader && !compatibleFunctionTables(_objTableOwners, _pipeline)) ||
+        !compatibleFunctionTables(_meshTableOwners, _pipeline) ||
+        !compatibleFunctionTables(_fsTableOwners, _pipeline) ||
+        !nvmtl_valid_mesh_grid(gridGroups.width, gridGroups.height, gridGroups.depth) ||
+        gridThreads.width > UINT32_MAX ||
+        gridThreads.height > UINT32_MAX ||
+        gridThreads.depth > UINT32_MAX)
+        return false;
 
-    NVMTLBuffer *extraBuf = nil;
+    const NVMTLMeshBindings *bindings = nullptr;
     const NVMTLRenderPipelineHW *hwPipe = [_pipeline hwPipelineForObjectThreads:objTg
                                                                     meshThreads:meshTg
-                                                                 outExtraBuffer:&extraBuf];
-    [self trackRes:extraBuf access:kNVMTLResAccessRead];
-    [self requireSlm:_pipeline.maxSlmBytesPerLane crs:_pipeline.maxCrsBytesPerWarp];
+                                                                        partial:partial
+                                                                       bindings:&bindings];
+    if (![self matchesRenderPass:hwPipe])
+        return false;
+    [self trackRes:bindings->object.buffer access:kNVMTLResAccessRead];
+    [self trackRes:bindings->mesh.buffer access:kNVMTLResAccessRead];
+    [self requireSlm:std::max({_pipeline.maxSlmBytesPerLane, bindings->object.slm, bindings->mesh.slm})
+                 crs:std::max({_pipeline.maxCrsBytesPerWarp, bindings->object.crs, bindings->mesh.crs})];
 
-    NVMTLPushBuf *pb = [self pushBufEnsureDwords:512u];
-    if (hwPipe != _emittedHwPipe) {
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:kRenderPushDwords];
+    if (!pb || !pb->base || pb->overflowed)
+        return false;
+    const auto &object = hwPipe->object_shader;
+    uint32_t total = 0;
+    if (object.enabled) {
+        const uint32_t limit = std::min(_nvDevice.hwInfo->metal_shared_bytes, NVMTL_MAX_OBJECT_SHARED_BYTES);
+        const uint32_t payload = object.payload_smem_size;
+        if (object.smem_size > limit || payload > object.smem_size || (payload & (NVAIR_PAYLOAD_ALIGNMENT - 1u)))
+            return false;
+        // NAK already adds the payload base to each shared address.
+        total = (object.smem_size + 15u) & ~15u;
+        const uint32_t mask = _pipeline.objectThreadgroupMask;
+        for (uint32_t i = 0; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
+            const bool used = (mask & (1u << i)) != 0u;
+            const uint32_t offset = used ? total - payload : 0u;
+            if (_objCbuf.tg_offsets[i] != offset) {
+                _objCbuf.tg_offsets[i] = offset;
+                _objCbufDirty = true;
+            }
+            if (used) {
+                if (!_objTgLengths[i] || _objTgLengths[i] > limit - total)
+                    return false;
+                total = (total + _objTgLengths[i] + 15u) & ~15u;
+            }
+        }
+    }
+    const uint32_t lines = (total + NVMTL_MESH_SHARED_LINE_BYTES - 1u) / NVMTL_MESH_SHARED_LINE_BYTES;
+    if (hwPipe != _emittedHwPipe || lines != _objectLines) {
         NVMTLRenderPipelineHW effPipe = *hwPipe;
+        effPipe.object_shader.smem_size = total;
         if (_hw3d.pass_opengl_mode) {
             effPipe.opengl_mode = true;
         }
-        nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &effPipe);
+        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &effPipe))
+            return false;
         _hw3d.hw_prim_restart_disabled_by_mesh = true;
         _emittedHwPipe = hwPipe;
+        _objectLines = lines;
         _objCbuf.rodata_va = hwPipe->object_shader.rodata_gpu_va;
         _meshCbuf.rodata_va = hwPipe->mesh_shader.rodata_gpu_va;
         _fsCbuf.rodata_va = hwPipe->fragment_shader.rodata_gpu_va;
@@ -1600,7 +1375,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     [self syncCanonicalRasterState];
     if (_rasterDirty) {
-        nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster);
+        if (!nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster))
+            return false;
         _rasterDirty = false;
     }
     if (_dsDirty) {
@@ -1615,68 +1391,49 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             dshw.front.write_mask = 0u;
             dshw.back.write_mask = 0u;
         }
-        nvmtl_emit_depth_stencil_state(
-            _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil);
+        if (!nvmtl_emit_depth_stencil_state(
+                _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil))
+            return false;
         _dsDirty = false;
     }
 
     _fsCbuf.base_draw[2] = _drawId;
-    _objCbuf.base_draw[2] = _drawId;
+    if (!partial)
+        _objCbuf.base_draw[2] = _drawId;
     _meshCbuf.base_draw[2] = _drawId;
     ++_drawId;
 
     const bool perSample = (hwPipe->fragment_shader.uses_sample_shading && hwPipe->sample_count > 1u);
-    uint32_t wantMasks[4];
-    if (perSample) {
-        wantMasks[0] = 0x00020001u;
-        wantMasks[1] = 0x00080004u;
-        wantMasks[2] = 0x00200010u;
-        wantMasks[3] = 0x00800040u;
-    } else {
-        wantMasks[0] = 0xffffffffu;
-        wantMasks[1] = 0xffffffffu;
-        wantMasks[2] = 0xffffffffu;
-        wantMasks[3] = 0xffffffffu;
-    }
-    const uint32_t sc = hwPipe->sample_count;
-    uint32_t wantLocs[4] {0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u};
-    if (_hasCustomSampleLocs) {
-        memcpy(wantLocs, _customSampleLocs, sizeof(wantLocs));
-    } else if (sc == 2u) {
-        wantLocs[0] = 0x8888cc44u;
-    } else if (sc == 4u) {
-        wantLocs[0] = 0xeaa26e26u;
-    } else if (sc >= 8u) {
-        wantLocs[0] = 0x359db759u;
-        wantLocs[1] = 0x1ffbc1d3u;
-    }
-    if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0 ||
-        memcmp(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs)) != 0) {
+    uint32_t wantMasks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
+    nvmtlSampleMasks(wantMasks, perSample);
+    if (memcmp(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks)) != 0) {
         memcpy(_fsCbuf.sample_masks, wantMasks, sizeof(wantMasks));
-        memcpy(_fsCbuf.sample_locs, wantLocs, sizeof(wantLocs));
         _fsCbufDirty = true;
-    }
-
-    uint32_t tgCursor = (hwPipe->object_shader.smem_size + 15u) & ~15u;
-    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_TG_BUFFERS; ++i) {
-        if (_objCbuf.tg_offsets[i] != tgCursor) {
-            _objCbuf.tg_offsets[i] = tgCursor;
-            _objCbufDirty = true;
-        }
-        if (_objTgLengths[i] > 0u) {
-            tgCursor = (tgCursor + _objTgLengths[i] + 15u) & ~15u;
-        }
     }
 
     const uint32_t gx = static_cast<uint32_t>(gridGroups.width);
     const uint32_t gy = static_cast<uint32_t>(gridGroups.height);
     const uint32_t gz = static_cast<uint32_t>(gridGroups.depth);
-    const uint32_t otx = static_cast<uint32_t>(objTg.width ? objTg.width : 32u);
+    const uint32_t otx = static_cast<uint32_t>(objTg.width ? objTg.width : NVAIR_WARP_SIZE);
     const uint32_t oty = static_cast<uint32_t>(objTg.height ? objTg.height : 1u);
     const uint32_t otz = static_cast<uint32_t>(objTg.depth ? objTg.depth : 1u);
-    const uint32_t mtx = static_cast<uint32_t>(meshTg.width ? meshTg.width : 32u);
+    const uint32_t mtx = static_cast<uint32_t>(meshTg.width ? meshTg.width : NVAIR_WARP_SIZE);
     const uint32_t mty = static_cast<uint32_t>(meshTg.height ? meshTg.height : 1u);
     const uint32_t mtz = static_cast<uint32_t>(meshTg.depth ? meshTg.depth : 1u);
+
+    auto bind = [&](NVMTLRootCbuf &root, const NVMTLStageHwCbufs *cbufs, uint32_t mask, uint64_t &va) {
+        const NVMTLGpuSlabAlloc slab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+        if (!slab.valid || !slab.cpuPtr || !slab.gpuVa)
+            return false;
+        memcpy(slab.cpuPtr, &root, sizeof(root));
+        if (!nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, slab.gpuVa, mask) || ![self bindStageHwCbufs:cbufs
+                                                                                                      fromRootCbuf:&root
+                                                                                                         stageMask:mask
+                                                                                                           pushBuf:pb])
+            return false;
+        va = slab.gpuVa;
+        return true;
+    };
 
     if (_pipeline.hasObjectShader) {
         const uint32_t gtx = gridThreads.width ? static_cast<uint32_t>(gridThreads.width) : (gx * otx);
@@ -1709,38 +1466,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             _meshCbufDirty = true;
         }
 
-        if (_objCbufDirty || _lastObjCbVa == 0u) {
-            NVMTLGpuSlabAlloc objSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-            if (objSlab.valid && objSlab.cpuPtr) {
-                memcpy(objSlab.cpuPtr, &_objCbuf, sizeof(_objCbuf));
-                _lastObjCbVa = objSlab.gpuVa;
-                nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastObjCbVa, NVMTL_STAGE_BIT_OBJECT);
-            } else {
-                [self failRootAllocation];
-                return;
-            }
-            [self bindStageHwCbufs:_pipeline.objHwCbufs
-                      fromRootCbuf:&_objCbuf
-                         stageMask:NVMTL_STAGE_BIT_OBJECT
-                           pushBuf:pb];
+        if (_objCbufDirty || !_lastObjCbVa) {
+            if (!bind(_objCbuf, &bindings->object.cbufs, NVMTL_STAGE_BIT_OBJECT, _lastObjCbVa))
+                return false;
             _objCbufDirty = false;
-        }
-
-        if (_meshCbufDirty || _lastMeshCbVa == 0u) {
-            NVMTLGpuSlabAlloc meshSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-            if (meshSlab.valid && meshSlab.cpuPtr) {
-                memcpy(meshSlab.cpuPtr, &_meshCbuf, sizeof(_meshCbuf));
-                _lastMeshCbVa = meshSlab.gpuVa;
-                nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, NVMTL_STAGE_BIT_MESH);
-            } else {
-                [self failRootAllocation];
-                return;
-            }
-            [self bindStageHwCbufs:_pipeline.meshHwCbufs
-                      fromRootCbuf:&_meshCbuf
-                         stageMask:NVMTL_STAGE_BIT_MESH
-                           pushBuf:pb];
-            _meshCbufDirty = false;
         }
     } else {
         const uint32_t gtx = gridThreads.width ? static_cast<uint32_t>(gridThreads.width) : (gx * mtx);
@@ -1766,38 +1495,25 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             _meshCbuf.grid_threads[2] = gtz;
             _meshCbufDirty = true;
         }
-
-        if (_meshCbufDirty || _lastMeshCbVa == 0u) {
-            NVMTLGpuSlabAlloc meshSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-            if (meshSlab.valid && meshSlab.cpuPtr) {
-                memcpy(meshSlab.cpuPtr, &_meshCbuf, sizeof(_meshCbuf));
-                _lastObjCbVa = meshSlab.gpuVa;
-                _lastMeshCbVa = meshSlab.gpuVa;
-                nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, _lastMeshCbVa, NVMTL_STAGE_BIT_OBJECT);
-            } else {
-                [self failRootAllocation];
-                return;
-            }
-            [self bindStageHwCbufs:_pipeline.meshHwCbufs
-                      fromRootCbuf:&_meshCbuf
-                         stageMask:NVMTL_STAGE_BIT_OBJECT
-                           pushBuf:pb];
-            _meshCbufDirty = false;
-        }
     }
-
+    if (_meshCbufDirty || !_lastMeshCbVa) {
+        const uint32_t mask = _pipeline.hasObjectShader ? NVMTL_STAGE_BIT_MESH : NVMTL_STAGE_BIT_OBJECT;
+        if (!bind(_meshCbuf, &bindings->mesh.cbufs, mask, _lastMeshCbVa))
+            return false;
+        if (!_pipeline.hasObjectShader)
+            _lastObjCbVa = _lastMeshCbVa;
+        _meshCbufDirty = false;
+    }
     if (_fsCbufDirty) {
-        NVMTLGpuSlabAlloc fsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-        if (fsSlab.valid && fsSlab.cpuPtr) {
-            memcpy(fsSlab.cpuPtr, &_fsCbuf, sizeof(_fsCbuf));
-            nvmtl_emit_bind_root_cbuf_graphics(_nvDevice.hwInfo, pb, fsSlab.gpuVa, NVMTL_STAGE_BIT_FRAGMENT);
-        } else {
-            [self failRootAllocation];
-            return;
-        }
-        [self bindStageHwCbufs:_pipeline.fsHwCbufs fromRootCbuf:&_fsCbuf stageMask:NVMTL_STAGE_BIT_FRAGMENT pushBuf:pb];
+        uint64_t fsVa = 0;
+        if (!bind(_fsCbuf, _pipeline.fsHwCbufs, NVMTL_STAGE_BIT_FRAGMENT, fsVa))
+            return false;
         _fsCbufDirty = false;
     }
+    if (pb->overflowed)
+        return false;
+    [self prepareDrawZcull];
+    return true;
 }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
@@ -1805,6 +1521,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         return;
     }
     NVMTLRenderPipelineState *newPipe = static_cast<NVMTLRenderPipelineState *>(pipelineState);
+    if (![self matchesRenderPass:newPipe.hwPipeline]) {
+        [self markEncodingError];
+        return;
+    }
     if (newPipe == _pipeline && (newPipe.isMeshPipeline || _emittedHwPipe == newPipe.hwPipeline)) {
         return;
     }
@@ -1830,18 +1550,16 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _hw3d.pipeline_point_coord_lower_left = hwPipe->point_coord_lower_left;
     _hw3d.pipeline_is_mesh = _pipeline.isMeshPipeline ? true : false;
 
-    if (_hw3d.pass_opengl_mode && !hwPipe->opengl_mode) {
+    _emittedHwPipe = nullptr;
+    if (!_hw3d.pipeline_is_mesh) {
         NVMTLRenderPipelineHW effPipe = *hwPipe;
-        effPipe.opengl_mode = true;
-        nvmtl_emit_render_pipeline(_nvDevice.hwInfo, [self pushBufEnsureDwords:512u], &effPipe);
-    } else {
-        nvmtl_emit_render_pipeline(_nvDevice.hwInfo, [self pushBufEnsureDwords:512u], hwPipe);
+        effPipe.opengl_mode |= _hw3d.pass_opengl_mode;
+        if (nvmtl_emit_render_pipeline(_nvDevice.hwInfo, [self pushBufEnsureDwords:512u], &effPipe))
+            _emittedHwPipe = hwPipe;
+        else
+            [self markEncodingError];
     }
-    if (_hw3d.pipeline_is_mesh) {
-        _hw3d.hw_prim_restart_disabled_by_mesh = true;
-    }
-    _emittedHwPipe = hwPipe;
-    _vsStreamDirtyMask = 0x7fffffffu;
+    _vsStreamDirtyMask = kAllVertexStreams;
 
     [self syncCanonicalRasterState];
     const bool wantDsWriteDis = hwPipe->depth_stencil_write_disabled;
@@ -1852,23 +1570,11 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 }
 
 - (void)setViewport:(MTLViewport)viewport {
-    NVMTLViewport vp {viewport.originX,
-                      viewport.originY,
-                      viewport.width,
-                      viewport.height,
-                      viewport.znear,
-                      viewport.zfar,
-                      _hw3d.raster.opengl_mode};
-    if ((_viewportValidMask & 1u) != 0u && memcmp(&_viewports[0], &vp, sizeof(vp)) == 0) {
-        return;
-    }
-    _viewports[0] = vp;
-    _viewportValidMask |= 1u;
-    nvmtl_emit_viewport(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u], 0u, &vp);
+    [self setViewports:&viewport count:1u];
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
-    for (NSUInteger i = 0u; i < count && i < 16u; ++i) {
+    for (NSUInteger i = 0u; i < count && i < NVMTL_MAX_VIEWPORTS; ++i) {
         NVMTLViewport vp {viewports[i].originX,
                           viewports[i].originY,
                           viewports[i].width,
@@ -1880,38 +1586,36 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         if ((_viewportValidMask & bit) != 0u && memcmp(&_viewports[i], &vp, sizeof(vp)) == 0) {
             continue;
         }
+        if (!nvmtl_emit_viewport(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u], static_cast<uint32_t>(i), &vp)) {
+            [self markEncodingError];
+            return;
+        }
         _viewports[i] = vp;
         _viewportValidMask |= bit;
-        nvmtl_emit_viewport(_nvDevice.hwInfo, [self pushBufEnsureDwords:32u], static_cast<uint32_t>(i), &vp);
     }
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect {
-    NVMTLScissorRect sc {static_cast<uint32_t>(rect.x),
-                         static_cast<uint32_t>(rect.y),
-                         static_cast<uint32_t>(rect.width),
-                         static_cast<uint32_t>(rect.height)};
-    if ((_scissorValidMask & 1u) != 0u && memcmp(&_scissors[0], &sc, sizeof(sc)) == 0) {
-        return;
-    }
-    _scissors[0] = sc;
-    _scissorValidMask |= 1u;
-    nvmtl_emit_scissor(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], 0u, &sc);
+    [self setScissorRects:&rect count:1u];
 }
 
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
-    for (NSUInteger i = 0u; i < count && i < 16u; ++i) {
-        NVMTLScissorRect sc {static_cast<uint32_t>(scissorRects[i].x),
-                             static_cast<uint32_t>(scissorRects[i].y),
-                             static_cast<uint32_t>(scissorRects[i].width),
-                             static_cast<uint32_t>(scissorRects[i].height)};
+    for (NSUInteger i = 0u; i < count && i < NVMTL_MAX_VIEWPORTS; ++i) {
+        const MTLScissorRect &rect = scissorRects[i];
+        NVMTLScissorRect sc {static_cast<uint32_t>(std::min<NSUInteger>(rect.x, UINT16_MAX)),
+                             static_cast<uint32_t>(std::min<NSUInteger>(rect.y, UINT16_MAX)),
+                             static_cast<uint32_t>(std::min<NSUInteger>(rect.width, UINT16_MAX)),
+                             static_cast<uint32_t>(std::min<NSUInteger>(rect.height, UINT16_MAX))};
         const uint16_t bit = static_cast<uint16_t>(1u << i);
         if ((_scissorValidMask & bit) != 0u && memcmp(&_scissors[i], &sc, sizeof(sc)) == 0) {
             continue;
         }
+        if (!nvmtl_emit_scissor(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], static_cast<uint32_t>(i), &sc)) {
+            [self markEncodingError];
+            return;
+        }
         _scissors[i] = sc;
         _scissorValidMask |= bit;
-        nvmtl_emit_scissor(_nvDevice.hwInfo, [self pushBufEnsureDwords:16u], static_cast<uint32_t>(i), &sc);
     }
 }
 
@@ -2022,6 +1726,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _vsTableOwners.erase(index);
     [self trackRes:buffer];
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
@@ -2031,7 +1736,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
-    const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    const uint32_t len32 = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     if (_vsCbuf.buffers[index] != va || _vsCbuf.buffer_sizes[index] != len32 || (baseVa == 0u && prevBound)) {
         _vsCbuf.buffers[index] = va;
         _vsCbuf.buffer_sizes[index] = len32;
@@ -2044,11 +1749,15 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (_vsTableOwners.contains(index)) {
+        [self markEncodingError];
+        return;
+    }
     const uint64_t baseVa = _vsBufBaseVa[index];
     const uint64_t totalLen = _vsBufLen[index];
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
-    const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    const uint32_t len32 = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     if (_vsCbuf.buffers[index] != va || _vsCbuf.buffer_sizes[index] != len32) {
         _vsCbuf.buffers[index] = va;
         _vsCbuf.buffer_sizes[index] = len32;
@@ -2067,20 +1776,24 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)setVertexVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
                         atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> backing =
-        (functionTable && [functionTable isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            ? static_cast<id<MTLBuffer>>(static_cast<NVMTLVisibleFunctionTable *>(functionTable).backingBuffer)
-            : nil;
-    [self setVertexBuffer:backing offset:0u atIndex:bufferIndex];
+    [self setVertexVisibleFunctionTables:&functionTable withBufferRange:NSMakeRange(bufferIndex, 1)];
 }
 
 - (void)setVertexVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable *_Nonnull)functionTables
                        withBufferRange:(NSRange)range {
-    if (!functionTables) {
+    if (!validVisibleFunctionTables(_nvDevice, NVAIR_STAGE_VERTEX, functionTables, range)) {
+        [self markEncodingError];
         return;
     }
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        [self setVertexVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(functionTables[i]);
+        [self setVertexBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
+                       offset:table ? kNVMTLFunctionTableOffset : 0
+                      atIndex:range.location + i];
+        if (table && !recordTableOwner(_vsTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2090,11 +1803,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     _vsBufBaseVa[index] = 0u;
     _vsBufLen[index] = 0u;
-    const NSUInteger allocLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
-    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:256u];
+    const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
+    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr) {
         return;
     }
+    _vsTableOwners.erase(index);
     memcpy(slab.cpuPtr, bytes, length);
     _vsCbuf.buffers[index] = slab.gpuVa;
     _vsCbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
@@ -2106,7 +1820,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackRes:texture access:boundTextureAccess(texture)];
     const uint32_t tic = resolveTextureHandle(texture);
     if (_vsCbuf.textures[index] != tic) {
         _vsCbuf.textures[index] = tic;
@@ -2123,8 +1837,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 - (void)keepSampler:(nullable id<MTLSamplerState>)sampler {
     if (!_isDetached)
         [_cmdBuf keepSampler:sampler];
-    else if (sampler && _detachedResources.lastObject != sampler)
-        [_detachedResources addObject:sampler];
+    else if (sampler && (_detachedResources.empty() || _detachedResources.back().resource != sampler))
+        [self trackRes:sampler access:0u];
 }
 
 - (uint32_t)bindSampler:(nullable id<MTLSamplerState>)sampler {
@@ -2137,11 +1851,14 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     uint32_t slot;
     uint32_t handle = [_nvDevice resolveClampedSamplerHandle:sampler lodMinClamp:lo lodMaxClamp:hi transientSlot:&slot];
     if (sampler && !handle)
-        [self failRootAllocation];
-    if (slot && _isDetached)
-        _detFreeTscs.push_back(slot);
-    else if (slot)
+        [self markEncodingError];
+    if (slot && !_isDetached) {
         [_cmdBuf deferFreeTscSlot:slot];
+    } else if (slot && !appendCommandRecord(_detFreeTscs, slot)) {
+        [_nvDevice freeTscSlot:slot];
+        _detOverflowError = YES;
+        return 0u;
+    }
     return handle;
 }
 
@@ -2192,6 +1909,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _fsTableOwners.erase(index);
     [self trackRes:buffer];
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
@@ -2200,7 +1918,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
-    const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    const uint32_t len32 = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     if (_fsCbuf.buffers[index] != va || _fsCbuf.buffer_sizes[index] != len32) {
         _fsCbuf.buffers[index] = va;
         _fsCbuf.buffer_sizes[index] = len32;
@@ -2212,11 +1930,15 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (_fsTableOwners.contains(index)) {
+        [self markEncodingError];
+        return;
+    }
     const uint64_t baseVa = _fsBufBaseVa[index];
     const uint64_t totalLen = _fsBufLen[index];
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
-    const uint32_t len32 = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    const uint32_t len32 = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     if (_fsCbuf.buffers[index] != va || _fsCbuf.buffer_sizes[index] != len32) {
         _fsCbuf.buffers[index] = va;
         _fsCbuf.buffer_sizes[index] = len32;
@@ -2234,20 +1956,24 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)setFragmentVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
                           atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> backing =
-        (functionTable && [functionTable isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            ? static_cast<id<MTLBuffer>>(static_cast<NVMTLVisibleFunctionTable *>(functionTable).backingBuffer)
-            : nil;
-    [self setFragmentBuffer:backing offset:0u atIndex:bufferIndex];
+    [self setFragmentVisibleFunctionTables:&functionTable withBufferRange:NSMakeRange(bufferIndex, 1)];
 }
 
 - (void)setFragmentVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable *_Nonnull)functionTables
                          withBufferRange:(NSRange)range {
-    if (!functionTables) {
+    if (!validVisibleFunctionTables(_nvDevice, NVAIR_STAGE_FRAGMENT, functionTables, range)) {
+        [self markEncodingError];
         return;
     }
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        [self setFragmentVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(functionTables[i]);
+        [self setFragmentBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
+                         offset:table ? kNVMTLFunctionTableOffset : 0
+                        atIndex:range.location + i];
+        if (table && !recordTableOwner(_fsTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2257,11 +1983,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     _fsBufBaseVa[index] = 0u;
     _fsBufLen[index] = 0u;
-    const NSUInteger allocLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
-    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:256u];
+    const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
+    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr) {
         return;
     }
+    _fsTableOwners.erase(index);
     memcpy(slab.cpuPtr, bytes, length);
     _fsCbuf.buffers[index] = slab.gpuVa;
     _fsCbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
@@ -2272,7 +1999,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackRes:texture access:boundTextureAccess(texture)];
     const uint32_t tic = resolveTextureHandle(texture);
     if (_fsCbuf.textures[index] != tic) {
         _fsCbuf.textures[index] = tic;
@@ -2334,15 +2061,22 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
-    [self flushDrawStateWithBaseVertex:static_cast<int32_t>(vertexStart)
-                          baseInstance:static_cast<uint32_t>(baseInstance)];
-    nvmtl_emit_draw_primitives(_nvDevice.hwInfo,
-                               [self activePushBuf],
-                               toHwPrimitiveType(primitiveType),
-                               static_cast<uint32_t>(vertexStart),
-                               static_cast<uint32_t>(vertexCount),
-                               static_cast<uint32_t>(instanceCount),
-                               static_cast<uint32_t>(baseInstance));
+    if (!vertexCount || !instanceCount)
+        return;
+    if (![self flushDrawStateWithBaseVertex:static_cast<int32_t>(vertexStart)
+                               baseInstance:static_cast<uint32_t>(baseInstance)]) {
+        [self markEncodingError];
+        return;
+    }
+    [self prepareDrawZcull];
+    if (!nvmtl_emit_draw_primitives(_nvDevice.hwInfo,
+                                    [self activePushBuf],
+                                    toHwPrimitiveType(primitiveType),
+                                    static_cast<uint32_t>(vertexStart),
+                                    static_cast<uint32_t>(vertexCount),
+                                    static_cast<uint32_t>(instanceCount),
+                                    static_cast<uint32_t>(baseInstance)))
+        [self markEncodingError];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -2374,25 +2108,36 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
+    if (!indexCount || !instanceCount)
+        return;
+    if (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32) {
+        [self markEncodingError];
+        return;
+    }
     [self trackRes:indexBuffer access:kNVMTLResAccessRead];
     uint64_t idxVa = resolveBufferGpuVa(indexBuffer, indexBufferOffset);
     uint64_t idxSz =
         (indexBuffer && indexBuffer.length > indexBufferOffset) ? (indexBuffer.length - indexBufferOffset) : 0u;
 
     _hw3d.indexed_prim_restart_valid = true;
-    _hw3d.indexed_prim_restart_index = (indexType == MTLIndexTypeUInt16) ? 0xffffu : 0xffffffffu;
-    [self flushDrawStateWithBaseVertex:static_cast<int32_t>(baseVertex)
-                          baseInstance:static_cast<uint32_t>(baseInstance)];
-    nvmtl_emit_draw_indexed(_nvDevice.hwInfo,
-                            [self activePushBuf],
-                            toHwPrimitiveType(primitiveType),
-                            idxVa,
-                            idxSz,
-                            (indexType == MTLIndexTypeUInt16) ? NVMTL_INDEX_UINT16 : NVMTL_INDEX_UINT32,
-                            static_cast<uint32_t>(indexCount),
-                            static_cast<uint32_t>(instanceCount),
-                            static_cast<int32_t>(baseVertex),
-                            static_cast<uint32_t>(baseInstance));
+    _hw3d.indexed_prim_restart_index = (indexType == MTLIndexTypeUInt16) ? UINT16_MAX : UINT32_MAX;
+    if (![self flushDrawStateWithBaseVertex:static_cast<int32_t>(baseVertex)
+                               baseInstance:static_cast<uint32_t>(baseInstance)]) {
+        [self markEncodingError];
+        return;
+    }
+    [self prepareDrawZcull];
+    if (!nvmtl_emit_draw_indexed(_nvDevice.hwInfo,
+                                 [self activePushBuf],
+                                 toHwPrimitiveType(primitiveType),
+                                 idxVa,
+                                 idxSz,
+                                 (indexType == MTLIndexTypeUInt16) ? NVMTL_INDEX_UINT16 : NVMTL_INDEX_UINT32,
+                                 static_cast<uint32_t>(indexCount),
+                                 static_cast<uint32_t>(instanceCount),
+                                 static_cast<int32_t>(baseVertex),
+                                 static_cast<uint32_t>(baseInstance)))
+        [self markEncodingError];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -2430,6 +2175,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _objTableOwners.erase(index);
     [self trackRes:buffer];
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
@@ -2438,7 +2184,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _objCbuf.buffers[index] = va;
-    _objCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _objCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     _objCbufDirty = true;
 }
 
@@ -2446,12 +2192,16 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (_objTableOwners.contains(index)) {
+        [self markEncodingError];
+        return;
+    }
     const uint64_t baseVa = _objBufBaseVa[index];
     const uint64_t totalLen = _objBufLen[index];
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _objCbuf.buffers[index] = va;
-    _objCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _objCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     _objCbufDirty = true;
 }
 
@@ -2465,20 +2215,24 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)setObjectVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
                         atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> backing =
-        (functionTable && [functionTable isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            ? static_cast<id<MTLBuffer>>(static_cast<NVMTLVisibleFunctionTable *>(functionTable).backingBuffer)
-            : nil;
-    [self setObjectBuffer:backing offset:0u atIndex:bufferIndex];
+    [self setObjectVisibleFunctionTables:&functionTable withBufferRange:NSMakeRange(bufferIndex, 1)];
 }
 
 - (void)setObjectVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable *_Nonnull)functionTables
                        withBufferRange:(NSRange)range {
-    if (!functionTables) {
+    if (!validVisibleFunctionTables(_nvDevice, NVAIR_STAGE_OBJECT, functionTables, range)) {
+        [self markEncodingError];
         return;
     }
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        [self setObjectVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(functionTables[i]);
+        [self setObjectBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
+                       offset:table ? kNVMTLFunctionTableOffset : 0
+                      atIndex:range.location + i];
+        if (table && !recordTableOwner(_objTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2488,11 +2242,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     _objBufBaseVa[index] = 0u;
     _objBufLen[index] = 0u;
-    const NSUInteger allocLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
-    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:256u];
+    const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
+    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr) {
         return;
     }
+    _objTableOwners.erase(index);
     memcpy(slab.cpuPtr, bytes, length);
     _objCbuf.buffers[index] = slab.gpuVa;
     _objCbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
@@ -2503,7 +2258,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackRes:texture access:boundTextureAccess(texture)];
     _objCbuf.textures[index] = resolveTextureHandle(texture);
     _objCbufDirty = true;
 }
@@ -2555,6 +2310,10 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return;
     }
+    if (length > UINT32_MAX) {
+        [self markEncodingError];
+        return;
+    }
     _objTgLengths[index] = static_cast<uint32_t>(length);
     _objCbufDirty = true;
 }
@@ -2563,6 +2322,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _meshTableOwners.erase(index);
     [self trackRes:buffer];
     const uint64_t baseVa = resolveBufferGpuVa(buffer, 0u);
     const uint64_t totalLen = buffer ? static_cast<uint64_t>(buffer.length) : 0u;
@@ -2571,7 +2331,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _meshCbuf.buffers[index] = va;
-    _meshCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _meshCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     _meshCbufDirty = true;
 }
 
@@ -2579,12 +2339,16 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    if (_meshTableOwners.contains(index)) {
+        [self markEncodingError];
+        return;
+    }
     const uint64_t baseVa = _meshBufBaseVa[index];
     const uint64_t totalLen = _meshBufLen[index];
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _meshCbuf.buffers[index] = va;
-    _meshCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _meshCbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
     _meshCbufDirty = true;
 }
 
@@ -2598,20 +2362,24 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)setMeshVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)functionTable
                       atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> backing =
-        (functionTable && [functionTable isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            ? static_cast<id<MTLBuffer>>(static_cast<NVMTLVisibleFunctionTable *>(functionTable).backingBuffer)
-            : nil;
-    [self setMeshBuffer:backing offset:0u atIndex:bufferIndex];
+    [self setMeshVisibleFunctionTables:&functionTable withBufferRange:NSMakeRange(bufferIndex, 1)];
 }
 
 - (void)setMeshVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable *_Nonnull)functionTables
                      withBufferRange:(NSRange)range {
-    if (!functionTables) {
+    if (!validVisibleFunctionTables(_nvDevice, NVAIR_STAGE_MESH, functionTables, range)) {
+        [self markEncodingError];
         return;
     }
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        [self setMeshVisibleFunctionTable:functionTables[i] atBufferIndex:range.location + i];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(functionTables[i]);
+        [self setMeshBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
+                     offset:table ? kNVMTLFunctionTableOffset : 0
+                    atIndex:range.location + i];
+        if (table && !recordTableOwner(_meshTableOwners, range.location + i, table.pipeline)) {
+            [self markEncodingError];
+            return;
+        }
     }
 }
 
@@ -2621,11 +2389,12 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     }
     _meshBufBaseVa[index] = 0u;
     _meshBufLen[index] = 0u;
-    const NSUInteger allocLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
-    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:256u];
+    const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
+    NVMTLGpuSlabAlloc slab = [self allocTempBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr) {
         return;
     }
+    _meshTableOwners.erase(index);
     memcpy(slab.cpuPtr, bytes, length);
     _meshCbuf.buffers[index] = slab.gpuVa;
     _meshCbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
@@ -2636,7 +2405,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (index >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
     }
-    [self trackRes:texture];
+    [self trackRes:texture access:boundTextureAccess(texture)];
     _meshCbuf.textures[index] = resolveTextureHandle(texture);
     _meshCbufDirty = true;
 }
@@ -2690,15 +2459,19 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (threadgroupsPerGrid.width == 0u || threadgroupsPerGrid.height == 0u || threadgroupsPerGrid.depth == 0u) {
         return;
     }
-    [self flushMeshDrawStateWithGrid:threadgroupsPerGrid
-                         gridThreads:MTLSizeMake(0u, 0u, 0u)
-                               objTg:threadsPerObjectThreadgroup
-                              meshTg:threadsPerMeshThreadgroup];
-    nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
-                         [self activePushBuf],
-                         static_cast<uint32_t>(threadgroupsPerGrid.width),
-                         static_cast<uint32_t>(threadgroupsPerGrid.height),
-                         static_cast<uint32_t>(threadgroupsPerGrid.depth));
+    if (![self flushMeshDrawStateWithGrid:threadgroupsPerGrid
+                              gridThreads:MTLSizeMake(0u, 0u, 0u)
+                                    objTg:threadsPerObjectThreadgroup
+                                   meshTg:threadsPerMeshThreadgroup
+                                  partial:false] ||
+        !nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
+                              [self activePushBuf],
+                              static_cast<uint32_t>(threadgroupsPerGrid.width),
+                              static_cast<uint32_t>(threadgroupsPerGrid.height),
+                              static_cast<uint32_t>(threadgroupsPerGrid.depth))) {
+        [self markEncodingError];
+        return;
+    }
     _hw3d.hw_prim_restart_disabled_by_mesh = true;
 }
 
@@ -2708,23 +2481,64 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     if (threadsPerGrid.width == 0u || threadsPerGrid.height == 0u || threadsPerGrid.depth == 0u) {
         return;
     }
-    MTLSize firstTg =
-        (_pipeline && _pipeline.hasObjectShader) ? threadsPerObjectThreadgroup : threadsPerMeshThreadgroup;
-    NSUInteger tw = firstTg.width ? firstTg.width : 1u;
-    NSUInteger th = firstTg.height ? firstTg.height : 1u;
-    NSUInteger td = firstTg.depth ? firstTg.depth : 1u;
-    MTLSize groups = MTLSizeMake((threadsPerGrid.width + tw - 1u) / tw,
-                                 (threadsPerGrid.height + th - 1u) / th,
-                                 (threadsPerGrid.depth + td - 1u) / td);
-    [self flushMeshDrawStateWithGrid:groups
-                         gridThreads:threadsPerGrid
-                               objTg:threadsPerObjectThreadgroup
-                              meshTg:threadsPerMeshThreadgroup];
-    nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
-                         [self activePushBuf],
-                         static_cast<uint32_t>(groups.width),
-                         static_cast<uint32_t>(groups.height),
-                         static_cast<uint32_t>(groups.depth));
+    const bool object = _pipeline.hasObjectShader;
+    MTLSize first = object ? threadsPerObjectThreadgroup : threadsPerMeshThreadgroup;
+    if (!first.width)
+        first = [_pipeline defaultMeshGroup:object];
+    const NSUInteger tw = first.width ? first.width : NVAIR_WARP_SIZE;
+    const NSUInteger th = first.height ? first.height : 1u;
+    const NSUInteger td = first.depth ? first.depth : 1u;
+    if (!nvair_workgroup_threads(tw, th, td)) {
+        [self markEncodingError];
+        return;
+    }
+    // Only object shaders accept partial threadgroups. Mesh-only grids expose complete groups in the root buffer.
+    auto groupCount = [object](NSUInteger n, NSUInteger size) { return n / size + (object && n % size); };
+    const MTLSize groups = MTLSizeMake(groupCount(threadsPerGrid.width, tw),
+                                       groupCount(threadsPerGrid.height, th),
+                                       groupCount(threadsPerGrid.depth, td));
+    if (!groups.width || !groups.height || !groups.depth)
+        return;
+    if (threadsPerGrid.width > UINT32_MAX ||
+        threadsPerGrid.height > UINT32_MAX ||
+        threadsPerGrid.depth > UINT32_MAX ||
+        !nvmtl_valid_mesh_grid(groups.width, groups.height, groups.depth) ||
+        (object && tw * th * td > [(id<MTLRenderPipelineState>)_pipeline maxTotalThreadsPerObjectThreadgroup])) {
+        [self markEncodingError];
+        return;
+    }
+    const NVMTLDispatchPlan plan(threadsPerGrid, MTLSizeMake(tw, th, td), groups);
+    const bool partial = object && plan.partial;
+    const size_t count = partial ? plan.count : 1u;
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:kRenderPushDwords * count];
+    if (!pb || !pb->base || pb->overflowed) {
+        [self markEncodingError];
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        MTLSize run = groups;
+        MTLSize physical = threadsPerObjectThreadgroup;
+        if (partial) {
+            NVAirQmdDesc box {};
+            plan.select(i, _objCbuf, box);
+            run = MTLSizeMake(box.grid_size[0], box.grid_size[1], box.grid_size[2]);
+            physical = MTLSizeMake(box.local_size[0], box.local_size[1], box.local_size[2]);
+            _objCbufDirty = true;
+        }
+        if (![self flushMeshDrawStateWithGrid:run
+                                  gridThreads:object ? threadsPerGrid : MTLSize {}
+                                        objTg:physical
+                                       meshTg:threadsPerMeshThreadgroup
+                                      partial:partial] ||
+            !nvmtl_emit_draw_mesh(_nvDevice.hwInfo,
+                                  pb,
+                                  static_cast<uint32_t>(run.width),
+                                  static_cast<uint32_t>(run.height),
+                                  static_cast<uint32_t>(run.depth))) {
+            [self markEncodingError];
+            return;
+        }
+    }
     _hw3d.hw_prim_restart_disabled_by_mesh = true;
 }
 
@@ -2734,28 +2548,55 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     [self trackRes:indirectBuffer access:kNVMTLResAccessRead];
     uint64_t indVa = resolveBufferGpuVa(indirectBuffer, indirectBufferOffset);
-    if (indVa == 0u) {
+    if (indVa == 0u ||
+        (indirectBufferOffset & 3u) ||
+        indirectBufferOffset > indirectBuffer.length ||
+        indirectBuffer.length - indirectBufferOffset < sizeof(MTLDispatchThreadgroupsIndirectArguments)) {
+        [self markEncodingError];
         return;
     }
-    [self flushMeshDrawStateWithGrid:MTLSizeMake(1u, 1u, 1u)
-                         gridThreads:MTLSizeMake(0u, 0u, 0u)
-                               objTg:threadsPerObjectThreadgroup
-                              meshTg:threadsPerMeshThreadgroup];
-    nvmtl_emit_draw_mesh_indirect(_nvDevice.hwInfo, [self activePushBuf], indVa, _lastObjCbVa);
+    [self invalidateZcull];
+    // MME writes the first stage root. Neither its preceding nor its next draw may reuse that slab.
+    const bool object = _pipeline.hasObjectShader;
+    auto &dirty = object ? _objCbufDirty : _meshCbufDirty;
+    dirty = true;
+    if (![self flushMeshDrawStateWithGrid:MTLSizeMake(1u, 1u, 1u)
+                              gridThreads:MTLSizeMake(0u, 0u, 0u)
+                                    objTg:threadsPerObjectThreadgroup
+                                   meshTg:threadsPerMeshThreadgroup
+                                  partial:false] ||
+        !nvmtl_emit_draw_mesh_indirect(
+            _nvDevice.hwInfo, [self activePushBuf], indVa, _lastObjCbVa, (object ? _objCbuf : _meshCbuf).tg_threads)) {
+        [self markEncodingError];
+        return;
+    }
+    dirty = true;
     _hw3d.hw_prim_restart_disabled_by_mesh = true;
+}
+
+- (bool)prepareIndirectDraw {
+    [self invalidateZcull];
+    // The macro writes base vertex and instance into the selected VS root.
+    _vsCbufDirty = true;
+    const bool ready = [self flushDrawStateWithBaseVertex:0 baseInstance:0u];
+    _vsCbufDirty = true;
+    return ready;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
           indirectBuffer:(id<MTLBuffer>)indirectBuffer
     indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     [self trackRes:indirectBuffer access:kNVMTLResAccessRead];
-    uint64_t indVa = resolveBufferGpuVa(indirectBuffer, indirectBufferOffset);
-    if (indVa == 0u) {
+    const uint64_t indVa =
+        drawBufferAddress(indirectBuffer, indirectBufferOffset, sizeof(MTLDrawPrimitivesIndirectArguments), 4u);
+    if (!indVa) {
+        [self markEncodingError];
         return;
     }
-    [self flushDrawStateWithBaseVertex:0 baseInstance:0u];
-    nvmtl_emit_draw_indirect(
-        _nvDevice.hwInfo, [self activePushBuf], toHwPrimitiveType(primitiveType), indVa, _lastVsCbVa);
+    if (![self prepareIndirectDraw] ||
+        !nvmtl_emit_draw_indirect(
+            _nvDevice.hwInfo, [self activePushBuf], toHwPrimitiveType(primitiveType), indVa, _lastVsCbVa))
+        [self markEncodingError];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -2766,24 +2607,28 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     [self trackRes:indexBuffer access:kNVMTLResAccessRead];
     [self trackRes:indirectBuffer access:kNVMTLResAccessRead];
-    uint64_t idxVa = resolveBufferGpuVa(indexBuffer, indexBufferOffset);
+    const NSUInteger elem = indexType == MTLIndexTypeUInt16 ? 2u : 4u;
+    const uint64_t idxVa = drawBufferAddress(indexBuffer, indexBufferOffset, elem, elem);
     uint64_t idxLen =
         (indexBuffer && indexBuffer.length > indexBufferOffset) ? (indexBuffer.length - indexBufferOffset) : 0u;
-    uint64_t indVa = resolveBufferGpuVa(indirectBuffer, indirectBufferOffset);
-    if (idxVa == 0u || idxLen == 0u || indVa == 0u) {
+    const uint64_t indVa =
+        drawBufferAddress(indirectBuffer, indirectBufferOffset, sizeof(MTLDrawIndexedPrimitivesIndirectArguments), 4u);
+    if (!idxVa || !indVa || (indexType != MTLIndexTypeUInt16 && indexType != MTLIndexTypeUInt32)) {
+        [self markEncodingError];
         return;
     }
     _hw3d.indexed_prim_restart_valid = true;
-    _hw3d.indexed_prim_restart_index = (indexType == MTLIndexTypeUInt16) ? 0xffffu : 0xffffffffu;
-    [self flushDrawStateWithBaseVertex:0 baseInstance:0u];
-    nvmtl_emit_draw_indexed_indirect(_nvDevice.hwInfo,
-                                     [self activePushBuf],
-                                     toHwPrimitiveType(primitiveType),
-                                     idxVa,
-                                     idxLen,
-                                     (indexType == MTLIndexTypeUInt16) ? NVMTL_INDEX_UINT16 : NVMTL_INDEX_UINT32,
-                                     indVa,
-                                     _lastVsCbVa);
+    _hw3d.indexed_prim_restart_index = (indexType == MTLIndexTypeUInt16) ? UINT16_MAX : UINT32_MAX;
+    if (![self prepareIndirectDraw] ||
+        !nvmtl_emit_draw_indexed_indirect(_nvDevice.hwInfo,
+                                          [self activePushBuf],
+                                          toHwPrimitiveType(primitiveType),
+                                          idxVa,
+                                          idxLen,
+                                          (indexType == MTLIndexTypeUInt16) ? NVMTL_INDEX_UINT16 : NVMTL_INDEX_UINT32,
+                                          indVa,
+                                          _lastVsCbVa))
+        [self markEncodingError];
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
@@ -2823,17 +2668,18 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 }
 
 - (void)setPrimitiveRestartEnabled:(BOOL)enabled {
-    const uint32_t idx = _hw3d.prim_restart_override
-                             ? _hw3d.prim_restart_override_index
-                             : (_hw3d.indexed_prim_restart_valid ? _hw3d.indexed_prim_restart_index : 0xffffffffu);
-    [self setPrimitiveRestartEnabled:enabled index:idx];
+    _hw3d.primitive_restart_enabled = enabled;
+    [self syncCanonicalRasterState];
 }
 
-- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(uint32_t)index {
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
+    if (index > UINT32_MAX) {
+        [self markEncodingError];
+        return;
+    }
     _hw3d.prim_restart_override = true;
-    _hw3d.prim_restart_override_enable = enabled ? true : false;
-    _hw3d.prim_restart_override_index = index;
-    [self syncCanonicalRasterState];
+    _hw3d.prim_restart_override_index = static_cast<uint32_t>(index);
+    [self setPrimitiveRestartEnabled:enabled];
 }
 
 - (void)enableNullBufferBinds:(BOOL)enable {
@@ -2872,17 +2718,25 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
-    if (colorAttachmentIndex < NVMTL_MAX_COLOR_TARGETS) {
-        _colorStoreActions[colorAttachmentIndex] = storeAction;
+    if (!_pass || colorAttachmentIndex >= NVMTL_MAX_COLOR_TARGETS) {
+        [self markEncodingError];
+        return;
     }
+    _pass->color[colorAttachmentIndex].store = storeAction;
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
-    _depthStoreAction = storeAction;
+    if (_pass)
+        _pass->depth.store = storeAction;
+    else
+        [self markEncodingError];
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
-    _stencilStoreAction = storeAction;
+    if (_pass)
+        _pass->stencil.store = storeAction;
+    else
+        [self markEncodingError];
 }
 
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
@@ -2898,46 +2752,26 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     (void)storeActionOptions;
 }
 
+- (NVMTLRenderPass::ResolveChanges *)resolveChanges {
+    if (!_resolveChanges) {
+        _resolveChanges.reset(new (std::nothrow) NVMTLRenderPass::ResolveChanges {});
+        if (!_resolveChanges)
+            [self markEncodingError];
+    }
+    return _resolveChanges.get();
+}
+
 - (void)setColorResolveTexture:(nullable id<MTLTexture>)texture
                          slice:(NSUInteger)slice
                     depthPlane:(NSUInteger)depthPlane
                          level:(NSUInteger)level
                        yInvert:(BOOL)yInvert
                        atIndex:(NSUInteger)index {
-    if (index >= NVMTL_MAX_COLOR_TARGETS) {
+    if (index >= NVMTL_MAX_COLOR_TARGETS)
         return;
-    }
-    for (auto it = _resolveOps.begin(); it != _resolveOps.end();) {
-        if (!it->isDepth && it->colorIndex == static_cast<uint32_t>(index)) {
-            it = _resolveOps.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    NVMTLTexture *srcTex = _colorAttachTex[index];
-    if (!texture || ![texture isKindOfClass:[NVMTLTexture class]] || !srcTex || srcTex.sampleCount <= 1u) {
-        return;
-    }
-    NVMTLTexture *resTex = static_cast<NVMTLTexture *>(texture);
-    [self trackRes:resTex access:kNVMTLResAccessWrite];
-    if (!_resolveTexRefs) {
-        _resolveTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
-    }
-    [_resolveTexRefs addObject:srcTex];
-    [_resolveTexRefs addObject:resTex];
-    NVMTLResolveOp op {};
-    op.srcTex = srcTex;
-    op.srcLevel = _colorAttachLevel[index];
-    op.srcSlice = _colorAttachSlice[index];
-    op.dstTex = resTex;
-    op.dstLevel = static_cast<uint32_t>(level + resTex.parentRelativeLevel);
-    op.dstSlice = (resTex.textureType == MTLTextureType3D) ? static_cast<uint32_t>(depthPlane)
-                                                           : static_cast<uint32_t>(slice + resTex.parentRelativeSlice);
-    op.sliceCount = _rpLayerCount ? _rpLayerCount : 1u;
-    op.isDepth = false;
-    op.yInvert = yInvert ? true : false;
-    op.colorIndex = static_cast<uint32_t>(index);
-    _resolveOps.push_back(op);
+    if (auto *changes = [self resolveChanges])
+        changes->color[index] =
+            NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
 - (void)setColorResolveTexture:(nullable id<MTLTexture>)texture
@@ -2953,37 +2787,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                     depthPlane:(NSUInteger)depthPlane
                          level:(NSUInteger)level
                        yInvert:(BOOL)yInvert {
-    (void)depthPlane;
-    for (auto it = _resolveOps.begin(); it != _resolveOps.end();) {
-        if (it->isDepth) {
-            it = _resolveOps.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    NVMTLTexture *srcTex = _depthAttachTex;
-    if (!texture || ![texture isKindOfClass:[NVMTLTexture class]] || !srcTex || srcTex.sampleCount <= 1u) {
-        return;
-    }
-    NVMTLTexture *resTex = static_cast<NVMTLTexture *>(texture);
-    [self trackRes:resTex access:kNVMTLResAccessWrite];
-    if (!_resolveTexRefs) {
-        _resolveTexRefs = [[NSMutableArray alloc] initWithCapacity:4];
-    }
-    [_resolveTexRefs addObject:srcTex];
-    [_resolveTexRefs addObject:resTex];
-    NVMTLResolveOp op {};
-    op.srcTex = srcTex;
-    op.srcLevel = _depthAttachLevel;
-    op.srcSlice = _depthAttachSlice;
-    op.dstTex = resTex;
-    op.dstLevel = static_cast<uint32_t>(level + resTex.parentRelativeLevel);
-    op.dstSlice = static_cast<uint32_t>(slice + resTex.parentRelativeSlice);
-    op.sliceCount = _rpLayerCount ? _rpLayerCount : 1u;
-    op.isDepth = true;
-    op.yInvert = yInvert ? true : false;
-    op.depthFilter = _depthResolveFilter;
-    _resolveOps.push_back(op);
+    if (auto *changes = [self resolveChanges])
+        changes->depth =
+            NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
 - (void)setDepthResolveTexture:(nullable id<MTLTexture>)texture
@@ -2998,11 +2804,9 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                       depthPlane:(NSUInteger)depthPlane
                            level:(NSUInteger)level
                          yInvert:(BOOL)yInvert {
-    (void)texture;
-    (void)slice;
-    (void)depthPlane;
-    (void)level;
-    (void)yInvert;
+    if (auto *changes = [self resolveChanges])
+        changes->stencil =
+            NVMTLRenderPass::ResolveTarget {texture, level, slice, depthPlane, yInvert != NO, texture == nil};
 }
 
 - (void)setStencilResolveTexture:(nullable id<MTLTexture>)texture
@@ -3141,13 +2945,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
              instanceCount:(NSUInteger)instanceCount
               baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints;
-    (void)patchStart;
-    (void)patchCount;
-    (void)patchIndexBufferOffset;
-    (void)instanceCount;
-    (void)baseInstance;
-    [_cmdBuf trackResource:patchIndexBuffer access:kNVMTLResAccessRead];
+    if (patchCount && instanceCount)
+        [self markEncodingError];
 }
 
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
@@ -3155,11 +2954,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
             indirectBuffer:(id<MTLBuffer>)indirectBuffer
       indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    (void)numberOfPatchControlPoints;
-    (void)patchIndexBufferOffset;
-    (void)indirectBufferOffset;
-    [_cmdBuf trackResource:patchIndexBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:indirectBuffer access:kNVMTLResAccessRead];
+    [self markEncodingError];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
@@ -3171,15 +2966,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                     instanceCount:(NSUInteger)instanceCount
                      baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints;
-    (void)patchStart;
-    (void)patchCount;
-    (void)patchIndexBufferOffset;
-    (void)controlPointIndexBufferOffset;
-    (void)instanceCount;
-    (void)baseInstance;
-    [_cmdBuf trackResource:patchIndexBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:controlPointIndexBuffer access:kNVMTLResAccessRead];
+    if (patchCount && instanceCount)
+        [self markEncodingError];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
@@ -3189,13 +2977,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                    indirectBuffer:(id<MTLBuffer>)indirectBuffer
              indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    (void)numberOfPatchControlPoints;
-    (void)patchIndexBufferOffset;
-    (void)controlPointIndexBufferOffset;
-    (void)indirectBufferOffset;
-    [_cmdBuf trackResource:patchIndexBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:controlPointIndexBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:indirectBuffer access:kNVMTLResAccessRead];
+    [self markEncodingError];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
@@ -3221,47 +3003,88 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             directLength:(NSUInteger)directLength
           indirectBuffer:(nullable id<MTLBuffer>)indirectRangeBuffer
     indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (!indirectCommandBuffer || ![indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
+    if (!indirectRangeBuffer && directLength == 0u)
+        return;
+    [self invalidateZcull];
+    if (![indirectCommandBuffer isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
+        [self markEncodingError];
         return;
     }
     NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(indirectCommandBuffer);
-    [self trackRes:icb access:kNVMTLResAccessRead];
-    if (indirectRangeBuffer) {
-        [self trackRes:indirectRangeBuffer access:kNVMTLResAccessRead];
-    }
-
     const NSUInteger maxCmds = icb.maxCommandCount;
-    if (maxCmds == 0u || icb.backingGpuVa == 0u) {
+    const NSUInteger maxRange = indirectRangeBuffer ? maxCmds : directLength;
+    const BOOL inheritPipe = icb.icbDescriptor.inheritPipelineState;
+    const BOOL inheritBufs = icb.icbDescriptor.inheritBuffers;
+    const uint32_t slotPushDwords = inheritPipe ? NV_ICB_RENDER_PUSH_INHERIT_DW : NV_ICB_RENDER_PUSH_SWITCH_DW;
+    const uint64_t rangeVa = indirectRangeBuffer ? resolveBufferGpuVa(indirectRangeBuffer, indirectBufferOffset) : 0;
+    if (!icb.backingGpuVa ||
+        !maxRange ||
+        maxCmds > UINT32_MAX ||
+        directLocation > maxCmds ||
+        maxRange > maxCmds - directLocation ||
+        maxRange > UINT32_MAX / slotPushDwords ||
+        (indirectRangeBuffer && (!rangeVa || !validIndirectRange(indirectRangeBuffer,
+                                                                 indirectBufferOffset,
+                                                                 sizeof(MTLIndirectCommandBufferExecutionRange))))) {
+        [self markEncodingError];
         return;
     }
-    NSUInteger maxRange = indirectRangeBuffer ? maxCmds : directLength;
-    if (!indirectRangeBuffer && directLocation >= maxCmds) {
+    NVMTLRenderPipelineState *icbPipe = inheritPipe ? _pipeline : nil;
+    if (inheritPipe && !inheritBufs)
+        icbPipe = [_pipeline icbNoHwCbufPipeline];
+    uint64_t requiredPipeline = 0;
+    if ((inheritPipe && !icbPipe) ||
+        !resolveIcbPipeline(icbPipe, inheritBufs, {&_vsTableOwners, &_fsTableOwners}, requiredPipeline)) {
+        [self markEncodingError];
         return;
     }
-    if (!indirectRangeBuffer && directLocation + maxRange > maxCmds) {
-        maxRange = maxCmds - directLocation;
-    }
-    if (maxRange == 0u) {
-        return;
-    }
-
     const NVAirShaderResult *prepRes = [_nvDevice builtinIcbRenderPrepResult];
     NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_RENDER_PREP_CS];
-    if (!prepRes || !prepSlice.valid) {
+    if (!prepRes ||
+        !prepSlice.valid ||
+        !prepSlice.gpuVa ||
+        !prepSlice.backingBuffer ||
+        (inheritPipe && (icbPipe.isMeshPipeline ||
+                         ![self matchesRenderPass:icbPipe.hwPipeline] ||
+                         (!inheritBufs && (icbPipe.vsHwCbufs->num_cbufs || icbPipe.fsHwCbufs->num_cbufs))))) {
+        [self markEncodingError];
         return;
     }
+    [self trackRes:icb access:kNVMTLResAccessRead];
+    if (indirectRangeBuffer)
+        [self trackRes:indirectRangeBuffer access:kNVMTLResAccessRead];
     [self trackRes:prepSlice.backingBuffer access:kNVMTLResAccessRead];
-    for (NVMTLBuffer *s in [_nvDevice persistentTemplateSlabs]) {
-        [self trackRes:s access:kNVMTLResAccessRead];
-    }
-    for (NVMTLBuffer *s in [_nvDevice shaderSlabsSnapshot]) {
-        [self trackRes:s access:kNVMTLResAccessRead];
+    if (inheritPipe) {
+        if (!icbPipe.icbTemplateBacking) {
+            [self markEncodingError];
+            return;
+        }
+        [self trackRes:icbPipe.icbTemplateBacking access:kNVMTLResAccessRead];
     }
 
-    NVMTLPushBuf *pb = [self pushBufEnsureDwords:256u];
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:kRenderPushDwords];
+    if (!pb || !pb->base || pb->overflowed) {
+        [self markEncodingError];
+        return;
+    }
+    if (inheritPipe && _emittedHwPipe != icbPipe.hwPipeline) {
+        [self trackRes:icbPipe.vertexShaderBuffer access:kNVMTLResAccessRead];
+        [self trackRes:icbPipe.fragmentShaderBuffer access:kNVMTLResAccessRead];
+        NVMTLRenderPipelineHW pipe = *icbPipe.hwPipeline;
+        pipe.opengl_mode |= _hw3d.pass_opengl_mode;
+        if (!nvmtl_emit_render_pipeline(_nvDevice.hwInfo, pb, &pipe)) {
+            [self markEncodingError];
+            return;
+        }
+        _emittedHwPipe = icbPipe.hwPipeline;
+        _vsStreamDirtyMask = kAllVertexStreams;
+    }
     [self syncCanonicalRasterState];
     if (_rasterDirty) {
-        nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster);
+        if (!nvmtl_emit_raster_state(_nvDevice.hwInfo, pb, &_hw3d.raster)) {
+            [self markEncodingError];
+            return;
+        }
         _rasterDirty = false;
         if (!_hw3d.pipeline_is_mesh) {
             _hw3d.hw_prim_restart_disabled_by_mesh = false;
@@ -3279,11 +3102,14 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             dshw.front.write_mask = 0u;
             dshw.back.write_mask = 0u;
         }
-        nvmtl_emit_depth_stencil_state(
-            _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil);
+        if (!nvmtl_emit_depth_stencil_state(
+                _nvDevice.hwInfo, pb, &dshw, _frontStencilRef, _backStencilRef, _hasDepth, _hasStencil)) {
+            [self markEncodingError];
+            return;
+        }
         _dsDirty = false;
     }
-    if (_vsStreamDirtyMask != 0u && _pipeline) {
+    if (_vsStreamDirtyMask != 0u && inheritPipe) {
         const NVMTLRenderPipelineHW *hwPipe = _pipeline.hwPipeline;
         for (uint32_t i = 0u; i < NVMTL_MAX_VERTEX_STREAMS; ++i) {
             if ((_vsStreamDirtyMask & (1u << i)) == 0u) {
@@ -3292,80 +3118,74 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
             const NVMTLVertexStreamLayoutHW &sl = hwPipe->vertex_streams[i];
             if (sl.enabled) {
                 const bool bound = (_vsBufBaseVa[i] != 0u || _vsCbuf.buffer_sizes[i] != 0u);
-                nvmtl_emit_vertex_buffer(_nvDevice.hwInfo,
-                                         pb,
-                                         i,
-                                         bound ? _vsCbuf.buffers[i] : 0ull,
-                                         bound ? _vsCbuf.buffer_sizes[i] : 0u,
-                                         sl.stride,
-                                         sl.per_instance,
-                                         sl.divisor);
+                if (!nvmtl_emit_vertex_buffer(_nvDevice.hwInfo,
+                                              pb,
+                                              i,
+                                              bound ? _vsCbuf.buffers[i] : 0ull,
+                                              bound ? _vsCbuf.buffer_sizes[i] : 0u,
+                                              sl.stride,
+                                              sl.per_instance,
+                                              sl.divisor)) {
+                    [self markEncodingError];
+                    return;
+                }
             }
         }
         _vsStreamDirtyMask = 0u;
     }
 
-    const BOOL inheritPipe = icb.icbDescriptor.inheritPipelineState;
-    const BOOL inheritBufs = icb.icbDescriptor.inheritBuffers;
-    BOOL switchedToNoHwCbufPipe = NO;
-    NVMTLRenderPipelineState *icbPipe = _pipeline;
-    if (inheritPipe && _pipeline) {
-        const BOOL hasHwCbufs = (_pipeline.vsHwCbufs->num_cbufs > 0u || _pipeline.fsHwCbufs->num_cbufs > 0u);
-        if (hasHwCbufs) {
-            if (!inheritBufs) {
-                icbPipe = [_pipeline icbNoHwCbufPipeline];
-                if (icbPipe && icbPipe != _pipeline) {
-                    [self trackRes:icbPipe.vertexShaderBuffer access:kNVMTLResAccessRead];
-                    [self trackRes:icbPipe.fragmentShaderBuffer access:kNVMTLResAccessRead];
-                    nvmtl_emit_render_pipeline(_nvDevice.hwInfo, [self pushBufEnsureDwords:512u], icbPipe.hwPipeline);
-                    switchedToNoHwCbufPipe = YES;
-                }
-            } else {
-                NVMTLPushBuf *cbPb = [self pushBufEnsureDwords:256u];
-                [self bindStageHwCbufs:_pipeline.vsHwCbufs
-                          fromRootCbuf:&_vsCbuf
-                             stageMask:NVMTL_STAGE_BIT_VERTEX
-                               pushBuf:cbPb];
-                [self bindStageHwCbufs:_pipeline.fsHwCbufs
-                          fromRootCbuf:&_fsCbuf
-                             stageMask:NVMTL_STAGE_BIT_FRAGMENT
-                               pushBuf:cbPb];
-            }
-        }
+    if (inheritPipe &&
+        inheritBufs &&
+        (![self bindStageHwCbufs:icbPipe.vsHwCbufs fromRootCbuf:&_vsCbuf stageMask:NVMTL_STAGE_BIT_VERTEX pushBuf:pb] ||
+         ![self bindStageHwCbufs:icbPipe.fsHwCbufs
+                    fromRootCbuf:&_fsCbuf
+                       stageMask:NVMTL_STAGE_BIT_FRAGMENT
+                         pushBuf:pb])) {
+        [self markEncodingError];
+        return;
     }
-    const uint32_t slotPushDwords = inheritPipe ? NV_ICB_RENDER_PUSH_INHERIT_DW : NV_ICB_RENDER_PUSH_SWITCH_DW;
     const size_t totalPushDwords = static_cast<size_t>(maxRange) * slotPushDwords;
     const size_t totalPushBytes = totalPushDwords * sizeof(uint32_t);
     const size_t totalCbufBytes = static_cast<size_t>(maxRange) * NV_ROOT_CBUF_TOTAL_SIZE;
 
-    NVMTLGpuSlabAlloc defVsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    NVMTLGpuSlabAlloc defFsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    NVMTLGpuSlabAlloc outPushSlab = [self allocTempBytes:totalPushBytes align:256u];
-    NVMTLGpuSlabAlloc outVsPool = [self allocTempBytes:totalCbufBytes align:256u];
-    NVMTLGpuSlabAlloc outFsPool = [self allocTempBytes:totalCbufBytes align:256u];
-    NVMTLGpuSlabAlloc paramsSlab = [self allocTempBytes:sizeof(NVAirIcbRenderPrepParams) align:256u];
-    NVMTLGpuSlabAlloc prepCbSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
+    NVMTLGpuSlabAlloc defVsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc defFsSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outPushSlab = [self allocTempBytes:totalPushBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outVsPool = [self allocTempBytes:totalCbufBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outFsPool = [self allocTempBytes:totalCbufBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc paramsSlab = [self allocTempBytes:sizeof(NVAirIcbRenderPrepParams) align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc prepCbSlab = [self allocTempBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
     uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    NVMTLGpuSlabAlloc prepQmdSlab = [self allocTempBytes:qmdBytes align:256u];
-    if (!defVsSlab.valid ||
-        !defFsSlab.valid ||
-        !outPushSlab.valid ||
-        !outVsPool.valid ||
-        !outFsPool.valid ||
-        !paramsSlab.valid ||
-        !prepCbSlab.valid ||
-        !prepQmdSlab.valid) {
+    NVMTLGpuSlabAlloc prepQmdSlab = [self allocTempBytes:qmdBytes align:kNVMTLSlabAlignment];
+    auto ready = [](const NVMTLGpuSlabAlloc &slab, size_t size) {
+        return slab.valid && slab.cpuPtr && slab.gpuVa && slab.size >= size;
+    };
+    if (!ready(defVsSlab, NV_ROOT_CBUF_TOTAL_SIZE) ||
+        !ready(defFsSlab, NV_ROOT_CBUF_TOTAL_SIZE) ||
+        !ready(outPushSlab, totalPushBytes) ||
+        !ready(outVsPool, totalCbufBytes) ||
+        !ready(outFsPool, totalCbufBytes) ||
+        !ready(paramsSlab, sizeof(NVAirIcbRenderPrepParams)) ||
+        !ready(prepCbSlab, NV_ROOT_CBUF_TOTAL_SIZE) ||
+        !ready(prepQmdSlab, qmdBytes) ||
+        !qmdBytes ||
+        (prepQmdSlab.gpuVa & kNVMTLSlabMask)) {
+        [self markEncodingError];
         return;
     }
-
     memcpy(defVsSlab.cpuPtr, &_vsCbuf, sizeof(_vsCbuf));
     memcpy(defFsSlab.cpuPtr, &_fsCbuf, sizeof(_fsCbuf));
 
     NVAirIcbRenderPrepParams params {};
+    params.sample_count = _sampleCount;
+    params.formats = _formats;
     params.icb_va = icb.backingGpuVa;
-    params.indirect_range_va =
-        indirectRangeBuffer ? resolveBufferGpuVa(indirectRangeBuffer, indirectBufferOffset) : 0ull;
-    params.default_pipe_va = icbPipe ? icbPipe.icbTemplateGpuVa : 0ull;
+    params.indirect_range_va = rangeVa;
+    params.default_pipe_va = requiredPipeline;
+    if (inheritPipe) {
+        params.admitted_templates_va = paramsSlab.gpuVa + offsetof(NVAirIcbRenderPrepParams, default_pipe_va);
+        params.admitted_template_count = 1;
+    }
     params.default_vs_cbuf_va = defVsSlab.gpuVa;
     params.default_fs_cbuf_va = defFsSlab.gpuVa;
     params.out_push_va = outPushSlab.gpuVa;
@@ -3375,22 +3195,37 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     params.range_len = static_cast<uint32_t>(directLength);
     params.max_range = static_cast<uint32_t>(maxRange);
     params.max_icb_cmds = static_cast<uint32_t>(maxCmds);
-    params.flags = (inheritPipe ? 1u : 0u) | (inheritBufs ? 2u : 0u);
+    params.flags =
+        (inheritPipe ? NV_ICB_RENDER_INHERIT_PIPELINE : 0u) | (inheritBufs ? NV_ICB_RENDER_INHERIT_BUFFERS : 0u);
+    if (_hw3d.prim_restart_override)
+        params.flags |= NV_ICB_RENDER_RESTART_OVERRIDE;
     params.slot_push_dwords = slotPushDwords;
     nvmtl_icb_fill_render_hw_words(_nvDevice.hwInfo, &params);
     memcpy(paramsSlab.cpuPtr, &params, sizeof(params));
+    if (!inheritPipe) {
+        auto *demand = static_cast<NVAirIcbRenderPrepParams *>(paramsSlab.cpuPtr);
+        if (!_isDetached) {
+            [_cmdBuf recordRenderTemplateDemand:demand];
+        } else if (!appendCommandRecord(_detTemplateDemand, demand)) {
+            _detOverflowError = YES;
+            return;
+        }
+    }
 
     NVMTLRootCbuf prepCb {};
+    nvmtl_icb_render_draw_state(prepCb.base_draw);
+    prepCb.base_draw[2] = _hw3d.primitive_restart_enabled;
+    prepCb.base_draw[3] = _hw3d.prim_restart_override_index;
     prepCb.buffers[0] = paramsSlab.gpuVa;
     prepCb.buffer_sizes[0] = sizeof(params);
-    const uint32_t groupsX = static_cast<uint32_t>((maxRange + 31u) / 32u);
+    const uint32_t groupsX = static_cast<uint32_t>((maxRange + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE);
     prepCb.grid_groups[0] = groupsX;
     prepCb.grid_groups[1] = 1u;
     prepCb.grid_groups[2] = 1u;
-    prepCb.grid_threads[0] = groupsX * 32u;
+    prepCb.grid_threads[0] = groupsX * NVAIR_WARP_SIZE;
     prepCb.grid_threads[1] = 1u;
     prepCb.grid_threads[2] = 1u;
-    prepCb.tg_threads[0] = 32u;
+    prepCb.tg_threads[0] = NVAIR_WARP_SIZE;
     prepCb.tg_threads[1] = 1u;
     prepCb.tg_threads[2] = 1u;
     memcpy(prepCbSlab.cpuPtr, &prepCb, sizeof(prepCb));
@@ -3401,7 +3236,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     prepQd.grid_size[0] = groupsX;
     prepQd.grid_size[1] = 1u;
     prepQd.grid_size[2] = 1u;
-    prepQd.local_size[0] = 32u;
+    prepQd.local_size[0] = NVAIR_WARP_SIZE;
     prepQd.local_size[1] = 1u;
     prepQd.local_size[2] = 1u;
     prepQd.num_cbufs = 1u;
@@ -3409,6 +3244,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     prepQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
     prepQd.cbufs[0].addr = prepCbSlab.gpuVa;
     if (nvair_fill_qmd(_nvDevice.airCompiler, prepRes, &prepQd, prepQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
+        [self markEncodingError];
         return;
     }
 
@@ -3418,24 +3254,31 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
         reqSlm = icb.maxSlmBytesPerLane;
     if (icb.maxCrsBytesPerWarp > reqCrs)
         reqCrs = icb.maxCrsBytesPerWarp;
-    if (inheritPipe && _pipeline) {
-        if (_pipeline.maxSlmBytesPerLane > reqSlm)
-            reqSlm = _pipeline.maxSlmBytesPerLane;
-        if (_pipeline.maxCrsBytesPerWarp > reqCrs)
-            reqCrs = _pipeline.maxCrsBytesPerWarp;
+    [self requireSlm:std::max(reqSlm, icbPipe.maxSlmBytesPerLane) crs:std::max(reqCrs, icbPipe.maxCrsBytesPerWarp)];
+    pb = [self pushBufEnsureDwords:64u];
+    if (!pb ||
+        pb->overflowed ||
+        !nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+        !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb) ||
+        pb->overflowed) {
+        [self markEncodingError];
+        return;
     }
-    [self requireSlm:reqSlm crs:reqCrs];
-    pb = [self pushBufEnsureDwords:40u];
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
-    nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb);
-    [self appendIndirectPush:outPushSlab.gpuVa dwords:static_cast<uint32_t>(totalPushDwords) syncWait:YES];
-
+    // Keep each generated packet inside one indirect GPFIFO entry.
+    const uint32_t chunkSlots = kMaxChunkDw / slotPushDwords;
+    for (uint32_t offset = 0; offset < maxRange; offset += chunkSlots) {
+        const uint32_t slots = std::min(chunkSlots, static_cast<uint32_t>(maxRange) - offset);
+        [self appendIndirectPush:outPushSlab.gpuVa + uint64_t(offset) * slotPushDwords * 4u
+                          dwords:slots * slotPushDwords
+                        syncWait:offset == 0];
+    }
     _vsCbufDirty = true;
     _fsCbufDirty = true;
-    if (!inheritPipe || switchedToNoHwCbufPipe) {
+    _rasterDirty = true;
+    if (!inheritPipe)
         _emittedHwPipe = nullptr;
-        _vsStreamDirtyMask = 0x7fffffffu;
-    }
+    if (!inheritPipe || !inheritBufs)
+        _vsStreamDirtyMask = kAllVertexStreams;
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -3513,13 +3356,11 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
                              count:(NSUInteger)count
                        afterStages:(MTLRenderStages)after
                       beforeStages:(MTLRenderStages)before {
-    if (resources) {
-        for (NSUInteger i = 0u; i < count; ++i) {
-            [self trackRes:resources[i]];
-        }
-    }
-    nvmtl_emit_render_stage_barrier(
-        _nvDevice.hwInfo, [self pushBufEnsureDwords:16u], toHwRenderStageMask(after), toHwRenderStageMask(before));
+    (void)resources;
+    (void)count;
+    [self memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers
+                     afterStages:after
+                    beforeStages:before];
 }
 
 - (void)textureBarrier {
@@ -3528,62 +3369,67 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
+    if (_detachedEnded || _detOverflowError)
+        return;
     NVMTLPushBuf *pb = [self pushBufEnsureDwords:32u];
     const uint32_t hwStages = toHwRenderStageMask(stages);
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:toFenceRenderStages(stages)];
-        if (nvFence.semGpuVa != 0u) {
-            if (nvFence.semBackingBuffer) {
-                [self trackRes:nvFence.semBackingBuffer access:kNVMTLResAccessWrite];
-            }
-            nvmtl_emit_fence_release(
-                _nvDevice.hwInfo, pb, NVMTL_FENCE_ENGINE_GRAPHICS, hwStages, nvFence.semGpuVa, sigVal);
-        }
-    }
-    nvmtl_emit_render_stage_barrier(_nvDevice.hwInfo, pb, hwStages, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT);
+    if (!emitFencePacket(_cmdBuf,
+                         _nvDevice.hwInfo,
+                         pb,
+                         fence,
+                         NVMTL_FENCE_ENGINE_GRAPHICS,
+                         toFenceRenderStages(stages),
+                         hwStages,
+                         _isDetached ? &_detachedFenceOps : nullptr) ||
+        !nvmtl_emit_render_stage_barrier(
+            _nvDevice.hwInfo, pb, hwStages, NVMTL_STAGE_BIT_VERTEX | NVMTL_STAGE_BIT_FRAGMENT))
+        [self markEncodingError];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
-    emitStageScopedFenceWait(_cmdBuf,
-                             _nvDevice.hwInfo,
-                             [self pushBufEnsureDwords:32u],
-                             fence,
-                             NVMTL_FENCE_ENGINE_GRAPHICS,
-                             toFenceRenderStages(stages));
+    if (_detachedEnded || _detOverflowError)
+        return;
+    NVMTLPushBuf *pb = [self pushBufEnsureDwords:32u];
+    if (!emitFencePacket(_cmdBuf,
+                         _nvDevice.hwInfo,
+                         pb,
+                         fence,
+                         NVMTL_FENCE_ENGINE_GRAPHICS,
+                         0u,
+                         0u,
+                         _isDetached ? &_detachedFenceOps : nullptr) ||
+        !nvmtl_emit_barrier(_nvDevice.hwInfo, pb))
+        [self markEncodingError];
 }
 
 - (void)endEncoding {
     [self flushActiveVisibilityQuery];
+    _vsTableOwners.clear();
+    _fsTableOwners.clear();
+    _objTableOwners.clear();
+    _meshTableOwners.clear();
     if (_isDetached) {
         if (!_detachedEnded) {
             [self flushDetachedPushWithSync:NO];
+            __builtin_ia32_sfence();
+            std::atomic_thread_fence(std::memory_order_release);
             _detachedEnded = YES;
         }
         _pipeline = nil;
         _depthStencil = nil;
         return;
     }
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_3d(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
+    if (_pass && _resolveChanges) {
+        _resolveChanges->apply(*_pass);
+        _resolveChanges.reset();
     }
-    _endSampleOps.clear();
-    if (!_resolveOps.empty()) {
-        executeResolveOps(_nvDevice, _cmdBuf, _resolveOps, _colorStoreActions, _depthStoreAction);
-        _resolveOps.clear();
-    }
+    if (_pass && !finishRenderPass(_nvDevice, _cmdBuf, *_pass))
+        [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
-    for (uint32_t i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        _colorAttachTex[i] = nil;
-    }
-    _depthAttachTex = nil;
+    _pass.reset();
     _pipeline = nil;
     _depthStencil = nil;
-    [_resolveTexRefs removeAllObjects];
-    _resolveTexRefs = nil;
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
     _cmdBuf = nil;
 }
 
@@ -3594,22 +3440,7 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     NVMTLDevice *_nvDevice;
     std::mutex _lock;
     NSMutableArray<NVMTLRenderCommandEncoder *> *_subEncoders;
-    uint32_t _renderWidth;
-    uint32_t _renderHeight;
-    BOOL _hasDepth;
-    BOOL _hasStencil;
-    BOOL _hasCustomSampleLocs;
-    uint32_t _customSampleLocs[4];
-    bool _passOpenGLMode;
-    bool _passPointCoordYFlip;
-    id<MTLBuffer> _visBuffer;
-    MTLStoreAction _colorStoreActions[NVMTL_MAX_COLOR_TARGETS];
-    MTLStoreAction _depthStoreAction;
-    MTLStoreAction _stencilStoreAction;
-    NSMutableArray *_resolveTexRefs;
-    std::vector<NVMTLResolveOp> _resolveOps;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    std::unique_ptr<NVMTLRenderPass> _pass;
 }
 
 - (id)device {
@@ -3618,7 +3449,8 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
                           renderPassDescriptor:(MTLRenderPassDescriptor *)descriptor {
-    if (!commandBuffer || !descriptor) {
+    auto pass = NVMTLRenderPass::prepare(commandBuffer, descriptor);
+    if (!pass) {
         return nil;
     }
     self = [super initWithCommandBuffer:commandBuffer renderPassDescriptor:descriptor];
@@ -3629,70 +3461,45 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
     _cmdBuf = commandBuffer;
     _nvDevice = commandBuffer.nvDevice;
     _subEncoders = [[NSMutableArray alloc] initWithCapacity:4];
-    _visBuffer = descriptor.visibilityResultBuffer;
-
-    NVMTLRenderPassDesc rp {};
-    NSMutableArray *resolveRefs = nil;
-    NSMutableArray *sampleRefs = nil;
-    prepareRenderPassOnCommandBuffer(_nvDevice,
-                                     _cmdBuf,
-                                     descriptor,
-                                     &rp,
-                                     _colorStoreActions,
-                                     &_depthStoreAction,
-                                     &_stencilStoreAction,
-                                     &resolveRefs,
-                                     &_resolveOps,
-                                     &sampleRefs,
-                                     &_endSampleOps);
-    _resolveTexRefs = resolveRefs;
-    _sampleBufRefs = sampleRefs;
-    _renderWidth = rp.render_width;
-    _renderHeight = rp.render_height;
-    _hasDepth = rp.depth_stencil.has_depth ? YES : NO;
-    _hasStencil = rp.depth_stencil.has_stencil ? YES : NO;
-    packCustomSamplePositions(rp, &_hasCustomSampleLocs, _customSampleLocs);
-    readRenderPassOpenGLFlags(descriptor, &_passOpenGLMode, &_passPointCoordYFlip);
-    // Flush render pass setup so sub-encoder GPFIFO chunks follow it in order.
-    [_cmdBuf flushPushBufferToGpfifoWithSync:NO];
+    if (!pass->begin(_cmdBuf, true)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
+        return nil;
+    }
+    _pass = std::move(pass);
     return self;
 }
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoder {
-    NVMTLRenderCommandEncoder *sub =
-        [[NVMTLRenderCommandEncoder alloc] initDetachedWithDevice:_nvDevice
-                                                      renderWidth:_renderWidth
-                                                     renderHeight:_renderHeight
-                                                         hasDepth:_hasDepth
-                                                       hasStencil:_hasStencil
-                                                 visibilityBuffer:_visBuffer
-                                                       openGLMode:_passOpenGLMode ? YES : NO
-                                                  pointCoordYFlip:_passPointCoordYFlip ? YES : NO
-                                              hasCustomSampleLocs:_hasCustomSampleLocs
-                                                 customSampleLocs:_customSampleLocs];
+    std::lock_guard<std::mutex> guard(_lock);
+    if (!_pass || ![_cmdBuf canCreateEncoder])
+        return nil;
+    NVMTLRenderCommandEncoder *sub = [[NVMTLRenderCommandEncoder alloc] initDetachedWithDevice:_nvDevice pass:*_pass];
     if (!sub) {
+        [_cmdBuf markPushBufferError];
         return nil;
     }
-    std::lock_guard<std::mutex> guard(_lock);
     [_subEncoders addObject:sub];
     return static_cast<id<MTLRenderCommandEncoder>>(sub);
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
     std::lock_guard<std::mutex> guard(_lock);
-    if (colorAttachmentIndex < NVMTL_MAX_COLOR_TARGETS) {
-        _colorStoreActions[colorAttachmentIndex] = storeAction;
+    if (_pass && colorAttachmentIndex < NVMTL_MAX_COLOR_TARGETS) {
+        _pass->color[colorAttachmentIndex].store = storeAction;
     }
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
     std::lock_guard<std::mutex> guard(_lock);
-    _depthStoreAction = storeAction;
+    if (_pass)
+        _pass->depth.store = storeAction;
 }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
     std::lock_guard<std::mutex> guard(_lock);
-    _stencilStoreAction = storeAction;
+    if (_pass)
+        _pass->stencil.store = storeAction;
 }
 
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
@@ -3710,93 +3517,29 @@ static NVMTLCbufBinding resolveHwCbuf(NVMTLDevice *dev,
 
 - (void)endEncoding {
     NSMutableArray<NVMTLRenderCommandEncoder *> *subs = nil;
+    std::unique_ptr<NVMTLRenderPass> pass;
     {
         std::lock_guard<std::mutex> guard(_lock);
+        if (!_pass)
+            return;
+        pass = std::move(_pass);
         subs = _subEncoders;
         _subEncoders = nil;
     }
+    // Fold child resolve changes in creation order, independent of thread completion.
     for (NVMTLRenderCommandEncoder *sub in subs) {
-        [sub mergeIntoCommandBuffer:_cmdBuf];
+        [sub mergeIntoCommandBuffer:_cmdBuf pass:*pass];
     }
     [subs removeAllObjects];
     subs = nil;
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_3d(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-    }
-    _endSampleOps.clear();
-    if (!_resolveOps.empty()) {
-        executeResolveOps(_nvDevice, _cmdBuf, _resolveOps, _colorStoreActions, _depthStoreAction);
-        _resolveOps.clear();
-    }
+    if (!finishRenderPass(_nvDevice, _cmdBuf, *pass))
+        [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
-    _visBuffer = nil;
-    [_resolveTexRefs removeAllObjects];
-    _resolveTexRefs = nil;
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
     _cmdBuf = nil;
 }
 
 @end
-
-struct NVMTLDispatchPlan {
-    struct Axis {
-        uint32_t grid;
-        uint32_t nominal;
-        uint32_t groups;
-        uint32_t tail;
-        uint32_t limit;
-        uint32_t runs;
-
-        void configure(NSUInteger extent, NSUInteger stride, NSUInteger count, uint32_t maxGroups) {
-            grid = static_cast<uint32_t>(extent);
-            nominal = static_cast<uint32_t>(stride);
-            groups = static_cast<uint32_t>(count);
-            const uint32_t last = grid - (groups - 1u) * nominal;
-            tail = last < nominal ? last : 0u;
-            limit = maxGroups;
-            const uint32_t full = groups - (tail != 0u);
-            runs = (full > limit ? 1u + (full - 1u) / limit : (full != 0u)) + (tail != 0u);
-        }
-    };
-
-    Axis axes[3];
-    size_t count;
-    bool partial;
-
-    NVMTLDispatchPlan(MTLSize grid, MTLSize threads, MTLSize groups) {
-        // Only height and depth are restricted to 16-bit group counts in a QMD.
-        axes[0].configure(grid.width, threads.width, groups.width, UINT32_MAX);
-        axes[1].configure(grid.height, threads.height, groups.height, UINT16_MAX);
-        axes[2].configure(grid.depth, threads.depth, groups.depth, UINT16_MAX);
-        count = static_cast<size_t>(axes[0].runs) * axes[1].runs * axes[2].runs;
-        partial = axes[0].tail || axes[1].tail || axes[2].tail;
-    }
-
-    bool needsOrigin() const { return partial || count > 1u; }
-
-    void select(size_t index, NVMTLRootCbuf &root, NVAirQmdDesc &qd) const {
-        for (unsigned i = 0; i < 3; ++i) {
-            const Axis &axis = axes[i];
-            uint32_t run = 0u;
-            if (axis.runs > 1u) {
-                run = static_cast<uint32_t>(index % axis.runs);
-                index /= axis.runs;
-            }
-            const bool last = axis.tail && run == axis.runs - 1u;
-            const uint32_t origin = last ? axis.groups - 1u : run * axis.limit;
-            const uint32_t full = axis.groups - (axis.tail != 0u);
-            root.grid_threads[i] = axis.grid;
-            root.grid_groups[i] = axis.groups;
-            root.dispatch_tg[i] = axis.nominal;
-            root.group_origin[i] = origin;
-            root.tg_threads[i] = last ? axis.tail : axis.nominal;
-            qd.grid_size[i] = last ? 1u : std::min(full - origin, axis.limit);
-            qd.local_size[i] = static_cast<uint16_t>(root.tg_threads[i]);
-        }
-    }
-};
 
 static void combineThreadgroups(MTLSize &groups,
                                 MTLSize &threads,
@@ -3873,10 +3616,6 @@ static void combineThreadgroups(MTLSize &groups,
     }
 }
 
-static bool validIndirectRange(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger size) {
-    return (offset & 3u) == 0u && offset <= buffer.length && size <= buffer.length - offset;
-}
-
 static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                                     NSUInteger threads,
                                     uint32_t mask,
@@ -3885,7 +3624,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                                     uint32_t &previousMask,
                                     NVMTLRootCbuf &root,
                                     uint32_t &bytes) {
-    if (threads == 0u || threads > 1024u || mask >> NV_ROOT_CBUF_MAX_TG_BUFFERS) {
+    if (threads == 0u || threads > NVAIR_MAX_WORKGROUP_THREADS || mask >> NV_ROOT_CBUF_MAX_TG_BUFFERS) {
         return false;
     }
     const uint64_t scratch = ((threads + 31u) & ~31ull) * res->smem_scratch_per_thread;
@@ -3914,6 +3653,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
     NVMTLComputePipelineState *_pipeline;
+    NVMTLFunctionTableOwners _csTableOwners;
     MTLDispatchType _dispatchType;
     NVMTLRootCbuf _cbuf;
     __strong id<MTLBuffer> _csBufObjs[NV_ROOT_CBUF_MAX_BUFFERS];
@@ -3932,23 +3672,22 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     bool _nullBufferBindsEnabled;
     uint32_t _tgOffsetMask;
     bool _invalidBindings;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    std::vector<NVMTLEncoderSample> _samples;
 }
 
 - (MTLDispatchType)dispatchType {
     return _dispatchType;
 }
 
-- (void)resetHazardTracking {
-    [_cmdBuf resetComputeHazardState];
-}
-
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
-                                  dispatchType:(MTLDispatchType)dispatchType {
+                                  dispatchType:(MTLDispatchType)dispatchType
+                                    descriptor:(nullable MTLComputePassDescriptor *)descriptor {
     if (!commandBuffer) {
         return nil;
     }
+    std::vector<NVMTLEncoderSample> samples;
+    if (!planEncoderSamples(commandBuffer, descriptor, samples))
+        return nil;
     self = [super initWithCommandBuffer:commandBuffer];
     if (!self) {
         return nil;
@@ -3968,39 +3707,13 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     memset(_csBufBaseVa, 0, sizeof(_csBufBaseVa));
     memset(_csBufLen, 0, sizeof(_csBufLen));
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
-    return self;
-}
-
-- (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
-                                    descriptor:(nullable MTLComputePassDescriptor *)descriptor {
-    MTLDispatchType dt = descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial;
-    self = [self initWithCommandBuffer:commandBuffer dispatchType:dt];
-    if (!self) {
+    _samples = std::move(samples);
+    if (![commandBuffer beginComputeEncodingWithDispatchType:dispatchType
+                                                      dwords:_samples.size() * kNVMTLTimestampDwords] ||
+        !emitEncoderSamples(_cmdBuf, _samples, true, nvmtl_emit_timestamp_compute)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
         return nil;
-    }
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLComputePassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
-        for (NSUInteger i = 0u; i < 4u; ++i) {
-            MTLComputePassSampleBufferAttachmentDescriptor *sa = sba[i];
-            if (!sa || !sa.sampleBuffer || ![sa.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
-                continue;
-            }
-            NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(sa.sampleBuffer);
-            [_cmdBuf trackResource:csb];
-            if (!_sampleBufRefs) {
-                _sampleBufRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [_sampleBufRefs addObject:csb];
-            if (sa.startOfEncoderSampleIndex != MTLCounterDontSample &&
-                sa.startOfEncoderSampleIndex < csb.sampleCount) {
-                uint64_t va = csb.backingGpuVa + static_cast<uint64_t>(sa.startOfEncoderSampleIndex) * 16ull;
-                nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-            }
-            if (sa.endOfEncoderSampleIndex != MTLCounterDontSample && sa.endOfEncoderSampleIndex < csb.sampleCount) {
-                NVMTLEndSampleOp op {csb, static_cast<uint32_t>(sa.endOfEncoderSampleIndex)};
-                _endSampleOps.push_back(op);
-            }
-        }
     }
     return self;
 }
@@ -4017,6 +3730,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
     }
+    _csTableOwners.erase(index);
     _csBufObjs[index] = buffer;
     if (buffer) {
         _boundBufMask |= (1u << index);
@@ -4031,11 +3745,15 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _cbuf.buffers[index] = va;
-    _cbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _cbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
 }
 
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    if (_csTableOwners.contains(index)) {
+        [_cmdBuf markComputePipelineError];
         return;
     }
     const uint64_t baseVa = _csBufBaseVa[index];
@@ -4043,7 +3761,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const uint64_t va = baseVa ? (baseVa + static_cast<uint64_t>(offset)) : _nvDevice.zeroPageGpuVa;
     const uint64_t len = (baseVa && totalLen > offset) ? (totalLen - offset) : 0u;
     _cbuf.buffers[index] = va;
-    _cbuf.buffer_sizes[index] = static_cast<uint32_t>(len > 0xffffffffull ? 0xffffffffu : len);
+    _cbuf.buffer_sizes[index] = static_cast<uint32_t>(len > UINT32_MAX ? UINT32_MAX : len);
 }
 
 - (void)setBuffers:(const id<MTLBuffer> _Nullable *_Nonnull)buffers
@@ -4056,20 +3774,24 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)setVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)visibleFunctionTable
                   atBufferIndex:(NSUInteger)bufferIndex {
-    id<MTLBuffer> backing =
-        (visibleFunctionTable && [visibleFunctionTable isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            ? static_cast<id<MTLBuffer>>(static_cast<NVMTLVisibleFunctionTable *>(visibleFunctionTable).backingBuffer)
-            : nil;
-    [self setBuffer:backing offset:0u atIndex:bufferIndex];
+    [self setVisibleFunctionTables:&visibleFunctionTable withBufferRange:NSMakeRange(bufferIndex, 1)];
 }
 
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> _Nullable *_Nonnull)visibleFunctionTables
                  withBufferRange:(NSRange)range {
-    if (!visibleFunctionTables) {
+    if (!validVisibleFunctionTables(_nvDevice, NVAIR_STAGE_COMPUTE, visibleFunctionTables, range)) {
+        [_cmdBuf markComputePipelineError];
         return;
     }
-    for (NSUInteger i = 0u; i < range.length; ++i) {
-        [self setVisibleFunctionTable:visibleFunctionTables[i] atBufferIndex:range.location + i];
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        auto *table = static_cast<NVMTLVisibleFunctionTable *>(visibleFunctionTables[i]);
+        [self setBuffer:static_cast<id<MTLBuffer>>(table.backingBuffer)
+                 offset:table ? kNVMTLFunctionTableOffset : 0
+                atIndex:range.location + i];
+        if (table && !recordTableOwner(_csTableOwners, range.location + i, table.pipeline)) {
+            [_cmdBuf markComputePipelineError];
+            return;
+        }
     }
 }
 
@@ -4086,38 +3808,40 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _boundBufMask &= ~(1u << index);
     _csBufBaseVa[index] = 0u;
     _csBufLen[index] = 0u;
-    const NSUInteger allocLen = (length + 255u) & ~static_cast<NSUInteger>(255u);
-    NVMTLGpuSlabAlloc slab = [_cmdBuf allocTransientBytes:allocLen align:256u];
+    const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
+    NVMTLGpuSlabAlloc slab = [_cmdBuf allocTransientBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr || !slab.gpuVa || slab.size < length) {
         _invalidBindings = true;
         [_cmdBuf markComputePipelineError];
         return;
     }
+    _csTableOwners.erase(index);
     memcpy(slab.cpuPtr, bytes, length);
     _cbuf.buffers[index] = slab.gpuVa;
     _cbuf.buffer_sizes[index] = static_cast<uint32_t>(length);
 }
 
-- (void)populateHwCbufsOnQmd:(NVAirQmdDesc *)qd forResult:(const NVAirShaderResult *)res pushBuf:(NVMTLPushBuf *)pb {
-    if (!qd || !res || res->reflection.num_hw_cbufs == 0u) {
-        return;
-    }
-    const uint32_t n = res->reflection.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : res->reflection.num_hw_cbufs;
+- (BOOL)populateHwCbufsOnQmd:(NVAirQmdDesc *)qd forResult:(const NVAirShaderResult *)res pushBuf:(NVMTLPushBuf *)pb {
+    const uint32_t n = res->reflection.num_hw_cbufs;
+    if (n > NV_MAX_HW_CBUFS || qd->num_cbufs > std::size(qd->cbufs) - n)
+        return NO;
     bool didCopy = false;
-    auto allocate = [&](uint32_t bytes) { return [_cmdBuf allocTransientBytes:bytes align:256u]; };
-    for (uint32_t k = 0u; k < n && qd->num_cbufs < 8u; ++k) {
+    auto allocate = [&](uint32_t bytes) { return [_cmdBuf allocTransientBytes:bytes align:kNVMTLSlabAlignment]; };
+    for (uint32_t k = 0u; k < n; ++k) {
         const uint32_t slot = res->reflection.hw_cbuf_slots[k];
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
-        const NVMTLCbufBinding binding = resolveHwCbuf(_nvDevice, pb, _cbuf, slot, req, allocate, didCopy);
-        const uint32_t dstIdx = qd->num_cbufs++;
-        qd->cbufs[dstIdx].index = 1u + k;
-        qd->cbufs[dstIdx].size = binding.size;
-        qd->cbufs[dstIdx].addr = binding.va;
+        if (slot >= NV_ROOT_CBUF_MAX_BUFFERS || req > NV_HW_CBUF_MAX_BYTES)
+            return NO;
+        const auto binding = resolveHwCbuf(_nvDevice, pb, _cbuf, slot, req, allocate, didCopy);
+        if (!binding.va || !binding.size)
+            return NO;
+        auto &dst = qd->cbufs[qd->num_cbufs++];
+        dst.index = 1u + k;
+        dst.size = binding.size;
+        dst.addr = binding.va;
     }
-    if (didCopy && pb) {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
-        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-    }
+    return !didCopy || (nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) &&
+                        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true));
 }
 
 - (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -4196,6 +3920,53 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _tgMemLengths[index] = length;
 }
 
+- (BOOL)hasDisjointBuffers:(const NVAirReflection &)reflection {
+    const uint32_t reads = reflection.disjoint_ro_buffer_mask;
+    const uint32_t writes = reflection.writable_buffer_mask;
+    if (!reads ||
+        !writes ||
+        (reads & writes) ||
+        ((reads | writes) >> NV_ROOT_CBUF_MAX_BUFFERS) ||
+        reflection.has_untracked_global_writes)
+        return NO;
+    constexpr uint64_t cacheLineBytes = 128;
+    constexpr uint64_t mask = cacheLineBytes - 1;
+    NVMTLVaRange writers[NV_ROOT_CBUF_MAX_BUFFERS];
+    unsigned count = 0;
+    for (uint32_t slots : {writes, reads}) {
+        while (slots) {
+            const unsigned slot = __builtin_ctz(slots);
+            slots &= slots - 1;
+            const uint64_t va = _cbuf.buffers[slot];
+            uint64_t len = _cbuf.buffer_sizes[slot];
+            if (!va || !len)
+                return NO;
+            if (id<MTLBuffer> buffer = _csBufObjs[slot]) {
+                // Imported storage can have distinct VAs for the same physical bytes.
+                if (![buffer isKindOfClass:[NVMTLBuffer class]] ||
+                    static_cast<NVMTLBuffer *>(buffer).hasExternalBacking)
+                    return NO;
+                const uint64_t base = _csBufBaseVa[slot];
+                if (!base || va < base || va - base >= _csBufLen[slot])
+                    return NO;
+                // The root table saturates lengths at UINT32_MAX.
+                len = _csBufLen[slot] - (va - base);
+            }
+            if (len > UINT64_MAX - va || va + len > UINT64_MAX - mask)
+                return NO;
+            const NVMTLVaRange range {va & ~mask, (va + len + mask) & ~mask};
+            if (writes & (1u << slot)) {
+                writers[count++] = range;
+            } else {
+                for (unsigned i = 0; i < count; ++i)
+                    if (range.start < writers[i].end && writers[i].start < range.end)
+                        return NO;
+            }
+        }
+    }
+    return YES;
+}
+
 - (void)dispatchGridGroups:(MTLSize)groups gridThreads:(MTLSize)gridThreads threadsPerGroup:(MTLSize)threadsPerGroup {
     if (_invalidBindings || !groups.width || !groups.height || !groups.depth) {
         return;
@@ -4204,6 +3975,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const uint32_t requested =
         nvair_workgroup_threads(threadsPerGroup.width, threadsPerGroup.height, threadsPerGroup.depth);
     if (!base ||
+        !compatibleFunctionTables(_csTableOwners, _pipeline) ||
         !requested ||
         groups.width > UINT32_MAX ||
         groups.height > UINT32_MAX ||
@@ -4229,6 +4001,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerGroup
                                                                nonuniform:plan.needsOrigin()
+                                                          disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&slice
                                                           outShaderBuffer:&shBuf
                                                         outBindingSummary:&summary];
@@ -4242,8 +4015,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
 
     static Class sClsTex = [NVMTLTexture class];
-    const uint32_t numBindings = summary->numBindings;
-    const bool hasIndirectArgBuf = summary->hasIndirectArgBuf;
+    const bool incomplete = !summary->numBindings || summary->hasIndirectArgBuf;
 
     NVMTLVaRange curReadBufs[NV_ROOT_CBUF_MAX_BUFFERS];
     NVMTLVaRange curWriteBufs[NV_ROOT_CBUF_MAX_BUFFERS];
@@ -4254,11 +4026,12 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     uint32_t nCurReadTexs = 0u;
     uint32_t nCurWriteTexs = 0u;
     // Fail closed when bindings are absent, explicit tracking overflowed, or indirect argument buffers may alias.
-    bool thisUnknownWrite = (numBindings == 0u || _explicitUnknownWrite || hasIndirectArgBuf);
+    bool thisUnknownWrite = incomplete || _explicitUnknownWrite;
+    bool needsVisibility = _dispatchType != MTLDispatchTypeSerial || _hasExplicitRanges || res->reflection.num_hw_cbufs;
     bool thisWroteTex = !_explicitWriteTexRanges.empty();
-    bool hasWritableMsaaTex = false;
+    uint64_t storageMask[2] {};
 
-    uint32_t bmask = (numBindings == 0u) ? _boundBufMask : (_boundBufMask & summary->activeBufMask);
+    uint32_t bmask = incomplete ? _boundBufMask : (_boundBufMask & summary->activeBufMask);
     while (bmask != 0u) {
         const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bmask));
         bmask &= bmask - 1u;
@@ -4266,11 +4039,14 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         if (!buf) {
             continue;
         }
-        const uint32_t acc = (numBindings == 0u) ? kNVMTLResAccessReadWrite : summary->bufAcc[i];
+        const uint32_t acc = incomplete ? kNVMTLResAccessReadWrite : summary->bufAcc[i];
         [_cmdBuf trackResource:buf access:acc];
         uint64_t va = _cbuf.buffers[i];
         uint64_t sz = _cbuf.buffer_sizes[i];
-        if (va != 0u && sz > 0u) {
+        if (!va || !sz || sz > UINT64_MAX - va || _csBufLen[i] > UINT32_MAX) {
+            thisUnknownWrite = true;
+        } else {
+            needsVisibility |= buf.storageMode != MTLStorageModePrivate;
             NVMTLVaRange r {va, va + sz};
             if (acc & kNVMTLResAccessWrite)
                 curWriteBufs[nCurWriteBufs++] = r;
@@ -4279,8 +4055,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         }
     }
     for (uint32_t word = 0u; word < 2u; ++word) {
-        uint64_t tmask =
-            (numBindings == 0u) ? _boundTexMask[word] : (_boundTexMask[word] & summary->activeTexMask[word]);
+        uint64_t tmask = incomplete ? _boundTexMask[word] : (_boundTexMask[word] & summary->activeTexMask[word]);
         while (tmask != 0ull) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tmask));
             tmask &= tmask - 1ull;
@@ -4289,17 +4064,20 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             if (!tex) {
                 continue;
             }
-            const uint32_t acc = (numBindings == 0u) ? kNVMTLResAccessReadWrite : summary->texAcc[i];
+            needsVisibility = true;
+            const uint32_t acc = incomplete ? kNVMTLResAccessReadWrite : summary->texAcc[i];
             [_cmdBuf trackResource:tex access:acc];
             if ([tex isKindOfClass:sClsTex]) {
                 NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(tex);
                 const NVMTLTextureLayout *layout = nvTex.hwLayout;
-                if ((acc & kNVMTLResAccessWrite) != 0u && layout && layout->sample_count > 1u) {
-                    hasWritableMsaaTex = true;
-                }
+                // Conservative tracking for indirect arguments does not change a direct sampler's TIC.
+                if ((summary->texAcc[i] & kNVMTLResAccessWrite) && layout && layout->sample_count > 1u)
+                    storageMask[word] |= uint64_t {1} << bit;
                 uint64_t va = nvTex.textureGpuVa;
-                uint64_t sz = (layout && layout->size_bytes > 0u) ? layout->size_bytes : 4096u;
-                if (va != 0u) {
+                uint64_t sz = (layout && layout->size_bytes > 0u) ? layout->size_bytes : kNVMTLPageBytes;
+                if (!va || !layout || !layout->size_bytes || sz > UINT64_MAX - va) {
+                    thisUnknownWrite = true;
+                } else {
                     NVMTLVaRange r {va, va + sz};
                     if (acc & kNVMTLResAccessWrite) {
                         curWriteTexs[nCurWriteTexs++] = r;
@@ -4309,7 +4087,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                         curReadTexs[nCurReadTexs++] = r;
                     }
                 }
-            } else if (acc & kNVMTLResAccessWrite) {
+            } else {
                 thisUnknownWrite = true;
                 thisWroteTex = true;
             }
@@ -4337,9 +4115,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         return;
     }
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    const uint32_t stride = (qmdBytes + 255u) & ~255u;
-    NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE * count align:256u];
-    NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:stride * (count - 1u) + qmdBytes align:256u];
+    const uint32_t stride = (qmdBytes + kNVMTLSlabMask) & ~kNVMTLSlabMask;
+    NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE * count align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:stride * (count - 1u) + qmdBytes
+                                                       align:kNVMTLSlabAlignment];
     if (!cbSlab.valid || !cbSlab.cpuPtr || !cbSlab.gpuVa || !qmdSlab.valid || !qmdSlab.cpuPtr || !qmdSlab.gpuVa) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -4347,23 +4126,16 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
     // Assemble all roots in cached memory. The transient slab can be write-combined BAR1.
     NVMTLRootCbuf adjusted;
+    const bool hasWritableMsaaTex = storageMask[0] || storageMask[1];
     NVMTLRootCbuf &root = hasWritableMsaaTex ? adjusted : _cbuf;
     if (__builtin_expect(hasWritableMsaaTex, 0)) {
         adjusted = _cbuf;
         for (uint32_t word = 0u; word < 2u; ++word) {
-            uint64_t tmask =
-                (numBindings == 0u) ? _boundTexMask[word] : (_boundTexMask[word] & summary->activeTexMask[word]);
-            while (tmask != 0ull) {
-                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tmask));
-                tmask &= tmask - 1ull;
-                const uint32_t i = (word << 6) | bit;
-                const uint32_t acc = (numBindings == 0u) ? kNVMTLResAccessReadWrite : summary->texAcc[i];
-                if ((acc & kNVMTLResAccessWrite) != 0u && _csTexObjs[i] && [_csTexObjs[i] isKindOfClass:sClsTex]) {
-                    NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(_csTexObjs[i]);
-                    if (nvTex.hwLayout && nvTex.hwLayout->sample_count > 1u) {
-                        root.textures[i] = nvTex.storageTextureHandle;
-                    }
-                }
+            uint64_t mask = storageMask[word];
+            while (mask) {
+                const uint32_t i = (word << 6) + static_cast<uint32_t>(__builtin_ctzll(mask));
+                mask &= mask - 1;
+                root.textures[i] = static_cast<NVMTLTexture *>(_csTexObjs[i]).storageTextureHandle;
             }
         }
     }
@@ -4385,10 +4157,14 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         const uint32_t req = res->reflection.hw_cbuf_max_bytes[k];
         uint32_t eff = (len > req) ? len : req;
         if (eff == 0u) {
-            eff = 256u;
+            eff = kNVMTLSlabAlignment;
         }
         if (eff > NV_HW_CBUF_MAX_BYTES) {
             eff = NV_HW_CBUF_MAX_BYTES;
+        }
+        if (eff > UINT64_MAX - va) {
+            thisUnknownWrite = true;
+            continue;
         }
         curHwCbufs[nCurHwCbufs++] = NVMTLVaRange {va, va + static_cast<uint64_t>(eff)};
     }
@@ -4397,10 +4173,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     [_cmdBuf recordSlmForBytesPerLane:res->slm_size crsBytesPerWarp:res->crs_size];
     const bool hwCbufDirty =
         (nCurHwCbufs > 0u) && (hz->dirtyConstUnknown || hz->dirtyConstBufRanges.overlapsSpan(curHwCbufs, nCurHwCbufs));
+    bool wait = false, flush = false, invTex = false, invConst = hwCbufDirty;
     if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
         bool bufHazard = hz->writtenBufRanges.overlapsSpan(curReadBufs, nCurReadBufs) ||
                          hz->writtenBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs) ||
-                         hz->readBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs) ||
                          hz->writtenBufRanges.overlapsSpan(curHwCbufs, nCurHwCbufs);
         bool texHazard = hz->writtenTexRanges.overlapsSpan(curReadTexs, nCurReadTexs) ||
                          hz->writtenTexRanges.overlapsSpan(curWriteTexs, nCurWriteTexs) ||
@@ -4429,21 +4205,22 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
                           hz->writtenTexRanges.overlapsSet(_explicitWriteBufRanges) ||
                           hz->readTexRanges.overlapsSet(_explicitWriteBufRanges);
         }
-        bool needBarrier = hz->anyUnknownWrite || thisUnknownWrite || bufHazard || texHazard || crossHazard;
-        if (needBarrier) {
-            bool invTex = texHazard || crossHazard || hz->wroteAnyTex || hz->anyUnknownWrite || thisUnknownWrite;
-            bool invConst = hwCbufDirty || hz->anyUnknownWrite || thisUnknownWrite;
-            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, invTex, invConst);
-            hz->resetAfterBarrier(invConst);
-        } else if (hwCbufDirty) {
-            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-            hz->dirtyConstBufRanges.clear();
-            hz->dirtyConstUnknown = false;
-        }
-    } else if (hwCbufDirty) {
-        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, false, false, true);
-        hz->dirtyConstBufRanges.clear();
-        hz->dirtyConstUnknown = false;
+        const bool war = hz->readBufRanges.overlapsSpan(curWriteBufs, nCurWriteBufs);
+        const bool unknown = hz->anyUnknownWrite || thisUnknownWrite;
+        flush = unknown ||
+                bufHazard ||
+                texHazard ||
+                crossHazard ||
+                (war && (hz->needsVisibility || needsVisibility || hwCbufDirty || hz->dirtyConstUnknown));
+        wait = war && !flush;
+        invTex = flush && (texHazard || crossHazard || hz->wroteAnyTex || unknown);
+        invConst |= unknown;
+    }
+    if ((wait && !nvmtl_emit_compute_wfi(pb)) ||
+        ((flush || invConst) &&
+         !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, flush, flush, invTex, invConst))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     NVAirQmdDesc qd {};
@@ -4452,7 +4229,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     qd.num_cbufs = 1u;
     qd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     qd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
-    [self populateHwCbufsOnQmd:&qd forResult:res pushBuf:pb];
+    if (![self populateHwCbufsOnQmd:&qd forResult:res pushBuf:pb]) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
 
     root.rodata_va = slice.rodataGpuVa;
     // Prepare every immutable root and QMD before publishing any part of the logical dispatch.
@@ -4472,6 +4252,25 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
             return;
         }
     }
+    if (flush) {
+        hz->resetAfterBarrier(invConst);
+    } else if (wait) {
+        // WFI retires readers, but earlier writes still require a visibility barrier.
+        hz->readBufRanges.clear();
+        hz->readTexRanges.clear();
+    } else if (invConst) {
+        hz->dirtyConstBufRanges.clear();
+        hz->dirtyConstUnknown = false;
+    }
+#ifdef DEBUG
+    if (hz->captureBarriers) {
+        hz->disjointDispatches += res->reflection.requires_disjoint_buffers;
+        hz->executionWaits += wait;
+        hz->visibilityFlushes += flush;
+        hz->constantInvalidations += invConst;
+    }
+#endif
+    hz->needsVisibility |= needsVisibility;
     hz->hasDispatched = true;
 
     auto appendRangesBounded = [](NVMTLRangeSet &dst, const NVMTLVaRange *src, uint32_t n, bool &overflowFlag) {
@@ -4559,7 +4358,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     }
     const uint32_t totalTgThreads =
         nvair_workgroup_threads(threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth);
-    if (!_pipeline ||
+    const auto *base = _pipeline.airResult;
+    if (!base ||
+        !compatibleFunctionTables(_csTableOwners, _pipeline) ||
         !totalTgThreads ||
         !validIndirectRange(indirectBuffer, indirectBufferOffset, sizeof(MTLDispatchThreadgroupsIndirectArguments))) {
         [_cmdBuf markComputePipelineError];
@@ -4584,6 +4385,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const NVMTLComputeBindingSummary *summary = nullptr;
     const NVAirShaderResult *res = [_pipeline airResultForThreadsPerGroup:threadsPerThreadgroup
                                                                nonuniform:NO
+                                                          disjointBuffers:[self hasDisjointBuffers:base->reflection]
                                                              outCodeSlice:&targetSlice
                                                           outShaderBuffer:&targetShBuf
                                                         outBindingSummary:&summary];
@@ -4627,12 +4429,12 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _cbuf.tg_threads[3] = 0u;
     memcpy(_cbuf.dispatch_tg, _cbuf.tg_threads, sizeof(_cbuf.dispatch_tg));
 
-    NVMTLGpuSlabAlloc targetCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
+    NVMTLGpuSlabAlloc targetCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    NVMTLGpuSlabAlloc targetQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
-    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
-    NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:(4u * sizeof(uint32_t)) align:256u];
+    NVMTLGpuSlabAlloc targetQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:(4u * sizeof(uint32_t)) align:kNVMTLSlabAlignment];
     if (!targetCbSlab.valid ||
         !targetCbSlab.cpuPtr ||
         !targetQmdSlab.valid ||
@@ -4654,9 +4456,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:reqSlm crsBytesPerWarp:reqCrs];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:(res->reflection.num_hw_cbufs > 0u) ? 192u : 64u];
-    if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-        [self resetHazardTracking];
+    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
 
     NVAirQmdDesc targetQd {};
@@ -4672,8 +4475,8 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     targetQd.cbufs[0].index = NV_ROOT_CBUF_INDEX;
     targetQd.cbufs[0].size = NV_ROOT_CBUF_TOTAL_SIZE;
     targetQd.cbufs[0].addr = targetCbSlab.gpuVa;
-    [self populateHwCbufsOnQmd:&targetQd forResult:res pushBuf:pb];
-    if (nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, targetQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
+    if (![self populateHwCbufsOnQmd:&targetQd forResult:res pushBuf:pb] ||
+        nvair_fill_qmd(_nvDevice.airCompiler, res, &targetQd, targetQmdSlab.cpuPtr, qmdBytes) != NVAIR_OK) {
         [_cmdBuf markComputePipelineError];
         return;
     }
@@ -4715,12 +4518,23 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
         return;
     }
 
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
-    nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb);
+    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+        !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     [_cmdBuf appendIndirectPushGpuVa:outPushSlab.gpuVa dwordCount:4u syncWait:YES];
+    if (![_cmdBuf canCreateEncoder])
+        return;
+    if (flush)
+        hz->resetAll();
     hz->hasDispatched = true;
     hz->anyUnknownWrite = true;
     hz->dirtyConstUnknown = true;
+#ifdef DEBUG
+    if (hz->captureBarriers)
+        hz->disjointDispatches += res->reflection.requires_disjoint_buffers;
+#endif
 }
 
 - (void)setStageInRegion:(MTLRegion)region {
@@ -4784,7 +4598,12 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     const NSUInteger maxRange = indirectRangeBuffer ? maxCmds : directLength;
     const BOOL inheritPipe = icb.icbDescriptor.inheritPipelineState;
     const BOOL inheritBufs = icb.icbDescriptor.inheritBuffers;
-    const uint64_t defaultPipeline = inheritPipe ? _pipeline.icbTemplateGpuVa : 0u;
+    uint64_t requiredPipeline = 0;
+    if ((inheritPipe && !_pipeline) ||
+        !resolveIcbPipeline(inheritPipe ? _pipeline : nil, inheritBufs, {&_csTableOwners}, requiredPipeline)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     const uint32_t boxShift =
         (icb.icbDescriptor.commandTypes & MTLIndirectCommandTypeConcurrentDispatchThreads) ? 3u : 0u;
     const uint64_t rangeVa = indirectRangeBuffer ? resolveBufferGpuVa(indirectRangeBuffer, indirectBufferOffset) : 0u;
@@ -4792,7 +4611,6 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLShaderCodeSlice prepSlice = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_ICB_COMPUTE_PREP_CS];
     if (!prepRes ||
         !prepSlice.valid ||
-        (inheritPipe && !defaultPipeline) ||
         directLocation > maxCmds ||
         maxRange > maxCmds - directLocation ||
         maxRange > ((UINT32_MAX / NV_ICB_COMPUTE_PUSH_DWORDS) >> boxShift) ||
@@ -4814,19 +4632,20 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
     const size_t boxes = maxRange << boxShift;
     const uint32_t qmdBytes = _nvDevice.qmdSizeBytes;
-    const uint32_t qmdStride = (qmdBytes > 256u) ? 512u : 256u;
+    const uint32_t qmdStride = (qmdBytes > kNVMTLSlabAlignment) ? 2u * kNVMTLSlabAlignment : kNVMTLSlabAlignment;
     const size_t totalPushDwords = boxes * NV_ICB_COMPUTE_PUSH_DWORDS;
     const size_t totalPushBytes = totalPushDwords * sizeof(uint32_t);
     const size_t totalQmdBytes = boxes * qmdStride;
     const size_t totalCbufBytes = boxes * NV_ROOT_CBUF_TOTAL_SIZE;
 
-    NVMTLGpuSlabAlloc defCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:totalPushBytes align:256u];
-    NVMTLGpuSlabAlloc outQmdPool = [_cmdBuf allocTransientBytes:totalQmdBytes align:256u];
-    NVMTLGpuSlabAlloc outCbPool = [_cmdBuf allocTransientBytes:totalCbufBytes align:256u];
-    NVMTLGpuSlabAlloc paramsSlab = [_cmdBuf allocTransientBytes:sizeof(NVAirIcbComputePrepParams) align:256u];
-    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
+    NVMTLGpuSlabAlloc defCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outPushSlab = [_cmdBuf allocTransientBytes:totalPushBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outQmdPool = [_cmdBuf allocTransientBytes:totalQmdBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc outCbPool = [_cmdBuf allocTransientBytes:totalCbufBytes align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc paramsSlab = [_cmdBuf allocTransientBytes:sizeof(NVAirIcbComputePrepParams)
+                                                          align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc prepCbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+    NVMTLGpuSlabAlloc prepQmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
     if (!defCbSlab.valid ||
         !outPushSlab.valid ||
         !outQmdPool.valid ||
@@ -4843,7 +4662,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVAirIcbComputePrepParams params {};
     params.icb_va = icb.backingGpuVa;
     params.indirect_range_va = rangeVa;
-    params.default_qmd_va = defaultPipeline;
+    params.default_qmd_va = requiredPipeline;
     params.box_shift = boxShift;
     params.default_cbuf_va = defCbSlab.gpuVa;
     params.out_push_va = outPushSlab.gpuVa;
@@ -4853,8 +4672,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     params.range_len = static_cast<uint32_t>(directLength);
     params.max_range = static_cast<uint32_t>(maxRange);
     params.max_icb_cmds = static_cast<uint32_t>(maxCmds);
-    params.flags =
-        (inheritPipe ? 1u : 0u) | (inheritBufs ? 2u : 0u) | ((_dispatchType == MTLDispatchTypeSerial) ? 4u : 0u);
+    params.flags = (inheritPipe ? NV_ICB_COMPUTE_INHERIT_PIPELINE : 0u) |
+                   (inheritBufs ? NV_ICB_COMPUTE_INHERIT_BUFFERS : 0u) |
+                   ((_dispatchType == MTLDispatchTypeSerial) ? NV_ICB_COMPUTE_SERIAL : 0u);
     params.qmd_stride = qmdStride;
     nvmtl_icb_fill_compute_hw_words(_nvDevice.hwInfo, &params);
     memcpy(paramsSlab.cpuPtr, &params, sizeof(params));
@@ -4862,14 +4682,14 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLRootCbuf prepCb {};
     prepCb.buffers[0] = paramsSlab.gpuVa;
     prepCb.buffer_sizes[0] = sizeof(params);
-    const uint32_t groupsX = static_cast<uint32_t>((boxes + 31u) / 32u);
+    const uint32_t groupsX = static_cast<uint32_t>((boxes + NVAIR_WARP_SIZE - 1u) / NVAIR_WARP_SIZE);
     prepCb.grid_groups[0] = groupsX;
     prepCb.grid_groups[1] = 1u;
     prepCb.grid_groups[2] = 1u;
-    prepCb.grid_threads[0] = groupsX * 32u;
+    prepCb.grid_threads[0] = groupsX * NVAIR_WARP_SIZE;
     prepCb.grid_threads[1] = 1u;
     prepCb.grid_threads[2] = 1u;
-    prepCb.tg_threads[0] = 32u;
+    prepCb.tg_threads[0] = NVAIR_WARP_SIZE;
     prepCb.tg_threads[1] = 1u;
     prepCb.tg_threads[2] = 1u;
     memcpy(prepCbSlab.cpuPtr, &prepCb, sizeof(prepCb));
@@ -4880,7 +4700,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     prepQd.grid_size[0] = groupsX;
     prepQd.grid_size[1] = 1u;
     prepQd.grid_size[2] = 1u;
-    prepQd.local_size[0] = 32u;
+    prepQd.local_size[0] = NVAIR_WARP_SIZE;
     prepQd.local_size[1] = 1u;
     prepQd.local_size[2] = 1u;
     prepQd.num_cbufs = 1u;
@@ -4895,13 +4715,21 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     NVMTLComputeHazardState *hz = [_cmdBuf computeHazardState];
     [_cmdBuf recordSlmForBytesPerLane:prepRes->slm_size crsBytesPerWarp:prepRes->crs_size];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:40u];
-    if (hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-        [self resetHazardTracking];
+    const bool flush = hz->hasDispatched && _dispatchType == MTLDispatchTypeSerial;
+    if (!pb || (flush && !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb))) {
+        [_cmdBuf markComputePipelineError];
+        return;
     }
-    nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa);
-    nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb);
+    if (!nvmtl_emit_compute_dispatch(_nvDevice.hwInfo, pb, prepQmdSlab.gpuVa) ||
+        !nvmtl_emit_indirect_push_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markComputePipelineError];
+        return;
+    }
     [_cmdBuf appendIndirectPushGpuVa:outPushSlab.gpuVa dwordCount:static_cast<uint32_t>(totalPushDwords) syncWait:YES];
+    if (![_cmdBuf canCreateEncoder])
+        return;
+    if (flush)
+        hz->resetAll();
     hz->hasDispatched = true;
     hz->anyUnknownWrite = true;
     hz->dirtyConstUnknown = true;
@@ -4911,8 +4739,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     if (!resource) {
         return;
     }
-    const bool isWrite = (usage & MTLResourceUsageWrite) != 0u;
-    const bool isRead = ((usage & (MTLResourceUsageRead | static_cast<MTLResourceUsage>(1u << 2))) != 0u) || !isWrite;
+    const uint32_t access = toResAccessFromUsage(usage);
+    const bool isWrite = (access & kNVMTLResAccessWrite) != 0u;
+    const bool isRead = (access & kNVMTLResAccessRead) != 0u;
     if ([resource isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
         NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(resource);
         if (icb.backingBuffer) {
@@ -4938,7 +4767,7 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     } else if ([resource isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *tex = static_cast<NVMTLTexture *>(resource);
         uint64_t va = tex.textureGpuVa;
-        uint64_t sz = (tex.hwLayout && tex.hwLayout->size_bytes > 0u) ? tex.hwLayout->size_bytes : 4096u;
+        uint64_t sz = (tex.hwLayout && tex.hwLayout->size_bytes > 0u) ? tex.hwLayout->size_bytes : kNVMTLPageBytes;
         if (va != 0u) {
             NVMTLVaRange r {va, va + sz};
             if (isRead && !_explicitReadTexRanges.appendUnique(&r, 1u)) {
@@ -5005,16 +4834,17 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
-    nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
-    [self resetHazardTracking];
+    if (!nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u])) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull *_Nonnull)resources count:(NSUInteger)count {
-    for (NSUInteger i = 0u; i < count; ++i) {
-        [_cmdBuf trackResource:resources[i]];
-    }
-    nvmtl_emit_compute_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
-    [self resetHazardTracking];
+    (void)resources;
+    (void)count;
+    [self memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -5035,29 +4865,23 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 
 - (void)updateFence:(id<MTLFence>)fence {
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:kNVMTLFenceStageCompute];
-        if (nvFence.semGpuVa != 0u) {
-            if (nvFence.semBackingBuffer) {
-                [_cmdBuf trackResource:nvFence.semBackingBuffer access:kNVMTLResAccessWrite];
-            }
-            nvmtl_emit_fence_release(_nvDevice.hwInfo, pb, NVMTL_FENCE_ENGINE_COMPUTE, 0u, nvFence.semGpuVa, sigVal);
-        }
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COMPUTE, kNVMTLFenceStageCompute) ||
+        !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
-    nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
-    [self resetHazardTracking];
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    if (emitStageScopedFenceWait(_cmdBuf,
-                                 _nvDevice.hwInfo,
-                                 [_cmdBuf ensurePushSpaceDwords:32u],
-                                 fence,
-                                 NVMTL_FENCE_ENGINE_COMPUTE,
-                                 kNVMTLFenceStageCompute)) {
-        [self resetHazardTracking];
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COMPUTE, 0u) ||
+        !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) ||
+        !nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
+    [_cmdBuf resetComputeHazardState];
 }
 
 - (void)enableNullBufferBinds:(BOOL)enable {
@@ -5068,11 +4892,9 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
 }
 
 - (void)endEncoding {
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_compute(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-    }
-    _endSampleOps.clear();
+    if (!emitEncoderSamples(_cmdBuf, _samples, false, nvmtl_emit_timestamp_compute))
+        [_cmdBuf markPushBufferError];
+    _csTableOwners.clear();
     for (uint32_t mask = _boundBufMask; mask != 0u; mask &= mask - 1u) {
         _csBufObjs[__builtin_ctz(mask)] = nil;
     }
@@ -5088,10 +4910,10 @@ static bool layoutThreadgroupMemory(const NVAirShaderResult *res,
     _explicitWriteTexRanges.clear();
     _hasExplicitRanges = false;
     _explicitUnknownWrite = false;
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
     _pipeline = nil;
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
+    _samples.clear();
     _cmdBuf = nil;
 }
 
@@ -5108,8 +4930,8 @@ enum class NVMTLBlitLastEngine : uint8_t {
     NVMTLCommandBuffer *_cmdBuf;
     NVMTLDevice *_nvDevice;
     NVMTLBlitLastEngine _lastEngine;
-    NSMutableArray *_sampleBufRefs;
-    std::vector<NVMTLEndSampleOp> _endSampleOps;
+    __weak NVMTLBuffer *_stencilScratch;
+    std::vector<NVMTLEncoderSample> _samples;
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer {
@@ -5121,6 +4943,9 @@ enum class NVMTLBlitLastEngine : uint8_t {
     if (!commandBuffer) {
         return nil;
     }
+    std::vector<NVMTLEncoderSample> samples;
+    if (!planEncoderSamples(commandBuffer, descriptor, samples))
+        return nil;
     self = [super initWithCommandBuffer:commandBuffer];
     if (!self) {
         return nil;
@@ -5128,41 +4953,25 @@ enum class NVMTLBlitLastEngine : uint8_t {
     _cmdBuf = commandBuffer;
     _nvDevice = commandBuffer.nvDevice;
     _lastEngine = NVMTLBlitLastEngine::None;
-    if (descriptor && [descriptor respondsToSelector:@selector(sampleBufferAttachments)]) {
-        MTLBlitPassSampleBufferAttachmentDescriptorArray *sba = descriptor.sampleBufferAttachments;
-        for (NSUInteger i = 0u; i < 4u; ++i) {
-            MTLBlitPassSampleBufferAttachmentDescriptor *sa = sba[i];
-            if (!sa || !sa.sampleBuffer || ![sa.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
-                continue;
-            }
-            NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(sa.sampleBuffer);
-            [_cmdBuf trackResource:csb];
-            if (!_sampleBufRefs) {
-                _sampleBufRefs = [[NSMutableArray alloc] initWithCapacity:4];
-            }
-            [_sampleBufRefs addObject:csb];
-            if (sa.startOfEncoderSampleIndex != MTLCounterDontSample &&
-                sa.startOfEncoderSampleIndex < csb.sampleCount) {
-                uint64_t va = csb.backingGpuVa + static_cast<uint64_t>(sa.startOfEncoderSampleIndex) * 16ull;
-                nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-            }
-            if (sa.endOfEncoderSampleIndex != MTLCounterDontSample && sa.endOfEncoderSampleIndex < csb.sampleCount) {
-                NVMTLEndSampleOp op {csb, static_cast<uint32_t>(sa.endOfEncoderSampleIndex)};
-                _endSampleOps.push_back(op);
-            }
-        }
+    _samples = std::move(samples);
+    if (![commandBuffer beginBlitEncodingWithDwords:_samples.size() * kNVMTLTimestampDwords] ||
+        !emitEncoderSamples(_cmdBuf, _samples, true, nvmtl_emit_timestamp_copy)) {
+        [_cmdBuf markPushBufferError];
+        [super endEncoding];
+        return nil;
     }
     return self;
 }
 
-- (void)prepareForCopyOpOnPushBuf:(NVMTLPushBuf *)pb {
+- (bool)prepareForCopyOpOnPushBuf:(NVMTLPushBuf *)pb {
     if (_lastEngine == NVMTLBlitLastEngine::Copy) {
-        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+        return nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
     } else if (_lastEngine == NVMTLBlitLastEngine::Compute) {
-        nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
+        return nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
     } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+        return nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
     }
+    return true;
 }
 
 - (void)prepareForComputeOpOnPushBuf:(NVMTLPushBuf *)pb {
@@ -5193,10 +5002,10 @@ enum class NVMTLBlitLastEngine : uint8_t {
     while (rem >= 16ull) {
         uint64_t chunk = (rem > kMaxChunkBytes) ? kMaxChunkBytes : (rem & ~15ull);
         uint32_t vec4Count = static_cast<uint32_t>(chunk >> 4);
-        uint32_t groups = (vec4Count + 255u) >> 8;
+        uint32_t groups = (vec4Count + NVAIR_BLIT_WORKGROUP_THREADS - 1u) / NVAIR_BLIT_WORKGROUP_THREADS;
 
-        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
+        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
         if (!cbSlab.valid || !cbSlab.cpuPtr || !qmdSlab.valid || !qmdSlab.cpuPtr) {
             return NO;
         }
@@ -5208,7 +5017,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         cb.grid_groups[0] = groups;
         cb.grid_groups[1] = 1u;
         cb.grid_groups[2] = 1u;
-        cb.tg_threads[0] = 256u;
+        cb.tg_threads[0] = NVAIR_BLIT_WORKGROUP_THREADS;
         cb.tg_threads[1] = 1u;
         cb.tg_threads[2] = 1u;
         memcpy(cbSlab.cpuPtr, &cb, sizeof(cb));
@@ -5219,7 +5028,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         qd.grid_size[0] = groups;
         qd.grid_size[1] = 1u;
         qd.grid_size[2] = 1u;
-        qd.local_size[0] = 256u;
+        qd.local_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
         qd.local_size[1] = 1u;
         qd.local_size[2] = 1u;
         qd.num_cbufs = 1u;
@@ -5262,10 +5071,10 @@ enum class NVMTLBlitLastEngine : uint8_t {
     while (rem >= 16ull) {
         uint64_t chunk = (rem > kMaxChunkBytes) ? kMaxChunkBytes : (rem & ~15ull);
         uint32_t vec4Count = static_cast<uint32_t>(chunk >> 4);
-        uint32_t groups = (vec4Count + 255u) >> 8;
+        uint32_t groups = (vec4Count + NVAIR_BLIT_WORKGROUP_THREADS - 1u) / NVAIR_BLIT_WORKGROUP_THREADS;
 
-        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:256u];
-        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:256u];
+        NVMTLGpuSlabAlloc cbSlab = [_cmdBuf allocTransientBytes:NV_ROOT_CBUF_TOTAL_SIZE align:kNVMTLSlabAlignment];
+        NVMTLGpuSlabAlloc qmdSlab = [_cmdBuf allocTransientBytes:qmdBytes align:kNVMTLSlabAlignment];
         if (!cbSlab.valid || !cbSlab.cpuPtr || !qmdSlab.valid || !qmdSlab.cpuPtr) {
             return NO;
         }
@@ -5277,7 +5086,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         cb.grid_groups[0] = groups;
         cb.grid_groups[1] = 1u;
         cb.grid_groups[2] = 1u;
-        cb.tg_threads[0] = 256u;
+        cb.tg_threads[0] = NVAIR_BLIT_WORKGROUP_THREADS;
         cb.tg_threads[1] = 1u;
         cb.tg_threads[2] = 1u;
         memcpy(cbSlab.cpuPtr, &cb, sizeof(cb));
@@ -5288,7 +5097,7 @@ enum class NVMTLBlitLastEngine : uint8_t {
         qd.grid_size[0] = groups;
         qd.grid_size[1] = 1u;
         qd.grid_size[2] = 1u;
-        qd.local_size[0] = 256u;
+        qd.local_size[0] = NVAIR_BLIT_WORKGROUP_THREADS;
         qd.local_size[1] = 1u;
         qd.local_size[2] = 1u;
         qd.num_cbufs = 1u;
@@ -5330,7 +5139,6 @@ enum class NVMTLBlitLastEngine : uint8_t {
     }
 
     // Saturate VRAM bandwidth on large VRAM-to-VRAM copies via compute; single-PCE copy engine bottlenecks VRAM.
-    static constexpr NSUInteger kComputeBlitThreshold = 65536u;
     const uint64_t sz64 = static_cast<uint64_t>(size);
     [_cmdBuf addBlitBytes:sz64];
     const BOOL srcInVram =
@@ -5375,14 +5183,13 @@ enum class NVMTLBlitLastEngine : uint8_t {
         return;
     }
 
-    static constexpr NSUInteger kComputeBlitThreshold = 65536u;
     const uint64_t sz64 = static_cast<uint64_t>(range.length);
     [_cmdBuf addBlitBytes:sz64];
     const BOOL dstInVram =
         ([buffer isKindOfClass:[NVMTLBuffer class]] && static_cast<NVMTLBuffer *>(buffer).isVramBacked);
     const BOOL allowComputeBlit = !_cmdBuf.nvQueue.isAsyncCopyQueue;
     if (allowComputeBlit && dstInVram && range.length >= kComputeBlitThreshold && (dstVa & 15ull) == 0ull) {
-        const uint32_t fill32 = static_cast<uint32_t>(value) * 0x01010101u;
+        const uint32_t fill32 = static_cast<uint32_t>(value) * (UINT32_MAX / UINT8_MAX);
         const uint64_t vecBytes = sz64 & ~15ull;
         const uint64_t tailBytes = sz64 & 15ull;
         if ([self emitComputeBufferFillDstVa:dstVa bytes:vecBytes fill32:fill32]) {
@@ -5402,14 +5209,137 @@ enum class NVMTLBlitLastEngine : uint8_t {
     _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
-static uint32_t toHwCopyAspect(MTLBlitOption options) {
-    if ((options & MTLBlitOptionStencilFromDepthStencil) != 0u) {
-        return NVMTL_COPY_ASPECT_STENCIL;
+static bool validBlitRange(
+    id<MTLTexture> texture, NSUInteger level, NSUInteger levels, NSUInteger slice, NSUInteger slices) {
+    if (![texture isKindOfClass:[NVMTLTexture class]])
+        return false;
+    NVMTLTexture *tex = static_cast<NVMTLTexture *>(texture);
+    const NSUInteger levelCount = tex.mipmapLevelCount;
+    const NSUInteger sliceCount = tex.ticSliceCount;
+    return level < levelCount &&
+           levels <= levelCount - level &&
+           slice < sliceCount &&
+           slices <= sliceCount - slice &&
+           level <= UINT32_MAX - tex.ticBaseLevel &&
+           slice <= UINT32_MAX - tex.ticBaseSlice;
+}
+
+static bool initBlitTexture(NVMTLCopySurface &surface,
+                            id<MTLTexture> texture,
+                            NSUInteger level,
+                            NSUInteger slice,
+                            MTLOrigin origin,
+                            NSUInteger layers,
+                            MTLBlitOption options) {
+    const bool volume = texture.textureType == MTLTextureType3D;
+    const bool depth = options & MTLBlitOptionDepthFromDepthStencil;
+    const bool stencil = options & MTLBlitOptionStencilFromDepthStencil;
+    if ((depth && stencil) ||
+        origin.x > UINT32_MAX ||
+        origin.y > UINT32_MAX ||
+        origin.z > UINT32_MAX ||
+        (!volume && origin.z) ||
+        !validBlitRange(texture, level, 1u, slice, volume ? 1u : layers))
+        return false;
+    NVMTLTexture *tex = static_cast<NVMTLTexture *>(texture);
+    surface.gpu_va = tex.textureGpuVa;
+    surface.layout = tex.hwLayout;
+    if (!surface.layout)
+        return false;
+    surface.mip_level = static_cast<uint32_t>(level) + tex.ticBaseLevel;
+    surface.slice = static_cast<uint32_t>(slice) + tex.ticBaseSlice;
+    surface.x = static_cast<uint32_t>(origin.x);
+    surface.y = static_cast<uint32_t>(origin.y);
+    surface.z = static_cast<uint32_t>(origin.z);
+    if (!volume && surface.layout->dim == NVMTL_TEX_DIM_3D) {
+        surface.z = surface.slice;
+        surface.slice = 0u;
     }
-    if ((options & MTLBlitOptionDepthFromDepthStencil) != 0u) {
-        return NVMTL_COPY_ASPECT_DEPTH;
+    surface.aspect = depth ? NVMTL_COPY_ASPECT_DEPTH : stencil ? NVMTL_COPY_ASPECT_STENCIL : NVMTL_COPY_ASPECT_ALL;
+    return true;
+}
+
+- (void)copySurface:(NVMTLCopySurface)src
+                 to:(NVMTLCopySurface)dst
+               size:(MTLSize)size
+             source:(id)source
+        destination:(id)destination {
+    const uint32_t width = static_cast<uint32_t>(size.width);
+    const uint32_t height = static_cast<uint32_t>(size.height);
+    const uint32_t layers = static_cast<uint32_t>(std::max<NSUInteger>(1u, size.depth));
+    NVMTLCopyRequirements req {};
+    if (size.width > UINT32_MAX ||
+        size.height > UINT32_MAX ||
+        size.depth > UINT32_MAX ||
+        !nvmtl_copy_texture_requirements(_nvDevice.hwInfo, &src, &dst, width, height, layers, &req)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
-    return NVMTL_COPY_ASPECT_ALL;
+    NVMTLBuffer *scratch = nil;
+    bool adoptScratch = false;
+    if (src.is_buffer || dst.is_buffer) {
+        NVMTLCopySurface &buf = src.is_buffer ? src : dst;
+        id<MTLBuffer> buffer = src.is_buffer ? source : destination;
+        const NVMTLTextureLayout *layout = src.is_buffer ? dst.layout : src.layout;
+        NVMTLFormatInfo format {};
+        if (!nvmtl_format_lookup_for_device(_nvDevice.hwInfo, layout->mtl_pixel_format, &format)) {
+            [_cmdBuf markPushBufferError];
+            return;
+        }
+        const uint64_t bytesPerBlock = buf.aspect == NVMTL_COPY_ASPECT_DEPTH     ? 4u
+                                       : buf.aspect == NVMTL_COPY_ASPECT_STENCIL ? 1u
+                                                                                 : format.block_bytes;
+        const uint64_t rowBytes = (1u + (size.width - 1u) / format.block_width) * bytesPerBlock;
+        const uint64_t rows = 1u + (size.height - 1u) / format.block_height;
+        const uint64_t pitch = buf.row_stride_bytes ? buf.row_stride_bytes : rowBytes;
+        const uint64_t end = pitch * (rows - 1u) + rowBytes;
+        const uint64_t stride = buf.image_stride_bytes ? buf.image_stride_bytes : pitch * rows;
+        const uint64_t base = buffer.gpuAddress;
+        const uint64_t offset = buf.gpu_va - base;
+        if (!base ||
+            buf.gpu_va < base ||
+            pitch < rowBytes ||
+            pitch > UINT32_MAX ||
+            offset > buffer.length ||
+            end > buffer.length - offset ||
+            (layers > 1u && (stride < end || layers - 1u > (buffer.length - offset - end) / stride))) {
+            [_cmdBuf markPushBufferError];
+            return;
+        }
+        if (req.scratch_rows) {
+            buf.scratch_bytes = req.scratch_rows * req.scratch_pitch;
+            // Both stencil passes are non-pipelined. The command buffer owns each slab through completion.
+            scratch = _stencilScratch;
+            if (!scratch || scratch.length < buf.scratch_bytes) {
+                scratch = [_nvDevice acquireTransientSlabMinBytes:buf.scratch_bytes];
+                adoptScratch = true;
+            }
+            if (!scratch || !scratch.gpuAddress || scratch.length < buf.scratch_bytes) {
+                if (adoptScratch && scratch)
+                    [_nvDevice recycleTransientSlab:scratch];
+                [_cmdBuf markPushBufferError];
+                return;
+            }
+            buf.scratch_va = scratch.gpuAddress;
+        }
+    }
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:req.dwords + 24u];
+    [_cmdBuf trackResource:source access:kNVMTLResAccessRead];
+    [_cmdBuf trackResource:destination access:kNVMTLResAccessWrite];
+    if (scratch) {
+        if (adoptScratch) {
+            NSArray *slabs = [[NSArray alloc] initWithObjects:scratch, nil];
+            [_cmdBuf adoptTransientSlabs:slabs];
+            _stencilScratch = scratch;
+        }
+        [_cmdBuf trackResource:scratch access:kNVMTLResAccessReadWrite];
+    }
+    if (![self prepareForCopyOpOnPushBuf:pb] ||
+        !nvmtl_emit_copy_texture(_nvDevice.hwInfo, pb, &src, &dst, width, height, layers)) {
+        [_cmdBuf markPushBufferError];
+        return;
+    }
+    _lastEngine = NVMTLBlitLastEngine::Copy;
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -5422,64 +5352,32 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
-    if (![destinationTexture isKindOfClass:[NVMTLTexture class]]) {
+    NVMTLCopySurface src {}, dst {};
+    if (sourceBytesPerRow > UINT32_MAX ||
+        sourceBytesPerImage > UINT32_MAX ||
+        sourceOffset > sourceBuffer.length ||
+        !initBlitTexture(dst,
+                         destinationTexture,
+                         destinationLevel,
+                         destinationSlice,
+                         destinationOrigin,
+                         sourceSize.depth,
+                         options)) {
+        [_cmdBuf markPushBufferError];
         return;
     }
-    [_cmdBuf trackResource:sourceBuffer access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:destinationTexture access:kNVMTLResAccessWrite];
-    NVMTLTexture *dstTex = static_cast<NVMTLTexture *>(destinationTexture);
-
-    NVMTLCopySurface src {};
     src.is_buffer = true;
     src.gpu_va = resolveBufferGpuVa(sourceBuffer, sourceOffset);
     src.row_stride_bytes = static_cast<uint32_t>(sourceBytesPerRow);
     src.image_stride_bytes = static_cast<uint32_t>(sourceBytesPerImage);
-    src.aspect = toHwCopyAspect(options);
-
-    NVMTLCopySurface dst {};
-    dst.is_buffer = false;
-    dst.gpu_va = dstTex.textureGpuVa;
-    dst.layout = dstTex.hwLayout;
-    dst.mip_level = static_cast<uint32_t>(destinationLevel + dstTex.parentRelativeLevel);
-    dst.slice = static_cast<uint32_t>(destinationSlice + dstTex.parentRelativeSlice);
-    dst.x = static_cast<uint32_t>(destinationOrigin.x);
-    dst.y = static_cast<uint32_t>(destinationOrigin.y);
-    dst.z = static_cast<uint32_t>(destinationOrigin.z);
-    dst.aspect = src.aspect;
+    src.aspect = dst.aspect;
 
     uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
     const uint64_t sliceBytes =
         sourceBytesPerImage ? static_cast<uint64_t>(sourceBytesPerImage)
                             : static_cast<uint64_t>(sourceBytesPerRow) * static_cast<uint64_t>(sourceSize.height);
     [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
-    uint32_t doneSlices = 0u;
-    while (doneSlices < totalSlices) {
-        uint32_t batch = totalSlices - doneSlices;
-        if (batch > 256u) {
-            batch = 256u;
-        }
-        NVMTLCopySurface s = src;
-        NVMTLCopySurface d = dst;
-        s.gpu_va += static_cast<uint64_t>(doneSlices) * s.image_stride_bytes;
-        if (dstTex.hwLayout && dstTex.hwLayout->dim == NVMTL_TEX_DIM_3D) {
-            d.z += doneSlices;
-        } else {
-            d.slice += doneSlices;
-        }
-        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:static_cast<size_t>(batch) * 40u + 24u];
-        if (doneSlices == 0u) {
-            [self prepareForCopyOpOnPushBuf:pb];
-        }
-        nvmtl_emit_copy_texture(_nvDevice.hwInfo,
-                                pb,
-                                &s,
-                                &d,
-                                static_cast<uint32_t>(sourceSize.width),
-                                static_cast<uint32_t>(sourceSize.height),
-                                batch);
-        _lastEngine = NVMTLBlitLastEngine::Copy;
-        doneSlices += batch;
-    }
+    [self copySurface:src to:dst size:sourceSize source:sourceBuffer destination:destinationTexture];
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
@@ -5513,25 +5411,14 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
       destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
     destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                      options:(MTLBlitOption)options {
-    if (![sourceTexture isKindOfClass:[NVMTLTexture class]]) {
+    NVMTLCopySurface src {}, dst {};
+    if (destinationBytesPerRow > UINT32_MAX ||
+        destinationBytesPerImage > UINT32_MAX ||
+        destinationOffset > destinationBuffer.length ||
+        !initBlitTexture(src, sourceTexture, sourceLevel, sourceSlice, sourceOrigin, sourceSize.depth, options)) {
+        [_cmdBuf markPushBufferError];
         return;
     }
-    [_cmdBuf trackResource:sourceTexture access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:destinationBuffer access:kNVMTLResAccessWrite];
-    NVMTLTexture *srcTex = static_cast<NVMTLTexture *>(sourceTexture);
-
-    NVMTLCopySurface src {};
-    src.is_buffer = false;
-    src.gpu_va = srcTex.textureGpuVa;
-    src.layout = srcTex.hwLayout;
-    src.mip_level = static_cast<uint32_t>(sourceLevel + srcTex.parentRelativeLevel);
-    src.slice = static_cast<uint32_t>(sourceSlice + srcTex.parentRelativeSlice);
-    src.x = static_cast<uint32_t>(sourceOrigin.x);
-    src.y = static_cast<uint32_t>(sourceOrigin.y);
-    src.z = static_cast<uint32_t>(sourceOrigin.z);
-    src.aspect = toHwCopyAspect(options);
-
-    NVMTLCopySurface dst {};
     dst.is_buffer = true;
     dst.gpu_va = resolveBufferGpuVa(destinationBuffer, destinationOffset);
     dst.row_stride_bytes = static_cast<uint32_t>(destinationBytesPerRow);
@@ -5543,34 +5430,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
                                                          : static_cast<uint64_t>(destinationBytesPerRow) *
                                                                static_cast<uint64_t>(sourceSize.height);
     [_cmdBuf addBlitBytes:sliceBytes * static_cast<uint64_t>(totalSlices)];
-    uint32_t doneSlices = 0u;
-    while (doneSlices < totalSlices) {
-        uint32_t batch = totalSlices - doneSlices;
-        if (batch > 256u) {
-            batch = 256u;
-        }
-        NVMTLCopySurface s = src;
-        NVMTLCopySurface d = dst;
-        if (srcTex.hwLayout && srcTex.hwLayout->dim == NVMTL_TEX_DIM_3D) {
-            s.z += doneSlices;
-        } else {
-            s.slice += doneSlices;
-        }
-        d.gpu_va += static_cast<uint64_t>(doneSlices) * d.image_stride_bytes;
-        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:static_cast<size_t>(batch) * 40u + 24u];
-        if (doneSlices == 0u) {
-            [self prepareForCopyOpOnPushBuf:pb];
-        }
-        nvmtl_emit_copy_texture(_nvDevice.hwInfo,
-                                pb,
-                                &s,
-                                &d,
-                                static_cast<uint32_t>(sourceSize.width),
-                                static_cast<uint32_t>(sourceSize.height),
-                                batch);
-        _lastEngine = NVMTLBlitLastEngine::Copy;
-        doneSlices += batch;
-    }
+    [self copySurface:src to:dst size:sourceSize source:sourceTexture destination:destinationBuffer];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -5604,78 +5464,20 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
-    if (![sourceTexture isKindOfClass:[NVMTLTexture class]] ||
-        ![destinationTexture isKindOfClass:[NVMTLTexture class]]) {
+    NVMTLCopySurface src {}, dst {};
+    if (!initBlitTexture(src, sourceTexture, sourceLevel, sourceSlice, sourceOrigin, sourceSize.depth, options) ||
+        !initBlitTexture(dst,
+                         destinationTexture,
+                         destinationLevel,
+                         destinationSlice,
+                         destinationOrigin,
+                         sourceSize.depth,
+                         options)) {
+        [_cmdBuf markPushBufferError];
         return;
     }
-    [_cmdBuf trackResource:sourceTexture access:kNVMTLResAccessRead];
-    [_cmdBuf trackResource:destinationTexture access:kNVMTLResAccessWrite];
-    NVMTLTexture *srcTex = static_cast<NVMTLTexture *>(sourceTexture);
-    NVMTLTexture *dstTex = static_cast<NVMTLTexture *>(destinationTexture);
-
-    NVMTLCopySurface src {};
-    src.is_buffer = false;
-    src.gpu_va = srcTex.textureGpuVa;
-    src.layout = srcTex.hwLayout;
-    src.mip_level = static_cast<uint32_t>(sourceLevel + srcTex.parentRelativeLevel);
-    src.slice = static_cast<uint32_t>(sourceSlice + srcTex.parentRelativeSlice);
-    src.x = static_cast<uint32_t>(sourceOrigin.x);
-    src.y = static_cast<uint32_t>(sourceOrigin.y);
-    src.z = static_cast<uint32_t>(sourceOrigin.z);
-    src.aspect = toHwCopyAspect(options);
-
-    NVMTLCopySurface dst {};
-    dst.is_buffer = false;
-    dst.gpu_va = dstTex.textureGpuVa;
-    dst.layout = dstTex.hwLayout;
-    dst.mip_level = static_cast<uint32_t>(destinationLevel + dstTex.parentRelativeLevel);
-    dst.slice = static_cast<uint32_t>(destinationSlice + dstTex.parentRelativeSlice);
-    dst.x = static_cast<uint32_t>(destinationOrigin.x);
-    dst.y = static_cast<uint32_t>(destinationOrigin.y);
-    dst.z = static_cast<uint32_t>(destinationOrigin.z);
-    dst.aspect = src.aspect;
-
-    const size_t dwPerSlice = (srcTex.hwLayout && srcTex.hwLayout->has_separate_stencil) ? 80u : 40u;
-    uint32_t totalSlices = static_cast<uint32_t>(sourceSize.depth ? sourceSize.depth : 1u);
-    const uint64_t estTexBytes = (srcTex.hwLayout && srcTex.hwLayout->size_bytes > 0u)
-                                     ? srcTex.hwLayout->size_bytes
-                                     : static_cast<uint64_t>(sourceSize.width) *
-                                           static_cast<uint64_t>(sourceSize.height) *
-                                           static_cast<uint64_t>(totalSlices) *
-                                           4u;
-    [_cmdBuf addBlitBytes:estTexBytes];
-    uint32_t doneSlices = 0u;
-    while (doneSlices < totalSlices) {
-        uint32_t batch = totalSlices - doneSlices;
-        if (batch > 128u) {
-            batch = 128u;
-        }
-        NVMTLCopySurface s = src;
-        NVMTLCopySurface d = dst;
-        if (srcTex.hwLayout && srcTex.hwLayout->dim == NVMTL_TEX_DIM_3D) {
-            s.z += doneSlices;
-        } else {
-            s.slice += doneSlices;
-        }
-        if (dstTex.hwLayout && dstTex.hwLayout->dim == NVMTL_TEX_DIM_3D) {
-            d.z += doneSlices;
-        } else {
-            d.slice += doneSlices;
-        }
-        NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:static_cast<size_t>(batch) * dwPerSlice + 24u];
-        if (doneSlices == 0u) {
-            [self prepareForCopyOpOnPushBuf:pb];
-        }
-        nvmtl_emit_copy_texture(_nvDevice.hwInfo,
-                                pb,
-                                &s,
-                                &d,
-                                static_cast<uint32_t>(sourceSize.width),
-                                static_cast<uint32_t>(sourceSize.height),
-                                batch);
-        _lastEngine = NVMTLBlitLastEngine::Copy;
-        doneSlices += batch;
-    }
+    [_cmdBuf addBlitBytes:src.layout->size_bytes];
+    [self copySurface:src to:dst size:sourceSize source:sourceTexture destination:destinationTexture];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -5708,6 +5510,11 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
              sliceCount:(NSUInteger)sliceCount
              levelCount:(NSUInteger)levelCount {
     if (!sourceTexture || !destinationTexture || sliceCount == 0u || levelCount == 0u) {
+        return;
+    }
+    if (!validBlitRange(sourceTexture, sourceLevel, levelCount, sourceSlice, sliceCount) ||
+        !validBlitRange(destinationTexture, destinationLevel, levelCount, destinationSlice, sliceCount)) {
+        [_cmdBuf markPushBufferError];
         return;
     }
     const MTLOrigin zeroOrigin = MTLOriginMake(0u, 0u, 0u);
@@ -5766,115 +5573,65 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
-    [_cmdBuf markUsedGraphicsEngine];
-    [_cmdBuf trackResource:texture access:kNVMTLResAccessReadWrite];
-    if (!texture || ![texture isKindOfClass:[NVMTLTexture class]]) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+    if (![texture isKindOfClass:[NVMTLTexture class]] || texture.mipmapLevelCount <= 1u) {
         return;
     }
-
     NVMTLTexture *nvTex = static_cast<NVMTLTexture *>(texture);
     const NVMTLTextureLayout *layout = nvTex.hwLayout;
-    if (!layout ||
-        layout->mip_levels <= 1u ||
-        layout->sample_count > 1u ||
-        nvTex.textureGpuVa == 0u ||
-        (layout->dim != NVMTL_TEX_DIM_2D && layout->dim != NVMTL_TEX_DIM_3D)) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
-        return;
-    }
-
     NVMTLFormatInfo fi {};
-    if (!nvmtl_format_lookup(layout->mtl_pixel_format, &fi) ||
+    if (!layout ||
+        layout->sample_count > 1u ||
+        !nvTex.textureGpuVa ||
+        (layout->dim != NVMTL_TEX_DIM_2D && layout->dim != NVMTL_TEX_DIM_3D) ||
+        !nvmtl_format_lookup_for_device(_nvDevice.hwInfo, nvTex.pixelFormat, &fi) ||
+        !fi.rt_format ||
         fi.is_depth ||
         fi.is_stencil ||
         fi.is_compressed ||
         fi.is_integer) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+        [_cmdBuf markPushBufferError];
         return;
     }
-
-    const BOOL is3D = (layout->dim == NVMTL_TEX_DIM_3D);
+    const bool is3D = nvTex.textureType == MTLTextureType3D;
     NVMTLShaderCodeSlice vs = [_nvDevice builtinShaderSlice:NVAIR_BUILTIN_FULLSCREEN_VS];
     NVMTLShaderCodeSlice fs =
         [_nvDevice builtinShaderSlice:(is3D ? NVAIR_BUILTIN_MIPGEN_3D_FS : NVAIR_BUILTIN_MIPGEN_2D_FS)];
-    uint32_t linearSampHandle = (_nvDevice.linearClampTscSlot & 0xfffu) << 20u;
-    if (!vs.valid || !fs.valid || linearSampHandle == 0u) {
-        nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+    const uint32_t sampler = nvmtlSamplerHandle(_nvDevice.linearClampTscSlot);
+    if (!vs.valid || !fs.valid || !sampler) {
+        [_cmdBuf markPushBufferError];
         return;
     }
 
-    for (uint32_t lvl = 1u; lvl < layout->mip_levels; ++lvl) {
-        uint32_t dstW = layout->width >> lvl;
-        uint32_t dstH = layout->height >> lvl;
-        if (dstW == 0u)
-            dstW = 1u;
-        if (dstH == 0u)
-            dstH = 1u;
-
-        if (is3D) {
-            uint32_t dstD = layout->depth >> lvl;
-            if (dstD == 0u)
-                dstD = 1u;
-
-            NVMTLTextureViewDesc view {};
-            view.mtl_pixel_format = layout->mtl_pixel_format;
-            view.view_type = NVMTL_VIEW_3D;
-            view.base_level = lvl - 1u;
-            view.num_levels = 1u;
-            view.base_array_layer = 0u;
-            view.array_len = 1u;
-            view.swizzle[0] = NVMTL_SWIZZLE_R;
-            view.swizzle[1] = NVMTL_SWIZZLE_G;
-            view.swizzle[2] = NVMTL_SWIZZLE_B;
-            view.swizzle[3] = NVMTL_SWIZZLE_A;
-            NVMTLTicDesc tic {};
-            if (!nvmtl_texture_pack_tic(_nvDevice.hwInfo, layout, &view, nvTex.textureGpuVa, &tic)) {
-                break;
+    [_cmdBuf markUsedGraphicsEngine];
+    [_cmdBuf trackResource:texture access:kNVMTLResAccessReadWrite];
+    const uint32_t endLevel = nvTex.ticBaseLevel + static_cast<uint32_t>(nvTex.mipmapLevelCount);
+    const uint32_t endSlice = nvTex.ticBaseSlice + nvTex.ticSliceCount;
+    for (uint32_t lvl = nvTex.ticBaseLevel + 1u; lvl < endLevel; ++lvl) {
+        const uint32_t depth = is3D ? std::max(1u, layout->depth >> lvl) : 1u;
+        for (uint32_t slice = nvTex.ticBaseSlice; slice < endSlice; ++slice) {
+            const uint32_t tic =
+                allocateBlitTic(_nvDevice, _cmdBuf, nvTex, lvl - 1u, slice, is3D ? NVMTL_VIEW_3D : NVMTL_VIEW_2D);
+            if (!tic) {
+                [_cmdBuf markPushBufferError];
+                return;
             }
-            uint32_t tmpTic = [_nvDevice allocTicSlotWithDescriptor:&tic];
-            if (tmpTic == 0u) {
-                break;
-            }
-            [_cmdBuf deferFreeTicSlot:tmpTic];
-
-            for (uint32_t z = 0u; z < dstD; ++z) {
-                float wCoord = (static_cast<float>(z) + 0.5f) / static_cast<float>(dstD);
+            for (uint32_t z = 0u; z < depth; ++z) {
                 uint32_t wBits = 0u;
-                memcpy(&wBits, &wCoord, sizeof(wBits));
-                emitFullscreenBlitPass(
-                    _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, z, dstW, dstH, tmpTic, linearSampHandle, wBits);
-            }
-        } else {
-            uint32_t slices = layout->array_len ? layout->array_len : 1u;
-            for (uint32_t slice = 0u; slice < slices; ++slice) {
-                NVMTLTextureViewDesc view {};
-                view.mtl_pixel_format = layout->mtl_pixel_format;
-                view.view_type = NVMTL_VIEW_2D;
-                view.base_level = lvl - 1u;
-                view.num_levels = 1u;
-                view.base_array_layer = slice;
-                view.array_len = 1u;
-                view.swizzle[0] = NVMTL_SWIZZLE_R;
-                view.swizzle[1] = NVMTL_SWIZZLE_G;
-                view.swizzle[2] = NVMTL_SWIZZLE_B;
-                view.swizzle[3] = NVMTL_SWIZZLE_A;
-                NVMTLTicDesc tic {};
-                if (!nvmtl_texture_pack_tic(_nvDevice.hwInfo, layout, &view, nvTex.textureGpuVa, &tic)) {
-                    continue;
+                if (is3D) {
+                    const float wCoord = (static_cast<float>(z) + 0.5f) / static_cast<float>(depth);
+                    memcpy(&wBits, &wCoord, sizeof(wBits));
                 }
-                uint32_t tmpTic = [_nvDevice allocTicSlotWithDescriptor:&tic];
-                if (tmpTic == 0u) {
-                    continue;
+                if (!emitFullscreenBlitPass(
+                        _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, is3D ? z : slice, tic, sampler, false, wBits)) {
+                    [_cmdBuf markPushBufferError];
+                    return;
                 }
-                [_cmdBuf deferFreeTicSlot:tmpTic];
-
-                emitFullscreenBlitPass(
-                    _nvDevice, _cmdBuf, vs, fs, nvTex, lvl, slice, dstW, dstH, tmpTic, linearSampHandle, 0u);
             }
         }
     }
-    nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u]);
+    if (!nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:32u])) {
+        [_cmdBuf markPushBufferError];
+    }
     _lastEngine = NVMTLBlitLastEngine::Graphics;
 }
 
@@ -5883,7 +5640,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         return;
     }
     NVMTLIndirectCommandBuffer *icb = static_cast<NVMTLIndirectCommandBuffer *>(buffer);
-    [_cmdBuf trackResource:icb];
+    [_cmdBuf trackResource:icb access:kNVMTLResAccessWrite];
     if (icb.backingGpuVa == 0u || range.location >= icb.maxCommandCount) {
         return;
     }
@@ -5914,8 +5671,8 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     }
     NVMTLIndirectCommandBuffer *srcIcb = static_cast<NVMTLIndirectCommandBuffer *>(source);
     NVMTLIndirectCommandBuffer *dstIcb = static_cast<NVMTLIndirectCommandBuffer *>(destination);
-    [_cmdBuf trackResource:srcIcb];
-    [_cmdBuf trackResource:dstIcb];
+    [_cmdBuf trackResource:srcIcb access:kNVMTLResAccessRead];
+    [_cmdBuf trackResource:dstIcb access:kNVMTLResAccessWrite];
     if (srcIcb.backingGpuVa == 0u ||
         dstIcb.backingGpuVa == 0u ||
         sourceRange.location >= srcIcb.maxCommandCount ||
@@ -5945,7 +5702,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
 
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range {
     (void)range;
-    [_cmdBuf trackResource:indirectCommandBuffer];
+    (void)indirectCommandBuffer;
 }
 
 - (void)synchronizeResource:(id<MTLResource>)resource {
@@ -6022,7 +5779,7 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
             }
         }
     }
-    [_cmdBuf trackResource:resource access:kNVMTLResAccessReadWrite];
+    [_cmdBuf trackResource:resource access:kNVMTLResAccessRead];
     [_cmdBuf markNeedsSysmemWrite];
     NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
     [self prepareForCopyOpOnPushBuf:pb];
@@ -6044,8 +5801,8 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
         return;
     }
 
-    const uint32_t absLevel = static_cast<uint32_t>(level + [tex parentRelativeLevel]);
-    const uint32_t absSlice = static_cast<uint32_t>(slice + [tex parentRelativeSlice]);
+    const uint32_t absLevel = static_cast<uint32_t>(level + [tex ticBaseLevel]);
+    const uint32_t absSlice = static_cast<uint32_t>(slice + [tex ticBaseSlice]);
     if (root.usesLinearShadow && root.isDualBackedManaged && !root.parentHeap) {
         const NVMTLLinearShadowLayout *ls = root.linearShadowLayout;
         if (absLevel < ls->mip_levels && (ls->is_3d ? (absSlice == 0u) : (absSlice < ls->array_len))) {
@@ -6106,11 +5863,11 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
 }
 
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
-    [_cmdBuf trackResource:texture];
+    (void)texture;
 }
 
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [_cmdBuf trackResource:texture];
+    (void)texture;
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -6161,15 +5918,9 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     const NVMTLFenceEngine eng = (_lastEngine == NVMTLBlitLastEngine::Compute)    ? NVMTL_FENCE_ENGINE_COMPUTE
                                  : (_lastEngine == NVMTLBlitLastEngine::Graphics) ? NVMTL_FENCE_ENGINE_GRAPHICS
                                                                                   : NVMTL_FENCE_ENGINE_COPY;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        NVMTLFence *nvFence = static_cast<NVMTLFence *>(fence);
-        const uint32_t sigVal = [nvFence advanceSignalValueForStages:kNVMTLFenceStageBlit];
-        if (nvFence.semGpuVa != 0u) {
-            if (nvFence.semBackingBuffer) {
-                [_cmdBuf trackResource:nvFence.semBackingBuffer access:kNVMTLResAccessWrite];
-            }
-            nvmtl_emit_fence_release(_nvDevice.hwInfo, pb, eng, 0u, nvFence.semGpuVa, sigVal);
-        }
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, eng, kNVMTLFenceStageBlit)) {
+        [_cmdBuf markPushBufferError];
+        return;
     }
     if (_lastEngine == NVMTLBlitLastEngine::Compute) {
         nvmtl_emit_compute_barrier(_nvDevice.hwInfo, pb);
@@ -6181,19 +5932,15 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
-    uint32_t srcStages = 0u;
-    if (fence && [fence isKindOfClass:[NVMTLFence class]]) {
-        srcStages = [static_cast<NVMTLFence *>(fence) lastUpdatedStages];
-    }
-    if (srcStages != kNVMTLFenceStageBlit) {
+    // The producer is unknown until admission. Dedicated copy channels cannot issue shader methods.
+    const bool copyOnly = _cmdBuf.nvQueue.isAsyncCopyQueue;
+    if (!copyOnly)
         [_cmdBuf markUsedNonCopyEngine];
-    }
-    emitStageScopedFenceWait(_cmdBuf,
-                             _nvDevice.hwInfo,
-                             [_cmdBuf ensurePushSpaceDwords:32u],
-                             fence,
-                             NVMTL_FENCE_ENGINE_COPY,
-                             kNVMTLFenceStageBlit);
+    NVMTLPushBuf *pb = [_cmdBuf ensurePushSpaceDwords:32u];
+    if (!emitFencePacket(_cmdBuf, _nvDevice.hwInfo, pb, fence, NVMTL_FENCE_ENGINE_COPY, 0u) ||
+        (!copyOnly && !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false)) ||
+        !nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
+        [_cmdBuf markPushBufferError];
 }
 
 - (void)endEncoding {
@@ -6202,14 +5949,11 @@ static uint32_t toHwCopyAspect(MTLBlitOption options) {
     } else if (_lastEngine == NVMTLBlitLastEngine::Graphics) {
         nvmtl_emit_barrier(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u]);
     }
-    for (const NVMTLEndSampleOp &op : _endSampleOps) {
-        uint64_t va = op.sampleBuffer.backingGpuVa + static_cast<uint64_t>(op.sampleIndex) * 16ull;
-        nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [_cmdBuf ensurePushSpaceDwords:16u], va, true);
-    }
-    _endSampleOps.clear();
+    if (!emitEncoderSamples(_cmdBuf, _samples, false, nvmtl_emit_timestamp_copy))
+        [_cmdBuf markPushBufferError];
+    [_cmdBuf finishVendorEncoder:self];
     [super endEncoding];
-    [_sampleBufRefs removeAllObjects];
-    _sampleBufRefs = nil;
+    _samples.clear();
     _cmdBuf = nil;
 }
 

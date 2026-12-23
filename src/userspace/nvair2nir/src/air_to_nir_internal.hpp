@@ -11,9 +11,11 @@
 #include "air_nir_bridge.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,9 +30,9 @@
 namespace nvair {
 
 constexpr uint32_t kAddrSpacePrivate = 0;
-constexpr uint32_t kAddrSpaceDevice = 1;
-constexpr uint32_t kAddrSpaceConstant = 2;
-constexpr uint32_t kAddrSpaceThreadgroup = 3;
+constexpr uint32_t kAddrSpaceDevice = NVAIR_ADDRESS_SPACE_DEVICE;
+constexpr uint32_t kAddrSpaceConstant = NVAIR_ADDRESS_SPACE_CONSTANT;
+constexpr uint32_t kAddrSpaceThreadgroup = NVAIR_ADDRESS_SPACE_THREADGROUP;
 constexpr uint32_t kAddrSpaceObjectPayload = 6;
 constexpr uint32_t kAddrSpaceMesh = 7;
 static inline bool is_32bit_addrspace(uint32_t as) {
@@ -43,9 +45,20 @@ static inline bool is_32bit_addrspace(uint32_t as) {
 mesa_shader_stage map_stage(NVAirStage st);
 unsigned normalize_nir_components(unsigned n);
 bool is_handle_pointer_type(const AirModule &mod, uint32_t ty_id);
+static inline ArgSemantic graphics_arg_semantic(const AirModule &mod, uint32_t type, const AirArgDesc *arg) {
+    if (arg && arg->semantic != ArgSemantic::Unknown)
+        return arg->semantic;
+    if (type >= mod.types.size())
+        return ArgSemantic::Unknown;
+    const AirType &t = mod.types[type];
+    if (t.kind != TypeKind::Pointer && t.kind != TypeKind::OpaquePointer)
+        return ArgSemantic::Unknown;
+    if (is_handle_pointer_type(mod, type))
+        return t.addrspace == kAddrSpaceConstant ? ArgSemantic::Sampler : ArgSemantic::Texture;
+    return t.addrspace == kAddrSpaceThreadgroup ? ArgSemantic::Threadgroup : ArgSemantic::Buffer;
+}
 unsigned scalar_bit_size(const AirModule &mod, uint32_t ty_id);
 unsigned value_num_components(const AirModule &mod, uint32_t ty_id);
-bool is_float_type(const AirModule &mod, uint32_t ty_id);
 bool is_aggregate_type(const AirModule &mod, uint32_t ty_id);
 uint32_t normalize_align_mul(uint32_t align, unsigned bit_size);
 uint32_t effective_access_align(unsigned comps, unsigned bit_size, uint32_t align);
@@ -105,12 +118,17 @@ nir_def *coerce_bits(nir_builder *b, nir_def *v, unsigned target_bits, bool is_s
 nir_def *coerce_for_var(nir_builder *b, nir_variable *var, nir_def *val);
 void store_var_typed(nir_builder *b, nir_variable *var, nir_def *val);
 nir_def *make_zero_def(nir_builder *b, const AirModule &mod, uint32_t ty_id);
-float fp16_to_f32(uint16_t h);
 NVAirInlineSampler decode_air_inline_sampler(uint64_t bits);
 
 struct StageInRef {
     nir_variable *var = nullptr;
     uint32_t comp_offset = 0;
+    const AirArgDesc *input = nullptr;
+    TypeKind scalar = TypeKind::Void;
+    unsigned integer_bits = 0;
+
+    bool operator==(const StageInRef &) const = default;
+    unsigned checked_components(const AirModule &mod, uint32_t type_id) const;
 };
 
 enum class AirTexCallOp : uint8_t {
@@ -123,8 +141,16 @@ enum class AirTexCallOp : uint8_t {
     GatherCompareOffsets,
     Read,
     Write,
-    QueryDim,
+    Width,
+    Height,
+    Depth,
+    ArraySize,
+    Levels,
+    Samples,
     QueryLod,
+    GetNull,
+    IsNull,
+    Fence,
 };
 
 struct AirTexCallInfo {
@@ -134,11 +160,19 @@ struct AirTexCallInfo {
     bool is_ms = false;
     bool is_depth = false;
     bool is_grad = false;
+    bool short_coords = false;
+    nir_alu_type texel_type = nir_type_invalid;
 };
 
 bool parse_air_texture_call(const std::string &cname, AirTexCallInfo &out);
 
+struct SharedRange {
+    uint32_t offset = kInvalidId;
+    uint32_t size = 0;
+};
+
 struct AggLeafMeta {
+    SharedRange shared;
     uint32_t addrspace = 0;
     uint32_t known_align = 0;
     uint32_t max_align = 0;
@@ -153,6 +187,21 @@ struct AggValue {
     std::vector<nir_def *> fields;
     std::vector<AggLeafMeta> meta;
 };
+
+constexpr uint32_t kDefaultPayloadBytes = 256u;
+inline uint32_t payload_arg_bytes(const AirArgDesc *arg) {
+    return arg && arg->elem_size ? arg->elem_size : kDefaultPayloadBytes;
+}
+
+#if defined(__GNUC__)
+__attribute__((visibility("hidden")))
+#endif
+bool decode_const_gep(const AirModule &mod, const AirFunction &fn, const AirValue &v, uint32_t &base, uint64_t &offset);
+void evaluate_air_globals(const AirModule &mod,
+                          const NVAirCompileOptions *opts,
+                          std::unordered_map<uint32_t, std::vector<uint8_t>> &const_global_bytes,
+                          std::unordered_set<uint32_t> &defined_func_const_globals,
+                          std::unordered_set<uint32_t> *unresolved);
 
 struct AirToNirConverter {
     const AirModule &mod;
@@ -238,11 +287,25 @@ struct AirToNirConverter {
 
     std::unordered_set<uint32_t> lifetime_only_casts;
 
-    std::unordered_map<uint32_t, uint32_t> shared_global_offsets;
+    std::unordered_map<uint32_t, SharedRange> shared_globals;
+    std::unordered_map<uint32_t, SharedRange> shared_ranges;
+    std::unordered_map<nir_def *, nir_def *> shared_displacements;
+    nir_variable *shared_capacity = nullptr;
+    bool dynamic_shared = false;
+    SharedRange shared_global(uint32_t gid);
+    SharedRange shared_range(uint32_t vid);
+    nir_def *shared_condition(uint32_t vid, nir_def *&addr, nir_def *bytes, bool whole);
+    nir_if *begin_shared(uint32_t vid, nir_def *&addr, uint64_t bytes, bool whole = false);
+    nir_def *end_shared(nir_if *guard, nir_def *value = nullptr);
 
-    std::unordered_map<uint32_t, nir_variable *> out_vars;
+    std::map<std::pair<uint32_t, uint32_t>, nir_variable *> out_vars;
 
+    // Presence marks an opaque input carrier. A null variable means its binding is unresolved.
     std::unordered_map<uint32_t, StageInRef> stage_in_vars;
+    std::unordered_map<uint32_t, uint32_t> stage_reload_sources;
+    // Bit indices follow the same flattened leaf order as AggValue::meta.
+    using StageFields = std::bitset<kMaxAggLeaves>;
+    std::unordered_map<uint32_t, StageFields> stage_aggregate_fields;
 
     NVAirStatus fatal_status = NVAIR_OK;
 
@@ -276,16 +339,15 @@ struct AirToNirConverter {
     nir_def *f32_to_bf16(nir_def *v32) {
         nir_def *is_nan = nir_fneu(&b, v32, v32);
         nir_def *hi16 = nir_u2u16(&b, nir_ushr_imm(&b, v32, 16));
-        nir_def *qnan = nir_ior_imm(&b, hi16, 0x0040u);
+        nir_def *qnan = nir_ior_imm(&b, hi16, 1u << 6);
         nir_def *lsb = nir_iand_imm(&b, nir_ushr_imm(&b, v32, 16), 1u);
-        nir_def *rounded = nir_iadd(&b, v32, nir_iadd_imm(&b, lsb, 0x7fffu));
+        nir_def *rounded = nir_iadd(&b, v32, nir_iadd_imm(&b, lsb, INT16_MAX));
         nir_def *rne = nir_u2u16(&b, nir_ushr_imm(&b, rounded, 16));
         return nir_bcsel(&b, is_nan, qnan, rne);
     }
 
     void emit_atomic_ordering_pre_barrier(uint32_t ordering, uint32_t aspace) {
-        // LLVM AtomicOrdering: 5 = Release, 6 = AcqRel, 7 = SeqCst.
-        if (ordering < 5u) {
+        if (ordering < kRelease) {
             return;
         }
         const bool is_tg = (aspace == kAddrSpaceThreadgroup || aspace == kAddrSpaceObjectPayload);
@@ -302,8 +364,7 @@ struct AirToNirConverter {
     }
 
     void emit_atomic_ordering_post_barrier(uint32_t ordering, uint32_t aspace) {
-        // LLVM AtomicOrdering: 4 = Acquire, 6 = AcqRel, 7 = SeqCst.
-        if (ordering != 4u && ordering != 6u && ordering != 7u) {
+        if (ordering != kAcquire && ordering != kAcquireRelease && ordering != kSequentiallyConsistent) {
             return;
         }
         const bool is_tg = (aspace == kAddrSpaceThreadgroup || aspace == kAddrSpaceObjectPayload);
@@ -337,7 +398,10 @@ struct AirToNirConverter {
                             bool src_is_ro,
                             bool src_is_hw_cbuf,
                             uint8_t src_cbuf_bank,
-                            uint32_t total_bytes);
+                            uint32_t total_bytes,
+                            bool src_volatile = false,
+                            bool dst_volatile = false,
+                            nir_def *readable = nullptr);
     void mark_scratch_regions_dynamic(uint64_t mask) {
         if (!scratch_layout) {
             return;
@@ -361,7 +425,14 @@ struct AirToNirConverter {
 
     std::unordered_set<uint32_t> defined_func_const_globals;
 
-    std::unordered_map<uint32_t, nir_variable *> const_global_temp_vars;
+    std::unordered_set<nir_def *> unavailable_values;
+
+    nir_def *unavailable_input(unsigned components, unsigned bits) {
+        // A live register must survive specialization. NIR can discard undef inputs at a branch or phi.
+        auto *reg = nir_decl_reg(&b, components, bits, 0);
+        unavailable_values.insert(reg);
+        return nir_load_reg(&b, reg);
+    }
 
     std::unordered_map<uint32_t, uint32_t> const_global_rodata_offsets;
 
@@ -410,7 +481,6 @@ struct AirToNirConverter {
         multi_block = fn.blocks.size() > 1;
     }
 
-    void serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) const;
     nir_def *bytes_to_nir_imm(const uint8_t *src, size_t src_sz, unsigned comps, unsigned bits) {
         nir_const_value cv[16] {};
         const unsigned n = std::min<unsigned>(comps, 16u);
@@ -436,20 +506,21 @@ struct AirToNirConverter {
     }
 
     void init_and_eval_const_globals();
-    bool is_const_global_temp(uint32_t gid) const {
-        auto git = const_global_bytes.find(gid);
-        return git != const_global_bytes.end() && git->second.size() <= 64u;
-    }
-
-    nir_def *ensure_const_global_backing(uint32_t gid, bool &out_is_temp_var);
-    nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr, nir_variable *&lut);
-    nir_def *load_from_const_temp_var(
-        nir_variable *var, nir_def *byte_off, unsigned comps, unsigned bits, uint32_t align);
-    bool decode_const_gep(const AirValue &v, uint32_t &out_base_vid, uint64_t &out_byte_off) const;
+    nir_def *ensure_const_global_backing(uint32_t gid);
+    nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr);
     uint32_t get_ptr_space(uint32_t vid) const;
     nir_def *materialize_const(const AirValue &v);
     nir_def *lookup_function_constant(uint32_t fc_index, uint32_t elem_ty);
+    void reject_stage_input() {
+        err = "invalid or unresolved fragment input address";
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+    }
+
     nir_def *get_val(uint32_t vid) {
+        if (stage_in_vars.count(vid)) {
+            reject_stage_input();
+            return nir_undef(&b, 1, 32);
+        }
         auto it = ssa_map.find(vid);
         if (it != ssa_map.end() && it->second) {
             return it->second;
@@ -465,8 +536,19 @@ struct AirToNirConverter {
         return materialize_const(*v);
     }
 
-    AggLeafMeta capture_leaf_meta(uint32_t vid) const;
+    // Inline arguments, returns and aggregate fields transport the binding separately from the NIR value.
+    nir_def *get_carried_val(uint32_t vid) {
+        auto it = stage_in_vars.find(vid);
+        if (it == stage_in_vars.end() || !it->second.var)
+            return get_val(vid);
+        const auto *v = get_value(mod, &fn, vid);
+        return nir_undef(&b, 1, scalar_bit_size(mod, v ? v->type_id : kInvalidId));
+    }
+
+    AggLeafMeta capture_leaf_meta(uint32_t vid);
     void apply_leaf_meta(uint32_t vid, const AggLeafMeta &m) {
+        if (m.shared.offset != kInvalidId)
+            shared_ranges[vid] = m.shared;
         if (m.has_addrspace) {
             ptr_addrspace[vid] = m.addrspace;
         }
@@ -496,6 +578,8 @@ struct AirToNirConverter {
             out.has_addrspace = true;
             out.addrspace = a.addrspace;
         }
+        if (a.shared.offset == b_meta.shared.offset)
+            out.shared = a.shared;
         out.is_readonly = a.is_readonly && b_meta.is_readonly;
         out.known_align = std::min(a.known_align, b_meta.known_align);
         const uint32_t ma = a.max_align ? a.max_align : 16u;
@@ -508,11 +592,8 @@ struct AirToNirConverter {
         if (a.samp_slot == b_meta.samp_slot) {
             out.samp_slot = a.samp_slot;
         }
-        if (a.stage_in.var &&
-            a.stage_in.var == b_meta.stage_in.var &&
-            a.stage_in.comp_offset == b_meta.stage_in.comp_offset) {
+        if (a.stage_in == b_meta.stage_in)
             out.stage_in = a.stage_in;
-        }
         return out;
     }
 
@@ -578,21 +659,14 @@ struct AirToNirConverter {
     bool fn_may_write_global_memory(const AirFunction &cur_fn,
                                     const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
                                     std::unordered_set<uint32_t> &active_fns,
-                                    int depth) const;
+                                    int depth,
+                                    std::vector<uint32_t> *destinations = nullptr) const;
+    void analyze_disjoint_buffers();
     bool fn_param_may_be_written_or_escape(const AirFunction &cur_fn,
                                            uint32_t root_vid,
                                            std::unordered_set<uint64_t> &active_pairs,
-                                           int depth) const;
-    bool fn_param_reads_precede_all_global_writes(const AirFunction &cur_fn,
-                                                  uint32_t root_vid,
-                                                  const std::unordered_map<uint32_t, uint32_t> &seed_aspaces) const;
-    bool fn_params_reads_precede_all_global_writes(const AirFunction &cur_fn,
-                                                   const std::unordered_set<uint32_t> &root_vids,
-                                                   const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
-                                                   std::unordered_set<uint32_t> &active_fns,
-                                                   int depth,
-                                                   bool *out_reads_any,
-                                                   bool *out_writes_any) const;
+                                           int depth,
+                                           bool *ordered_read = nullptr) const;
     struct HwCbufCand {
         uint32_t arg_vid = kInvalidId;
         uint32_t slot = 0;
@@ -613,34 +687,47 @@ struct AirToNirConverter {
                             int depth) const;
     void analyze_hw_cbuf_args(const std::unordered_map<uint32_t, const AirArgDesc *> &by_arg);
     void populate_entry_args();
-    nir_variable *get_or_create_output_var(uint32_t out_idx, uint32_t val_ty);
+    nir_variable *get_or_create_output_var(uint32_t out_idx, uint32_t val_ty, uint32_t element = 0);
+    void reflect_output(const nir_variable *v, uint32_t user, const char *attribute);
     void emit_return_outputs(const AirInst &inst);
+    enum FastMathFlag : uint32_t {
+        Fast = 1u << 0,
+        NoNaNs = 1u << 1,
+        NoInfs = 1u << 2,
+        NoSignedZeros = 1u << 3,
+        AllowReciprocal = 1u << 4,
+        AllowContract = 1u << 5,
+        AllowReassoc = 1u << 7,
+    };
     static uint32_t air_fmf_to_nir_fp_ctrl(uint32_t fmf) {
-        if ((fmf & 0x01u) != 0u) {
+        if ((fmf & Fast) != 0u) {
             return nir_fp_fast_math;
         }
         uint32_t ctrl = 0u;
-        if ((fmf & 0x08u) == 0u)
+        if ((fmf & NoSignedZeros) == 0u)
             ctrl |= nir_fp_preserve_signed_zero;
-        if ((fmf & 0x04u) == 0u)
+        if ((fmf & NoInfs) == 0u)
             ctrl |= nir_fp_preserve_inf;
-        if ((fmf & 0x02u) == 0u)
+        if ((fmf & NoNaNs) == 0u)
             ctrl |= nir_fp_preserve_nan;
-        if ((fmf & 0x20u) == 0u)
+        if ((fmf & AllowContract) == 0u)
             ctrl |= nir_fp_no_contract | nir_fp_no_transform;
-        if ((fmf & 0x80u) == 0u)
+        if ((fmf & AllowReassoc) == 0u)
             ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
-        if ((fmf & 0x10u) == 0u)
+        if ((fmf & AllowReciprocal) == 0u)
             ctrl |= nir_fp_no_transform;
         return ctrl;
     }
 
     nir_def *lower_binop(BinOpKind op, nir_def *lhs, nir_def *rhs, uint32_t fmf = 0u);
+    nir_def *divide(nir_def *num, nir_def *den, bool reciprocal = false);
+    nir_def *convert_float_width(nir_def *src, unsigned bits);
     nir_def *lower_cast(CastKind ck, nir_def *src, uint32_t dst_ty, uint32_t src_ty = kInvalidId);
     nir_def *lower_cmp(uint32_t pred, bool is_fcmp, nir_def *lhs, nir_def *rhs);
     bool resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &out) const;
     nir_def *lower_gep(const AirInst &inst);
     void lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc);
+    nir_intrinsic_op interpolation_op(const AirInst &inst, std::string_view name, const StageInRef &ref) const;
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);
     void emit_inline_return(const AirInst &inst);
     static std::string strip_visible_fn_suffix(const std::string &name);
@@ -657,13 +744,20 @@ struct AirToNirConverter {
                                       const AirModule &callee_mod,
                                       const AirFunction &callee) const;
     bool try_lower_indirect_call(const AirInst &inst);
-    bool try_inline_module_call(const AirInst &inst, const std::string &cname);
+    struct InlineTarget {
+        const AirModule *module;
+        const AirFunction *function;
+        const NVAirCompileOptions *options;
+    };
+    InlineTarget resolve_module_call(const std::string &cname) const;
+    void bind_stage_arguments(const AirInst &inst, AirToNirConverter &sub) const;
     void lower_simdgroup_matrix_call(const AirInst &inst, const std::string &cname);
     void lower_memory_call(const AirInst &inst, bool fill, bool move);
     nir_def *dispatch_size();
     nir_def *group_position();
     nir_def *global_position();
     nir_def *opencl_channel(uint32_t handle, bool order);
+    bool lower_integer_call(const AirInst &inst, const std::string &name);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
     void lower_instruction(const AirInst &inst);
@@ -764,6 +858,10 @@ struct AirToNirConverter {
 
     void store_alloca_agg(nir_deref_instr *d, uint32_t ty_id, const AggValue &av, size_t &cursor);
     void find_escaped_allocas();
+    void propagate_interpolant_spills();
+    StageInRef stage_input_alias(const AirInst &inst) const;
+    bool stage_call_result(const AirInst &inst, StageFields &fields) const;
+    bool propagate_stage_inputs(StageFields *returned = nullptr);
     void propagate_pointer_provenance();
     void run_body();
     NVAirStatus run() {
@@ -772,6 +870,10 @@ struct AirToNirConverter {
             return fatal_status;
         }
 
+        if (shared_capacity) {
+            b.cursor = nir_before_impl(b.impl);
+            nir_store_var(&b, shared_capacity, nir_imm_int(&b, nir->info.shared_size), 1);
+        }
         if (nir->info.stage == MESA_SHADER_FRAGMENT) {
             nir_lower_returns(nir);
         }
@@ -781,17 +883,43 @@ struct AirToNirConverter {
         nir_opt_copy_prop_vars(nir);
         nir_opt_dead_write_vars(nir);
         nir_lower_vars_to_ssa(nir);
-        for (int pass = 0; pass < 4; ++pass) {
+        for (;;) {
             bool progress = false;
             progress |= nir_opt_copy_prop(nir);
             progress |= nir_opt_constant_folding(nir);
+            if (nir->info.shared_size || !mod.func_const_globals.empty()) {
+                progress |= nir_opt_remove_phis(nir);
+                progress |= nir_opt_algebraic(nir);
+            }
+            if (nir->info.shared_size) {
+                const nir_opt_uub_options options {};
+                progress |= nir_opt_uub(nir, &options);
+            }
             progress |= nir_opt_dce(nir);
             progress |= nir_opt_dead_cf(nir);
             if (!progress) {
                 break;
             }
         }
+        if (!dynamic_shared)
+            nvair_guard_shared(nir);
+        if (!unavailable_values.empty()) {
+            nir_foreach_block(block, b.impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_decl_reg &&
+                        unavailable_values.count(&nir_instr_as_intrinsic(instr)->def)) {
+                        err = "Live disabled argument or sparse residency query";
+                        return NVAIR_ERR_UNSUPPORTED_IR;
+                    }
+                }
+            }
+        }
         nir_shader_gather_info(nir, b.impl);
+        if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output) {
+            err = "Live framebuffer fetch is unsupported";
+            return NVAIR_ERR_UNSUPPORTED_IR;
+        }
         return NVAIR_OK;
     }
 };

@@ -10,14 +10,18 @@
 
 #include "nvair2nir/nvair2nir.h"
 
+#include <atomic>
 #include <cstdint>
+#include <list>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace nvair {
 
-static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
+static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
+static constexpr uint32_t kInvalidId = UINT32_MAX;
 
 enum class TypeKind : uint8_t {
     Void = 0,
@@ -118,6 +122,44 @@ enum class InstOp : uint8_t {
     Freeze,
 };
 
+enum AirCmpPredicate : uint32_t {
+    FCmpFalse = 0,
+    FCmpOeq = 1,
+    FCmpOgt = 2,
+    FCmpOge = 3,
+    FCmpOlt = 4,
+    FCmpOle = 5,
+    FCmpOne = 6,
+    FCmpOrd = 7,
+    FCmpUno = 8,
+    FCmpUeq = 9,
+    FCmpUgt = 10,
+    FCmpUge = 11,
+    FCmpUlt = 12,
+    FCmpUle = 13,
+    FCmpUne = 14,
+    FCmpTrue = 15,
+    ICmpEq = 32,
+    ICmpNe = 33,
+    ICmpUgt = 34,
+    ICmpUge = 35,
+    ICmpUlt = 36,
+    ICmpUle = 37,
+    ICmpSgt = 38,
+    ICmpSge = 39,
+    ICmpSlt = 40,
+    ICmpSle = 41,
+};
+
+enum AirConstExprOp : uint32_t {
+    ConstCast = 11,
+    ConstOldGep = 12,
+    ConstInboundsGep = 20,
+    ConstOldInrangeGep = 24,
+    ConstInrangeGep = 31,
+    ConstGep = 32,
+};
+
 enum class BinOpKind : uint8_t {
     Add = 0,
     Sub = 1,
@@ -173,6 +215,14 @@ enum class AtomicOpKind : uint8_t {
     FMin = 14,
 };
 
+// LLVM bitcode encodes acquire through seq_cst one below the in-memory AtomicOrdering values.
+enum BitcodeOrdering : uint32_t {
+    kAcquire = 3,
+    kRelease = 4,
+    kAcquireRelease = 5,
+    kSequentiallyConsistent = 6,
+};
+
 struct AirInst {
     InstOp op = InstOp::Nop;
     uint32_t result_val = kInvalidId;
@@ -218,6 +268,7 @@ struct AirFunction {
 
 struct AirModule;
 
+bool is_float_type(const AirModule &mod, uint32_t ty_id);
 const AirValue *get_value(const AirModule &mod, const AirFunction *fn, uint32_t id);
 
 enum class MdKind : uint8_t {
@@ -264,12 +315,14 @@ struct AirModule {
     std::unordered_map<std::string, std::vector<uint32_t>> named_metadata;
     std::unordered_map<uint32_t, uint32_t> func_const_globals;
     std::unordered_map<uint32_t, std::string> func_const_names;
+    std::vector<uint32_t> required_constants;
     std::unordered_map<uint32_t, AirParamAttrGroup> param_attr_groups;
     std::vector<std::vector<uint32_t>> param_attr_lists;
 
     uint32_t find_function(const std::string &name) const;
     AirParamAttr get_param_attr(uint32_t param_attr_id, uint32_t param_index) const;
     uint64_t type_size_bytes(uint32_t ty_id) const;
+    uint64_t function_constant_size(uint32_t ty_id) const;
     uint64_t type_align_bytes(uint32_t ty_id) const;
     uint64_t struct_field_offset(uint32_t struct_ty, uint32_t field_idx) const;
 };
@@ -305,12 +358,14 @@ enum class ArgSemantic : uint8_t {
     PrimitiveId,
     PointCoord,
     BarycentricCoord,
+    Framebuffer,
     Layer,
     ViewportIndex,
     BufferSize,
     ObjectPayload,
     Mesh,
     MeshGridProperties,
+    VisibleFunctionTable,
     Unused,
 };
 
@@ -342,6 +397,8 @@ enum class DepthQual : uint8_t {
 };
 
 struct AirArgDesc {
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
     uint32_t arg_index = 0;
     ArgSemantic semantic = ArgSemantic::Unknown;
     NVAirAccess access = NVAIR_ACCESS_READ;
@@ -349,6 +406,7 @@ struct AirArgDesc {
     InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
     uint32_t location_global_val = kInvalidId;
+    bool has_location = false;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
     uint32_t elem_size = 0;
@@ -369,6 +427,9 @@ struct AirArgDesc {
 };
 
 struct AirOutDesc {
+    uint32_t location_global_val = kInvalidId;
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
     uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
@@ -384,6 +445,9 @@ struct AirOutDesc {
 };
 
 struct AirEntryPoint {
+    uint32_t max_mesh_workgroups = 0;
+    NVAirObjectStorage object_storage {};
+    bool metal_instance_id = false;
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;
     std::string name;
@@ -408,6 +472,12 @@ struct MetallibSlice {
     size_t bitcode_size = 0;
 };
 
+uint64_t hash_visible_function(
+    const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts);
+bool valid_function_constants(const NVAirFunctionConstant *constants, uint32_t count);
+NVAirStatus select_library_function(
+    const uint8_t *&data, size_t &size, const char *name, NVAirStage &stage, std::string &err);
+
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
@@ -415,9 +485,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
-NVAirStatus decode_air_entry_points(const AirModule &mod,
-                                    std::vector<AirEntryPoint> &out_entries,
-                                    std::string &out_err);
+NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &out_entries, std::string &out_err);
 
 NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
                                    const char *entry_name,
@@ -462,16 +530,37 @@ struct CacheRecord {
     std::string asm_str;
 };
 
+class ShaderCache {
+    struct Entry {
+        uint8_t key[sizeof(NVAirShaderResult::cache_key)];
+        CacheRecord record;
+        size_t bytes;
+    };
+    std::mutex mutex;
+    std::list<Entry> entries;
+    size_t bytes = 0;
+
+public:
+    static constexpr size_t kByteBudget = 32u * 1024u * 1024u;
+#ifdef DEBUG
+    bool count_hits = false;
+    uint64_t memory_hits = 0;
+    std::atomic<uint64_t> bitcode_parses {0};
+#endif
+    bool load(const uint8_t *key, CacheRecord &out);
+    void store(const uint8_t *key, CacheRecord &&record);
+};
+
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);
 
 void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res);
 
-void compute_compile_cache_key(uint8_t sm,
-                               uint16_t chipset,
-                               const uint8_t *bitcode,
-                               size_t bitcode_size,
-                               const NVAirCompileOptions *opts,
-                               uint8_t out_key[32]);
+__attribute__((visibility("hidden"))) void compute_compile_cache_key(uint8_t sm,
+                                                                     uint16_t chipset,
+                                                                     const uint8_t *bitcode,
+                                                                     size_t bitcode_size,
+                                                                     const NVAirCompileOptions *opts,
+                                                                     uint8_t out_key[32]);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 

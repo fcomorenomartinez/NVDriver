@@ -18,16 +18,37 @@
 extern "C" {
 #endif
 
-#define NVMTL_MAX_COLOR_TARGETS 8u
+#define NVMTL_MIN_SM 75u
+#define NVMTL_MAX_COLOR_TARGETS NVAIR_MAX_COLOR_TARGETS
+#define NVMTL_MAX_VIEWPORTS 16u
+#define NVMTL_MESH_SHARED_LINE_BYTES 128u
+#define NVMTL_MAX_OBJECT_SHARED_BYTES (((1u << 9) - 1u) * NVMTL_MESH_SHARED_LINE_BYTES)
 #define NVMTL_MAX_MIP_LEVELS 16u
 #define NVMTL_MAX_VERTEX_ATTRIBS 31u
 #define NVMTL_MAX_VERTEX_STREAMS 31u
+enum {
+    NVMTL_MAX_2D_DIMENSION = 16384,
+    NVMTL_MAX_3D_DIMENSION = 2048,
+    NVMTL_MAX_ARRAY_LAYERS = 2048,
+    NVMTL_CUBE_FACES = NV_TEXTURE_CUBE_FACES,
+    NVMTL_SAMPLE_COORD_BITS = 4,
+    NVMTL_SAMPLE_GRID = 1u << NVMTL_SAMPLE_COORD_BITS,
+    NVMTL_LOGIC_OP_MASK = 15,
+    NVMTL_WRITE_RED = 1u << 0,
+    NVMTL_WRITE_GREEN = 1u << 1,
+    NVMTL_WRITE_BLUE = 1u << 2,
+    NVMTL_WRITE_ALPHA = 1u << 3,
+    NVMTL_WRITE_ALL = NVMTL_WRITE_RED | NVMTL_WRITE_GREEN | NVMTL_WRITE_BLUE | NVMTL_WRITE_ALPHA,
+};
+
 #define NVMTL_TIC_SIZE 32u
 #define NVMTL_TSC_SIZE 32u
 
 #define NVMTL_KERNEL_CMD_GPFIFO_SUBMIT 0x00010000u
 #define NVMTL_KERNEL_CMD_STAMP_RELEASE 0x00010001u
 #define NVMTL_KERNEL_CMD_SYNC_RESOURCE 0x00010002u
+#define NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS 0x00010003u
+#define NVMTL_PTE_REQUIREMENTS_VERSION 1u
 #define NVMTL_GPFIFO_FLAG_SYNC (1u << 0)
 
 #define NVMTL_SYNC_OP_VID_TO_SYS 0u
@@ -39,6 +60,8 @@ extern "C" {
 #define NVMTL_SUBMIT_FLAG_SYSMEM_WRITE (1u << 2)
 #define NVMTL_SUBMIT_FLAG_ASYNC_COPY (1u << 3)
 #define NVMTL_SUBMIT_FLAG_COMPUTE_ONLY (1u << 4)
+#define NVMTL_SUBMIT_FLAG_REUSE_CHANNEL (1u << 5)
+#define NVMTL_SUBMIT_FLAG_INIT_CHANNEL (1u << 6)
 
 #define NVMTL_STAGE_BIT_VERTEX (1u << 0)
 #define NVMTL_STAGE_BIT_FRAGMENT (1u << 1)
@@ -79,6 +102,7 @@ typedef enum NVMTLAddressMode {
     NVMTL_ADDR_MIRROR_REPEAT = 3,
     NVMTL_ADDR_CLAMP_TO_ZERO = 4,
     NVMTL_ADDR_CLAMP_TO_BORDER = 5,
+    NVMTL_ADDR_CLAMP_TO_HALF_BORDER = 6,
 } NVMTLAddressMode;
 
 typedef enum NVMTLFilter {
@@ -184,7 +208,39 @@ typedef enum NVMTLBorderColor {
     NVMTL_BORDER_TRANSPARENT_BLACK = 0,
     NVMTL_BORDER_OPAQUE_BLACK = 1,
     NVMTL_BORDER_OPAQUE_WHITE = 2,
+    NVMTL_BORDER_CUSTOM = 3,
 } NVMTLBorderColor;
+
+typedef struct NVMTLZcullInfo {
+    uint32_t widthAlignPixels;
+    uint32_t heightAlignPixels;
+    uint32_t pixelSquaresByAliquots;
+    uint32_t aliquotTotal;
+    uint32_t zcullRegionByteMultiplier;
+    uint32_t zcullRegionHeaderSize;
+    uint32_t zcullSubregionHeaderSize;
+    uint32_t subregionCount;
+    uint32_t subregionWidthAlignPixels;
+    uint32_t subregionHeightAlignPixels;
+} NVMTLZcullInfo;
+
+enum {
+    NVMTL_ZCULL_MAX_SUBREGIONS = 16,
+    NVMTL_ZCULL_MAX_DWORDS = 31 + NVMTL_ZCULL_MAX_SUBREGIONS + 6 + 4,
+    NVMTL_ZCULL_END_DWORDS = 4,
+};
+
+typedef struct NVMTLZcullLayout {
+    uint32_t width;
+    uint32_t height;
+    uint32_t normalized;
+    uint32_t aliquots;
+    uint32_t size;
+    uint32_t alignment;
+    uint32_t count;
+    uint32_t algorithm;
+    uint32_t subregions[NVMTL_ZCULL_MAX_SUBREGIONS];
+} NVMTLZcullLayout;
 
 typedef struct NVMTLDeviceInfo {
     uint8_t sm;
@@ -201,6 +257,7 @@ typedef struct NVMTLDeviceInfo {
     uint64_t vram_bytes;
     char chip_name[64];
     uint64_t nv_dev_raw[40];
+    NVMTLZcullInfo zcull;
 } NVMTLDeviceInfo;
 
 #define NVMTL_PIXEL_FORMAT_ARGB8_UNORM 84u
@@ -253,6 +310,7 @@ typedef struct NVMTLTextureLayout {
     uint32_t mip_levels;
     uint32_t sample_count;
     bool is_linear;
+    uint8_t compressed_pte_kind;
     uint64_t size_bytes;
     uint64_t array_stride_bytes;
     uint32_t align_bytes;
@@ -299,6 +357,8 @@ typedef struct NVMTLSamplerDesc {
     NVMTLCompareFunc compare_func;
     NVMTLBorderColor border_color;
     bool force_seams_on_cubemaps;
+    bool integer_border;
+    uint32_t border_components[4];
 } NVMTLSamplerDesc;
 
 typedef struct NVMTLTscDesc {
@@ -325,10 +385,11 @@ typedef struct NVMTLRootCbuf {
         uint32_t sample_locs[4];
         uint32_t dispatch_tg[4];
     };
-    uint32_t sample_masks[4];
+    uint32_t sample_masks[NV_ROOT_CBUF_SAMPLE_MASK_WORDS];
     uint64_t printf_buf;
     uint64_t rodata_va;
-    uint8_t pad3[0x10];
+    uint32_t sample_count;
+    uint8_t pad3[NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET - NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET - sizeof(uint32_t)];
     uint32_t inline_samplers[NV_ROOT_CBUF_MAX_INLINE_SAMPLERS];
 } NVMTLRootCbuf;
 
@@ -353,6 +414,7 @@ typedef struct NVMTLColorAttachmentHW {
     bool enabled;
     bool is_compressed;
     const NVMTLTextureLayout *layout;
+    uint64_t mtl_pixel_format;
     uint64_t gpu_va;
     uint32_t mip_level;
     uint32_t base_slice;
@@ -458,12 +520,14 @@ typedef struct NVMTLRenderPipelineHW {
     bool point_size_output_vs;
     bool point_coord_lower_left;
     bool depth_stencil_write_disabled;
+    uint16_t disabled_samples;
     uint32_t sample_count;
     uint32_t color_count;
     NVMTLBlendAttachmentHW blend[NVMTL_MAX_COLOR_TARGETS];
     uint32_t num_vertex_attribs;
     NVMTLVertexAttribHW vertex_attribs[NVMTL_MAX_VERTEX_ATTRIBS];
     NVMTLVertexStreamLayoutHW vertex_streams[NVMTL_MAX_VERTEX_STREAMS];
+    NVAirRenderTargetFormats formats;
 } NVMTLRenderPipelineHW;
 
 typedef struct NVMTLStencilFaceHW {
@@ -515,7 +579,7 @@ typedef struct NVMTLHW3DState {
     bool pipeline_is_mesh;
     bool ds_write_disabled;
     bool prim_restart_override;
-    bool prim_restart_override_enable;
+    bool primitive_restart_enabled;
     uint32_t prim_restart_override_index;
     bool indexed_prim_restart_valid;
     uint32_t indexed_prim_restart_index;
@@ -547,7 +611,16 @@ typedef struct NVMTLCopySurface {
     uint32_t y;
     uint32_t z;
     uint32_t aspect;
+    uint64_t scratch_va;
+    size_t scratch_bytes;
 } NVMTLCopySurface;
+
+typedef struct NVMTLCopyRequirements {
+    size_t dwords;
+    uint32_t scratch_pitch;
+    uint32_t scratch_rows;
+    uint32_t linear_bpp;
+} NVMTLCopyRequirements;
 
 typedef struct NVMTLPushBuf {
     uint32_t *base;
@@ -587,10 +660,11 @@ bool nvmtl_compute_slm_layout(const NVMTLDeviceInfo *dev,
                               uint64_t *out_bytes_per_tpc,
                               uint64_t *out_total_bytes);
 
-bool nvmtl_format_lookup(uint64_t mtl_pixel_format, NVMTLFormatInfo *out);
 bool nvmtl_format_lookup_for_device(const NVMTLDeviceInfo *dev, uint64_t mtl_pixel_format, NVMTLFormatInfo *out);
 
 bool nvmtl_texture_layout_init(const NVMTLDeviceInfo *dev, const NVMTLTextureDesc *desc, NVMTLTextureLayout *out);
+
+bool nvmtl_texture_view_compatible(const NVMTLTextureLayout *layout, const NVMTLFormatInfo *view);
 
 bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
                             const NVMTLTextureLayout *layout,
@@ -692,14 +766,26 @@ bool nvmtl_emit_compute_cache_flush(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb
 
 bool nvmtl_emit_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
+bool nvmtl_emit_compute_wfi(NVMTLPushBuf *pb);
+
 bool nvmtl_emit_compute_barrier_scoped(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool flush_data, bool inv_data, bool inv_tex, bool inv_const);
 
 bool nvmtl_emit_copy_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
+void nvmtl_pack_sample_positions(const NVMTLRenderPassDesc *rp, uint32_t words[4]);
+bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp);
+bool nvmtl_preflight_zcull(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);
+bool nvmtl_zcull_layout(const NVMTLDeviceInfo *dev, uint32_t width, uint32_t height, NVMTLZcullLayout *out);
+bool nvmtl_zcull_address_valid(const NVMTLZcullLayout *layout, uint64_t address);
+bool nvmtl_emit_zcull_begin(
+    NVMTLPushBuf *pb, const NVMTLZcullLayout *layout, uint64_t address, bool z32, bool reverse, bool load);
+bool nvmtl_emit_zcull_end(NVMTLPushBuf *pb, bool store);
+
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp);
 
 bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
+bool nvmtl_emit_render_template(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPipelineHW *pipe);
 
 bool nvmtl_emit_viewport(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint32_t index, const NVMTLViewport *vp);
 
@@ -776,13 +862,18 @@ bool nvmtl_emit_draw_indexed_indirect(const NVMTLDeviceInfo *dev,
                                       uint64_t indirect_va,
                                       uint64_t vs_cb0_va);
 
+static inline bool nvmtl_valid_mesh_grid(uint64_t x, uint64_t y, uint64_t z) {
+    return x && y && z && x <= (1u << 22) && y <= UINT16_MAX && z <= UINT16_MAX && x * y * z <= (1u << 22);
+}
+
 bool nvmtl_emit_draw_mesh(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
 
 bool nvmtl_emit_draw_mesh_indirect(const NVMTLDeviceInfo *dev,
                                    NVMTLPushBuf *pb,
                                    uint64_t indirect_va,
-                                   uint64_t first_stage_cb0_va);
+                                   uint64_t first_stage_cb0_va,
+                                   const uint32_t threads[3]);
 
 bool nvmtl_emit_compute_dispatch(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t qmd_gpu_va);
 
@@ -792,6 +883,14 @@ bool nvmtl_emit_copy_buffer(
 bool nvmtl_emit_fill_buffer(
     const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, uint64_t dst_va, uint64_t size_bytes, uint8_t value);
 
+bool nvmtl_copy_texture_requirements(const NVMTLDeviceInfo *dev,
+                                     const NVMTLCopySurface *src,
+                                     const NVMTLCopySurface *dst,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t layers,
+                                     NVMTLCopyRequirements *out);
+
 bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                              NVMTLPushBuf *pb,
                              const NVMTLCopySurface *src,
@@ -799,6 +898,8 @@ bool nvmtl_emit_copy_texture(const NVMTLDeviceInfo *dev,
                              uint32_t width_px,
                              uint32_t height_px,
                              uint32_t depth_or_layers);
+
+bool nvmtl_emit_render_transition(NVMTLPushBuf *pb, bool pass_invalidates_texture);
 
 bool nvmtl_emit_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
@@ -812,10 +913,15 @@ bool nvmtl_emit_fence_release(const NVMTLDeviceInfo *dev,
                               NVMTLFenceEngine engine,
                               uint32_t stage_mask,
                               uint64_t sem_va,
-                              uint32_t value);
+                              uint32_t value,
+                              uint32_t **out_payload);
 
-bool nvmtl_emit_fence_acquire(
-    const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, NVMTLFenceEngine engine, uint64_t sem_va, uint32_t value);
+bool nvmtl_emit_fence_acquire(const NVMTLDeviceInfo *dev,
+                              NVMTLPushBuf *pb,
+                              NVMTLFenceEngine engine,
+                              uint64_t sem_va,
+                              uint32_t value,
+                              uint32_t **out_payload);
 
 bool nvmtl_emit_occlusion_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
 
@@ -834,6 +940,7 @@ bool nvmtl_emit_indirect_push_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *
 
 void nvmtl_icb_fill_compute_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbComputePrepParams *params);
 
+__attribute__((visibility("hidden"))) void nvmtl_icb_render_draw_state(uint32_t words[4]);
 void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPrepParams *params);
 
 size_t nvmtl_encode_gpfifo_kernel_cmd(void *dst,

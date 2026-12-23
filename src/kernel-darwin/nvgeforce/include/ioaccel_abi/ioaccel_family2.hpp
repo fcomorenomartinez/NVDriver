@@ -453,17 +453,17 @@ protected:
 };
 static_assert(sizeof(IOAccelBlockFence) == 224, "ABI sizeof mismatch for IOAccelBlockFence");
 
-class IOAccelFenceMachine : public OSObject {
-    OSDeclareDefaultStructors(IOAccelFenceMachine);
-
+// Size varies across OS releases, so callers only use kernel-owned pointers.
+class IOAccelFenceMachine final : public OSObject {
 public:
+    IOAccelFenceMachine() = delete;
+    IOAccelFenceMachine(const IOAccelFenceMachine &) = delete;
+    IOAccelFenceMachine &operator=(const IOAccelFenceMachine &) = delete;
+    static void *operator new(size_t) = delete;
+
     void guiltyForHardwareReset(IOAccelCommandQueue *, unsigned int);
     void setErrorOnEventFenceWithID(IOAccelSubmitter2 *, unsigned long long, unsigned int);
-
-protected:
-    uint8_t _ioaccel_opaque_IOAccelFenceMachine[128];
 };
-static_assert(sizeof(IOAccelFenceMachine) == 144, "ABI sizeof mismatch for IOAccelFenceMachine");
 
 class IOAccelDisplayMachine : public IOService {
     OSDeclareAbstractStructors(IOAccelDisplayMachine);
@@ -589,6 +589,13 @@ protected:
     uint8_t _ioaccel_opaque_IOAccelDisplayPipeGammaTable2[16];
 };
 
+class IOAccelDisplayPipePreCSCLinearizationVID {
+public:
+    uint32_t getPlane() const;
+    uint64_t getType() const;
+    uint64_t getConfigurationID() const;
+};
+
 class IOAccelDisplayPipeTransaction2 : public OSObject {
     OSDeclareDefaultStructors(IOAccelDisplayPipeTransaction2);
 
@@ -610,6 +617,7 @@ public:
     uint32_t getTransactionOptions() const;
     uint32_t getPlaneTransactionOptions(unsigned int plane) const;
     uint64_t getTimeStamp() const;
+    const IOAccelDisplayPipePreCSCLinearizationVID *getPipePreCSCLinearizationVID() const;
     IOAccelDisplayPipeGammaTable2 *getPipePreGammaTable() const;
     IOAccelDisplayPipeGammaTable2 *getPipePostGammaTable() const;
     IOAccelDisplayPipeGammaTable2 *getPlaneGammaTable(unsigned int plane) const;

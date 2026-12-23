@@ -8,12 +8,31 @@
 #include "air_nir_bridge.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "compiler/nir/nir.h"
+#include "nouveau/headers/nvidia/classes/clc3c0.h"
+#include "nouveau/headers/nvidia/classes/clc597.h"
+#include "nouveau/headers/nvidia/classes/clc5c0.h"
+#include "nouveau/headers/nvidia/classes/clc6c0.h"
+#include "nouveau/headers/nvidia/classes/clcbc0.h"
+
+#include "nouveau/compiler/nak_private.h"
 
 namespace nvair {
+
+static constexpr uint32_t kCrsAlignMask = 512u - 1;
+static constexpr uint32_t kLocalSizeMask = (1u << 24) - 1;
+static constexpr uint32_t kGsVertexLimit = (1u << 12) - 1;
+static constexpr uint64_t kProgramAlignMask = 256u - 1;
+static constexpr uint32_t kSmemAlignMask = 256u - 1;
+static constexpr uint64_t kCbufAddressAlignMask = 64u - 1;
+static constexpr uint32_t kCbufSizeAlignMask = 16u - 1;
+static constexpr uint32_t kSlmAlignMask = 16u - 1;
 
 static bool is_valid_bit_size(unsigned bits) {
     return bits == 1u || bits == 8u || bits == 16u || bits == 32u || bits == 64u;
@@ -192,9 +211,14 @@ static bool validate_alu_instr(const nir_alu_instr *alu, std::string &out_err) {
             return false;
         }
     }
+    const bool word_op = alu->op == nir_op_prmt_nv || alu->op == nir_op_shfr || alu->op == nir_op_urol;
     const unsigned nsrcs = op_info.num_inputs;
     for (unsigned i = 0u; i < nsrcs; ++i) {
         if (!validate_src_shape(alu->src[i].src, out_err)) {
+            return false;
+        }
+        if (word_op && (alu->def.bit_size != 32 || alu->src[i].src.ssa->bit_size != 32)) {
+            out_err = "NAK pre-flight: expected 32-bit permute or funnel operands";
             return false;
         }
         if (nir_alu_type_get_base_type(op_info.input_types[i]) == nir_type_float) {
@@ -232,7 +256,109 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
         }
     }
 
+    if (nir_intrinsic_has_offset_shift_nv(intrin)) {
+        constexpr unsigned wordShift = std::countr_zero(sizeof(uint32_t));
+        constexpr unsigned vectorShift = std::countr_zero(sizeof(uint32_t) * 4);
+        const unsigned shift = nir_intrinsic_offset_shift_nv(intrin);
+        if (shift && (shift < wordShift || shift > vectorShift)) {
+            out_err = "NAK pre-flight: invalid shared memory offset shift";
+            return false;
+        }
+    }
+    if (post_lower &&
+        (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) &&
+        (intrin->intrinsic == nir_intrinsic_store_shared || intrin->intrinsic == nir_intrinsic_store_task_payload)) {
+        // ISBE stores require complete, aligned words. Partial writes cannot use shared-memory atomics here.
+        const unsigned bytes = intrin->src[0].ssa->bit_size / 8u;
+        const unsigned mask = nir_intrinsic_write_mask(intrin);
+        const unsigned align = nir_intrinsic_align_mul(intrin);
+        const unsigned offset = nir_intrinsic_align_offset(intrin);
+        for (unsigned i = 0; i < intrin->num_components;) {
+            if (!(mask & (1u << i))) {
+                ++i;
+                continue;
+            }
+            const unsigned start = i;
+            do {
+                ++i;
+            } while (i < intrin->num_components && (mask & (1u << i)));
+            if (!bytes || align < 4u || (offset + start * bytes) % 4u || (i - start) * bytes % 4u) {
+                out_err = "NAK pre-flight: mesh shared stores require aligned 32-bit words";
+                return false;
+            }
+        }
+    }
+
     switch (intrin->intrinsic) {
+    case nir_intrinsic_load_global_nv:
+    case nir_intrinsic_store_global_nv:
+    case nir_intrinsic_load_shared_nv:
+    case nir_intrinsic_store_shared_nv:
+    case nir_intrinsic_load_scratch_nv:
+    case nir_intrinsic_store_scratch_nv: {
+        const bool global =
+            intrin->intrinsic == nir_intrinsic_load_global_nv || intrin->intrinsic == nir_intrinsic_store_global_nv;
+        const unsigned addrBits = nir_alu_type_get_type_size(global ? nir_type_uint64 : nir_type_uint32);
+        const auto *addr = &intrin->src[info.has_dest ? 0 : 1];
+        for (unsigned i = 0; i < 2; ++i) {
+            if (addr[i].ssa->num_components != 1 || addr[i].ssa->bit_size != addrBits) {
+                out_err = "NAK pre-flight: invalid lowered memory address";
+                return false;
+            }
+        }
+        if (intrin->intrinsic == nir_intrinsic_load_global_nv &&
+            (intrin->src[2].ssa->num_components != 1 || intrin->src[2].ssa->bit_size != 1)) {
+            out_err = "NAK pre-flight: expected scalar global load predicate";
+            return false;
+        }
+        const auto *value = info.has_dest ? &intrin->def : intrin->src[0].ssa;
+        const unsigned bytes = value->num_components * (value->bit_size / CHAR_BIT);
+        const unsigned mul = nir_intrinsic_align_mul(intrin);
+        const unsigned offset = nir_intrinsic_align_offset(intrin);
+        if (!std::has_single_bit(bytes) ||
+            bytes > sizeof(uint32_t) * 4u ||
+            !std::has_single_bit(mul) ||
+            offset >= mul ||
+            mul < bytes ||
+            offset % bytes ||
+            nir_intrinsic_base(intrin) % bytes) {
+            out_err = "NAK pre-flight: invalid lowered memory width or alignment";
+            return false;
+        }
+        return true;
+    }
+    case nir_intrinsic_ddx_coarse:
+    case nir_intrinsic_ddy_coarse:
+        out_err = "NAK pre-flight: coarse derivatives are unsupported";
+        return false;
+    case nir_intrinsic_ddx:
+    case nir_intrinsic_ddy:
+    case nir_intrinsic_ddx_fine:
+    case nir_intrinsic_ddy_fine:
+        if (intrin->def.bit_size != nir_alu_type_get_type_size(nir_type_float32) ||
+            intrin->src[0].ssa->bit_size != intrin->def.bit_size ||
+            intrin->src[0].ssa->num_components != intrin->def.num_components ||
+            (post_lower && intrin->def.num_components != 1)) {
+            out_err = "NAK pre-flight: invalid derivative width or shape";
+            return false;
+        }
+        return true;
+    case nir_intrinsic_barrier: {
+        const auto exec = nir_intrinsic_execution_scope(intrin);
+        const auto mem = nir_intrinsic_memory_scope(intrin);
+        if ((exec > SCOPE_SUBGROUP &&
+             (exec != SCOPE_WORKGROUP || !mesa_shader_stage_uses_workgroup(nir->info.stage))) ||
+            mem == SCOPE_SHADER_CALL ||
+            mem > SCOPE_DEVICE) {
+            out_err = "NAK pre-flight: unsupported barrier scope or stage";
+            return false;
+        }
+        if (mem == SCOPE_NONE && (nir_intrinsic_memory_modes(intrin) & nir_var_mem_shared)) {
+            out_err = "NAK pre-flight: shared memory barrier without memory scope";
+            return false;
+        }
+        return true;
+    }
     case nir_intrinsic_shared_atomic:
         return validate_atomic_intrinsic(intrin, nir, dev->sm, true, false, false, out_err);
     case nir_intrinsic_shared_atomic_nv:
@@ -287,19 +413,22 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
             return true;
         }
         const uint32_t raw_flags = nir_intrinsic_flags(intrin);
-        const uint32_t cmat_type = raw_flags & 0x7u;
-        const uint32_t a_type = (raw_flags >> 3) & 0x1fu;
-        const uint32_t b_type = (raw_flags >> 8) & 0x1fu;
-        const bool sat = ((raw_flags >> 13) & 0x1u) != 0u;
-        // nak_cmat_type: 0=M8N8K16_INT, 1=M16N8K16_INT(SM80+), 2=M16N8K32_INT(SM80+),
-        // 3=M16N8K8_FLOAT, 4=M16N8K16_FLOAT(SM80+).
-        if (cmat_type == 1u || cmat_type == 2u || cmat_type == 4u) {
+        nak_nir_cmat_mul_add_flags flags {};
+        static_assert(sizeof(flags) == sizeof(raw_flags));
+        std::memcpy(&flags, &raw_flags, sizeof(flags));
+        const auto cmat_type = flags.cmat_type;
+        const auto a_type = flags.a_type;
+        const auto b_type = flags.b_type;
+        const bool sat = flags.sat;
+        if (cmat_type == NAK_CMAT_TYPE_M16N8K16_INT ||
+            cmat_type == NAK_CMAT_TYPE_M16N8K32_INT ||
+            cmat_type == NAK_CMAT_TYPE_M16N8K16_FLOAT) {
             if (matrix_k < 16u) {
                 out_err = "NAK pre-flight: unsupported cooperative matrix layout on this target";
                 return false;
             }
         }
-        if (cmat_type == 3u || cmat_type == 4u) {
+        if (cmat_type == NAK_CMAT_TYPE_M16N8K8_FLOAT || cmat_type == NAK_CMAT_TYPE_M16N8K16_FLOAT) {
             const unsigned dst_bits = intrin->def.bit_size;
             if (a_type != GLSL_TYPE_FLOAT16 ||
                 b_type != GLSL_TYPE_FLOAT16 ||
@@ -308,7 +437,9 @@ static bool validate_intrinsic_instr(const nir_intrinsic_instr *intrin,
                 out_err = "NAK pre-flight: invalid HMMA operand/result types";
                 return false;
             }
-        } else if (cmat_type == 0u || cmat_type == 1u || cmat_type == 2u) {
+        } else if (cmat_type == NAK_CMAT_TYPE_M8N8K16_INT ||
+                   cmat_type == NAK_CMAT_TYPE_M16N8K16_INT ||
+                   cmat_type == NAK_CMAT_TYPE_M16N8K32_INT) {
             const bool a_i8 = (a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8);
             const bool b_i8 = (b_type == GLSL_TYPE_INT8 || b_type == GLSL_TYPE_UINT8);
             if (!a_i8 || !b_i8) {
@@ -415,6 +546,10 @@ static bool validate_tex_instr(const nir_tex_instr *tex, const nir_shader *nir, 
     if (!validate_def_shape(&tex->def, out_err)) {
         return false;
     }
+    if (tex->is_sparse) {
+        out_err = "NAK pre-flight: sparse textures are unsupported";
+        return false;
+    }
     if (!is_supported_texop(tex->op)) {
         out_err = "NAK pre-flight: unsupported NIR texture op";
         return false;
@@ -465,7 +600,7 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
         out_err = "NAK pre-flight: null NIR shader or device info";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < 0xc597u || dev->cls_compute < 0xc5c0u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < TURING_A || dev->cls_compute < TURING_COMPUTE_A) {
         out_err = "NAK pre-flight: unsupported target SM or GPU classes";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -495,7 +630,7 @@ NVAirStatus nvair_validate_nir_for_nak(const nir_shader *nir,
         out_err = "NAK pre-flight: task payload size exceeds u16 limit";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (nir->scratch_size > (16u << 20)) {
+    if (nir->scratch_size > kLocalSizeMask - kSlmAlignMask) {
         out_err = "NAK pre-flight: scratch size exceeds safe bound";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
@@ -586,7 +721,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
         out_err = "NAK SPH pre-flight: null device or shader";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < 0xc597u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_eng3d < TURING_A) {
         out_err = "NAK SPH pre-flight: unsupported target SM";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -594,7 +729,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
         out_err = "NAK SPH pre-flight: invalid graphics stage for SPH";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (nir->scratch_size > 0xffffffu - 0xfu) {
+    if (nir->scratch_size > kLocalSizeMask - kSlmAlignMask) {
         out_err = "NAK SPH pre-flight: scratch size exceeds 24-bit SPH SLM field";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
@@ -636,7 +771,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
             out_err = "NAK SPH pre-flight: invalid GS output topology";
             return NVAIR_ERR_UNSUPPORTED_IR;
         }
-        if (nir->info.gs.vertices_out > 0xfffu) {
+        if (nir->info.gs.vertices_out > kGsVertexLimit) {
             out_err = "NAK SPH pre-flight: GS max_output_vertex_count exceeds 12-bit SPH field";
             return NVAIR_ERR_UNSUPPORTED_IR;
         }
@@ -649,13 +784,35 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                 if (instr->type != nir_instr_type_intrinsic) {
                     continue;
                 }
-                const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-                switch (intrin->intrinsic) {
-                case nir_intrinsic_load_input:
-                case nir_intrinsic_load_interpolated_input:
-                case nir_intrinsic_load_per_vertex_input: {
-                    const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-                    const uint32_t comp = nir_intrinsic_component(intrin);
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                const bool input = nir_is_input_load(intrin);
+                const bool load = input || nir_is_output_load(intrin);
+                if (!load &&
+                    intrin->intrinsic != nir_intrinsic_store_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_vertex_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_primitive_output &&
+                    intrin->intrinsic != nir_intrinsic_store_per_view_output)
+                    continue;
+
+                if (load && !input && nir_intrinsic_io_semantics(intrin).fb_fetch_output) {
+                    out_err = "NAK SPH pre-flight: framebuffer fetch is unsupported";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                const nir_def *value = load ? &intrin->def : intrin->src[0].ssa;
+                if (!value || value->bit_size != nir_alu_type_get_type_size(nir_type_uint32)) {
+                    out_err = input ? "NAK SPH pre-flight: stage input must use 32-bit components"
+                                    : "NAK SPH pre-flight: stage output must use 32-bit components";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                // Interpolation deltas return three coefficients for one input component.
+                const unsigned count =
+                    intrin->intrinsic == nir_intrinsic_load_fs_input_interp_deltas ? 1u : value->num_components;
+                if (nir_intrinsic_component(intrin) + count > glsl_get_vector_elements(glsl_vec4_type())) {
+                    out_err = "NAK SPH pre-flight: I/O component range exceeds vec4 slot";
+                    return NVAIR_ERR_UNSUPPORTED_IR;
+                }
+                const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
+                if (input) {
                     if (nir->info.stage == MESA_SHADER_VERTEX) {
                         if (sem.location >= VERT_ATTRIB_GENERIC0 && (sem.location - VERT_ATTRIB_GENERIC0) >= 32u) {
                             out_err = "NAK SPH pre-flight: vertex generic input attribute out of 32-slot range";
@@ -665,17 +822,7 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                         out_err = "NAK SPH pre-flight: generic varying input out of 32-slot SPH range";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }
-                    if (comp + intrin->def.num_components > 4u) {
-                        out_err = "NAK SPH pre-flight: input component range exceeds vec4 slot";
-                        return NVAIR_ERR_UNSUPPORTED_IR;
-                    }
-                    break;
-                }
-                case nir_intrinsic_store_output:
-                case nir_intrinsic_store_per_vertex_output:
-                case nir_intrinsic_store_per_primitive_output: {
-                    const nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
-                    const uint32_t comp = nir_intrinsic_component(intrin);
+                } else {
                     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
                         if (sem.location == FRAG_RESULT_DEPTH || sem.location == FRAG_RESULT_SAMPLE_MASK) {
                             if (sem.dual_source_blend_index != 0u) {
@@ -689,21 +836,13 @@ NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const n
                                 return NVAIR_ERR_UNSUPPORTED_IR;
                             }
                         } else {
-                            out_err = "NAK SPH pre-flight: fragment store_output target invalid for SPH";
+                            out_err = "NAK SPH pre-flight: invalid fragment output target";
                             return NVAIR_ERR_UNSUPPORTED_IR;
                         }
                     } else if (sem.location >= VARYING_SLOT_VAR0 && (sem.location - VARYING_SLOT_VAR0) >= 32u) {
                         out_err = "NAK SPH pre-flight: generic output attribute out of 32-slot SPH range";
                         return NVAIR_ERR_UNSUPPORTED_IR;
                     }
-                    if (comp + intrin->num_components > 4u) {
-                        out_err = "NAK SPH pre-flight: output component range exceeds vec4 slot";
-                        return NVAIR_ERR_UNSUPPORTED_IR;
-                    }
-                    break;
-                }
-                default:
-                    break;
                 }
             }
         }
@@ -720,7 +859,7 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: null argument";
         return NVAIR_ERR_INVALID_ARG;
     }
-    if (!nv_gpu_profile(dev->sm) || dev->cls_compute < 0xc5c0u) {
+    if (!nv_gpu_profile(dev->sm) || dev->cls_compute < TURING_COMPUTE_A) {
         out_err = "NAK QMD pre-flight: unsupported compute class or SM";
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
@@ -733,13 +872,14 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: QMD buffer size mismatch";
         return NVAIR_ERR_INVALID_ARG;
     }
-    // Qmd3_0+ (Ampere through Blackwell) asserts crs_size == 0; Turing QMD rounds up to 0x200 within 24 bits.
-    if (dev->cls_compute >= 0xc6c0u && info->crs_size != 0u) {
+    // Only Turing accepts a nonzero CRS allocation, rounded within a 24-bit field.
+    if (dev->cls_compute >= AMPERE_COMPUTE_A && info->crs_size != 0u) {
         out_err = "NAK QMD pre-flight: non-zero crs_size on Ampere+ QMD";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (dev->cls_compute < 0xc6c0u) {
-        if (info->crs_size > UINT32_MAX - 0x1ffu || ((info->crs_size + 0x1ffu) & ~0x1ffu) > 0xffffffu) {
+    if (dev->cls_compute < AMPERE_COMPUTE_A) {
+        if (info->crs_size > UINT32_MAX - kCrsAlignMask ||
+            ((info->crs_size + kCrsAlignMask) & ~kCrsAlignMask) > kLocalSizeMask) {
             out_err = "NAK QMD pre-flight: crs_size exceeds 24-bit QMD field";
             return NVAIR_ERR_UNSUPPORTED_IR;
         }
@@ -750,11 +890,11 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
     }
     // NAK rounds slm_size up to a 16-byte multiple before packing (including Blackwell SHIFTED4).
     const uint32_t max_slm_per_lane = nv_max_slm_per_lane(dev->cls_compute);
-    if (info->slm_size > UINT32_MAX - 0xfu) {
+    if (info->slm_size > UINT32_MAX - kSlmAlignMask) {
         out_err = "NAK QMD pre-flight: slm_size overflows 16-byte alignment";
         return NVAIR_ERR_INVALID_ARG;
     }
-    const uint32_t aligned_slm = (info->slm_size + 0xfu) & ~0xfu;
+    const uint32_t aligned_slm = (info->slm_size + kSlmAlignMask) & ~kSlmAlignMask;
     if (aligned_slm > max_slm_per_lane) {
         out_err = "NAK QMD pre-flight: aligned slm_size exceeds hardware limit";
         return NVAIR_ERR_UNSUPPORTED_IR;
@@ -776,7 +916,7 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: zero grid dimension";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if (qmd_info->global_size[1] > 0xffffu || qmd_info->global_size[2] > 0xffffu) {
+    if (qmd_info->global_size[1] > UINT16_MAX || qmd_info->global_size[2] > UINT16_MAX) {
         out_err = "NAK QMD pre-flight: grid height/depth exceeds 16-bit QMD bitfield";
         return NVAIR_ERR_INVALID_ARG;
     }
@@ -792,12 +932,12 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
     }
     const uint32_t max_smem = static_cast<uint32_t>(dev->max_smem_per_wg_kB) * 1024u;
     const uint32_t highest_hw_smem = static_cast<uint32_t>(dev->sm_smem_sizes_kB[dev->sm_smem_size_count - 1u]) * 1024u;
-    const uint32_t rounded_smem = (qmd_info->smem_size + 0xffu) & ~0xffu;
+    const uint32_t rounded_smem = (qmd_info->smem_size + kSmemAlignMask) & ~kSmemAlignMask;
     if (qmd_info->smem_size > max_smem || rounded_smem < qmd_info->smem_size || rounded_smem > highest_hw_smem) {
         out_err = "NAK QMD pre-flight: shared memory exceeds target SM limit";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    if ((qmd_info->addr & 0xffull) != 0ull) {
+    if ((qmd_info->addr & kProgramAlignMask) != 0ull) {
         out_err = "NAK QMD pre-flight: QMD program address must be 256-byte aligned";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
@@ -805,8 +945,8 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
         out_err = "NAK QMD pre-flight: constant buffer count exceeds 8";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
-    const uint64_t cb_addr_align_mask = (dev->cls_compute >= 0xcbc0u) ? 0x3full : 0x0ull;
-    const uint32_t cb_size_align_mask = (dev->cls_compute >= 0xc3c0u) ? 0xfu : 0x0u;
+    const uint64_t cb_addr_align_mask = (dev->cls_compute >= HOPPER_COMPUTE_A) ? kCbufAddressAlignMask : 0ull;
+    const uint32_t cb_size_align_mask = (dev->cls_compute >= VOLTA_COMPUTE_A) ? kCbufSizeAlignMask : 0u;
     for (uint32_t i = 0u; i < qmd_info->num_cbufs; ++i) {
         const auto &cb = qmd_info->cbufs[i];
         if (cb.size == 0u) {

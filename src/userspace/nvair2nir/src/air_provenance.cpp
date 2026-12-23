@@ -35,12 +35,12 @@ uint32_t AirToNirConverter::get_ptr_max_align(uint32_t vid, int depth) const {
         return normalize_align_mul(static_cast<uint32_t>(a > 16ULL ? 16ULL : a), 8u);
     }
     if (v->kind == ValueKind::ConstExpr) {
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return get_ptr_max_align(v->expr_operands[2], depth + 1);
         }
         uint32_t base_vid = kInvalidId;
         uint64_t byte_off = 0;
-        if (decode_const_gep(*v, base_vid, byte_off)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, byte_off)) {
             return align_for_byte_offset(get_ptr_max_align(base_vid, depth + 1), byte_off);
         }
     }
@@ -360,12 +360,12 @@ uint32_t AirToNirConverter::get_known_ptr_align(uint32_t vid, int depth) const {
         return static_cast<uint32_t>(a > 16ULL ? 16ULL : a);
     }
     if (v->kind == ValueKind::ConstExpr) {
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return get_known_ptr_align(v->expr_operands[2], depth + 1);
         }
         uint32_t base_vid = kInvalidId;
         uint64_t byte_off = 0;
-        if (decode_const_gep(*v, base_vid, byte_off)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, byte_off)) {
             const uint32_t base_al = get_known_ptr_align(base_vid, depth + 1);
             return base_al > 0u ? align_for_byte_offset(base_al, byte_off) : 0u;
         }
@@ -417,7 +417,8 @@ bool AirToNirConverter::is_known_readonly_decl_name(const std::string &cn) {
 bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                                                    const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
                                                    std::unordered_set<uint32_t> &active_fns,
-                                                   int depth) const {
+                                                   int depth,
+                                                   std::vector<uint32_t> *destinations) const {
     if (depth > 12) {
         return true;
     }
@@ -458,12 +459,16 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
         }
         return kAddrSpaceDevice;
     };
-    auto is_non_global = [&](uint32_t vid) -> bool {
+    auto covered_write = [&](uint32_t vid) {
+        if (destinations) {
+            destinations->push_back(vid);
+            return true;
+        }
         const uint32_t sp = lookup_aspace(vid);
         return sp == kAddrSpacePrivate || sp == kAddrSpaceThreadgroup || sp == kAddrSpaceObjectPayload;
     };
 
-    for (int pass = 0; pass < 16; ++pass) {
+    for (int pass = 0; !destinations && pass < 16; ++pass) {
         bool changed = false;
         for (const auto &inst : cur_fn.insts) {
             if (inst.op == InstOp::Gep && !inst.operands.empty()) {
@@ -522,11 +527,13 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
 
     for (const auto &inst : cur_fn.insts) {
         if (inst.op == InstOp::Store || inst.op == InstOp::AtomicRmw || inst.op == InstOp::CmpXchg) {
-            if (inst.operands.empty() || !is_non_global(inst.operands[0])) {
+            if (inst.operands.empty() || !covered_write(inst.operands[0])) {
                 return true;
             }
+        } else if (destinations && inst.op == InstOp::Load && inst.atomic_ordering && !inst.operands.empty()) {
+            destinations->push_back(inst.operands[0]);
         } else if (inst.op == InstOp::Fence ||
-                   (inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
+                   (!destinations && inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
             return true;
         } else if (inst.op == InstOp::Cast && static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
             return true;
@@ -541,9 +548,24 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
             if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
-                if (inst.operands.size() < 2 || !is_non_global(inst.operands[1])) {
+                if (inst.operands.size() < 2 || !covered_write(inst.operands[1])) {
                     return true;
                 }
+                continue;
+            }
+            if (destinations && cn.starts_with("air.load.device_coherent."))
+                continue;
+            if (destinations && cn.starts_with("air.store.device_coherent.") && inst.operands.size() >= 3) {
+                destinations->push_back(inst.operands[2]);
+                continue;
+            }
+            if (destinations &&
+                cn.starts_with("air.atomic.") &&
+                !cn.starts_with("air.atomic.fence") &&
+                inst.operands.size() >= 2) {
+                destinations->push_back(inst.operands[1]);
+                if (cn.find(".cmpxchg.") != std::string::npos && inst.operands.size() >= 3)
+                    destinations->push_back(inst.operands[2]);
                 continue;
             }
             if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
@@ -571,8 +593,8 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
                 continue;
             }
             if (callee.is_declaration) {
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, UINT32_MAX);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, UINT32_MAX);
                 if (fn_pa.is_readnone ||
                     fn_pa.is_readonly ||
                     cs_pa.is_readnone ||
@@ -603,13 +625,14 @@ bool AirToNirConverter::fn_may_write_global_memory(const AirFunction &cur_fn,
 bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur_fn,
                                                           uint32_t root_vid,
                                                           std::unordered_set<uint64_t> &active_pairs,
-                                                          int depth) const {
+                                                          int depth,
+                                                          bool *ordered_read) const {
     if (depth > 12) {
         return true;
     }
     std::unordered_set<uint32_t> tracked;
     tracked.insert(root_vid);
-    for (int pass = 0; pass < 32; ++pass) {
+    for (;;) {
         bool changed = false;
         for (const auto &inst : cur_fn.insts) {
             if (tracked.count(inst.result_val)) {
@@ -646,6 +669,12 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
     }
 
     for (const auto &inst : cur_fn.insts) {
+        if (ordered_read &&
+            inst.op == InstOp::Load &&
+            (inst.is_volatile || inst.atomic_ordering) &&
+            !inst.operands.empty() &&
+            tracked.count(inst.operands[0]))
+            *ordered_read = true;
         if (inst.op == InstOp::Load ||
             inst.op == InstOp::Gep ||
             inst.op == InstOp::Select ||
@@ -688,6 +717,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
             }
             const AirFunction &callee = mod.functions[cv->func_index];
             const std::string &cn = callee.name;
+            if (ordered_read && cn.starts_with("air.load.device_coherent."))
+                *ordered_read = true;
             if (cn.find("llvm.lifetime.") == 0 || cn.find("llvm.dbg.") == 0 || cn.find("llvm.invariant.") == 0) {
                 continue;
             }
@@ -712,8 +743,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
                 if (cn.find("air.simdgroup_matrix_8x8_load") == 0) {
                     continue;
                 }
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
+                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, UINT32_MAX);
+                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, UINT32_MAX);
                 if (fn_pa.is_readnone ||
                     fn_pa.is_readonly ||
                     cs_pa.is_readnone ||
@@ -750,7 +781,8 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
                 if (!active_pairs.insert(key).second) {
                     return true;
                 }
-                const bool bad = fn_param_may_be_written_or_escape(callee, callee.arg_vals[k], active_pairs, depth + 1);
+                const bool bad = fn_param_may_be_written_or_escape(
+                    callee, callee.arg_vals[k], active_pairs, depth + 1, ordered_read);
                 active_pairs.erase(key);
                 if (bad) {
                     return true;
@@ -765,392 +797,6 @@ bool AirToNirConverter::fn_param_may_be_written_or_escape(const AirFunction &cur
         }
     }
     return false;
-}
-
-bool AirToNirConverter::fn_param_reads_precede_all_global_writes(
-    const AirFunction &cur_fn, uint32_t root_vid, const std::unordered_map<uint32_t, uint32_t> &seed_aspaces) const {
-    std::unordered_set<uint32_t> root_vids;
-    root_vids.insert(root_vid);
-    std::unordered_set<uint32_t> active_fns;
-    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
-        if (&mod.functions[fi] == &cur_fn) {
-            active_fns.insert(static_cast<uint32_t>(fi));
-            break;
-        }
-    }
-    return fn_params_reads_precede_all_global_writes(cur_fn, root_vids, seed_aspaces, active_fns, 0, nullptr, nullptr);
-}
-
-bool AirToNirConverter::fn_params_reads_precede_all_global_writes(
-    const AirFunction &cur_fn,
-    const std::unordered_set<uint32_t> &root_vids,
-    const std::unordered_map<uint32_t, uint32_t> &seed_aspaces,
-    std::unordered_set<uint32_t> &active_fns,
-    int depth,
-    bool *out_reads_any,
-    bool *out_writes_any) const {
-    if (out_reads_any) {
-        *out_reads_any = false;
-    }
-    if (out_writes_any) {
-        *out_writes_any = false;
-    }
-    if (cur_fn.blocks.empty() || depth > 8) {
-        return false;
-    }
-
-    std::unordered_map<uint32_t, uint32_t> aspace_map = seed_aspaces;
-    for (uint32_t vid : cur_fn.arg_vals) {
-        if (aspace_map.count(vid)) {
-            continue;
-        }
-        const AirValue *av = get_value(mod, &cur_fn, vid);
-        if (av && av->type_id < mod.types.size()) {
-            const AirType &t = mod.types[av->type_id];
-            if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
-                aspace_map[vid] = t.addrspace;
-            }
-        }
-    }
-    for (const auto &inst : cur_fn.insts) {
-        if (inst.op == InstOp::Alloca) {
-            aspace_map[inst.result_val] = kAddrSpacePrivate;
-        }
-    }
-    auto lookup_aspace = [&](uint32_t vid) -> uint32_t {
-        auto it = aspace_map.find(vid);
-        if (it != aspace_map.end()) {
-            return it->second;
-        }
-        const AirValue *v = get_value(mod, &cur_fn, vid);
-        if (v) {
-            if (v->kind == ValueKind::GlobalVar) {
-                return v->addrspace;
-            }
-            if (v->type_id < mod.types.size()) {
-                const AirType &t = mod.types[v->type_id];
-                if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
-                    return t.addrspace;
-                }
-            }
-        }
-        return kAddrSpaceDevice;
-    };
-    auto is_non_global = [&](uint32_t vid) -> bool {
-        const uint32_t sp = lookup_aspace(vid);
-        return sp == kAddrSpacePrivate || sp == kAddrSpaceThreadgroup || sp == kAddrSpaceObjectPayload;
-    };
-
-    for (int pass = 0; pass < 16; ++pass) {
-        bool changed = false;
-        for (const auto &inst : cur_fn.insts) {
-            if (inst.op == InstOp::Gep && !inst.operands.empty()) {
-                const uint32_t sp = lookup_aspace(inst.operands[0]);
-                auto it = aspace_map.find(inst.result_val);
-                if (it == aspace_map.end() || it->second != sp) {
-                    aspace_map[inst.result_val] = sp;
-                    changed = true;
-                }
-            } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
-                const auto ck = static_cast<CastKind>(inst.subop);
-                if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
-                    uint32_t sp = lookup_aspace(inst.operands[0]);
-                    if (ck == CastKind::AddrSpaceCast && inst.type_id < mod.types.size()) {
-                        const AirType &dt = mod.types[inst.type_id];
-                        if ((dt.kind == TypeKind::Pointer || dt.kind == TypeKind::OpaquePointer) &&
-                            dt.addrspace != 0u &&
-                            sp == 0u) {
-                            sp = dt.addrspace;
-                        }
-                    }
-                    auto it = aspace_map.find(inst.result_val);
-                    if (it == aspace_map.end() || it->second != sp) {
-                        aspace_map[inst.result_val] = sp;
-                        changed = true;
-                    }
-                }
-            } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
-                const uint32_t s1 = lookup_aspace(inst.operands[1]);
-                const uint32_t s2 = lookup_aspace(inst.operands[2]);
-                const uint32_t sp = (s1 == s2) ? s1 : kAddrSpaceDevice;
-                auto it = aspace_map.find(inst.result_val);
-                if (it == aspace_map.end() || it->second != sp) {
-                    aspace_map[inst.result_val] = sp;
-                    changed = true;
-                }
-            } else if (inst.op == InstOp::Phi && !inst.operands.empty()) {
-                uint32_t sp = lookup_aspace(inst.operands[0]);
-                for (size_t i = 1; i < inst.operands.size(); ++i) {
-                    if (lookup_aspace(inst.operands[i]) != sp) {
-                        sp = kAddrSpaceDevice;
-                        break;
-                    }
-                }
-                auto it = aspace_map.find(inst.result_val);
-                if (it == aspace_map.end() || it->second != sp) {
-                    aspace_map[inst.result_val] = sp;
-                    changed = true;
-                }
-            }
-        }
-        if (!changed) {
-            break;
-        }
-    }
-
-    std::unordered_set<uint32_t> tracked = root_vids;
-    for (int pass = 0; pass < 32; ++pass) {
-        bool changed = false;
-        for (const auto &inst : cur_fn.insts) {
-            if (tracked.count(inst.result_val)) {
-                continue;
-            }
-            if (inst.op == InstOp::Gep && !inst.operands.empty() && tracked.count(inst.operands[0])) {
-                tracked.insert(inst.result_val);
-                changed = true;
-            } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
-                const auto ck = static_cast<CastKind>(inst.subop);
-                if ((ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) && tracked.count(inst.operands[0])) {
-                    tracked.insert(inst.result_val);
-                    changed = true;
-                }
-            } else if (inst.op == InstOp::Select &&
-                       inst.operands.size() >= 3 &&
-                       (tracked.count(inst.operands[1]) || tracked.count(inst.operands[2]))) {
-                tracked.insert(inst.result_val);
-                changed = true;
-            } else if (inst.op == InstOp::Phi) {
-                for (uint32_t opv : inst.operands) {
-                    if (tracked.count(opv)) {
-                        tracked.insert(inst.result_val);
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!changed) {
-            break;
-        }
-    }
-
-    auto is_noop_intrinsic_name = [](const std::string &cn) -> bool {
-        return cn.find("llvm.lifetime.") == 0 ||
-               cn.find("llvm.dbg.") == 0 ||
-               cn.find("llvm.invariant.") == 0 ||
-               cn == "llvm.assume" ||
-               cn.find("llvm.expect.") == 0;
-    };
-
-    auto inst_may_write_global = [&](const AirInst &inst) -> bool {
-        if (inst.op == InstOp::Store || inst.op == InstOp::AtomicRmw || inst.op == InstOp::CmpXchg) {
-            return inst.operands.empty() || !is_non_global(inst.operands[0]);
-        }
-        if (inst.op == InstOp::Fence || (inst.op == InstOp::Load && (inst.atomic_ordering != 0u || inst.is_volatile))) {
-            return true;
-        }
-        if (inst.op == InstOp::Cast && static_cast<CastKind>(inst.subop) == CastKind::IntToPtr) {
-            return true;
-        }
-        if (inst.op == InstOp::Call) {
-            if (inst.operands.empty()) {
-                return true;
-            }
-            const AirValue *cv = get_value(mod, &cur_fn, inst.operands[0]);
-            if (!cv || cv->kind != ValueKind::Function || cv->func_index >= mod.functions.size()) {
-                return true;
-            }
-            const AirFunction &callee = mod.functions[cv->func_index];
-            const std::string &cn = callee.name;
-            if (cn.find("llvm.memcpy.") == 0 || cn.find("llvm.memmove.") == 0 || cn.find("llvm.memset.") == 0) {
-                return inst.operands.size() < 2 || !is_non_global(inst.operands[1]);
-            }
-            if (cn.find("air.atomic.") == 0 || cn.find("air.mem_barrier") == 0) {
-                return true;
-            }
-            if (cn.find("air.threadgroup_barrier") == 0 ||
-                cn.find("air.wg.barrier") == 0 ||
-                cn.find("air.simdgroup_barrier") == 0 ||
-                cn.find("air.simdgroup.barrier") == 0) {
-                // Only barriers without mem_device (1) or mem_texture (4) leave global memory unsynchronized.
-                if (inst.operands.size() >= 2) {
-                    const AirValue *fv = get_value(mod, &cur_fn, inst.operands[1]);
-                    if (fv && fv->kind == ValueKind::ConstInt && (fv->int_val & 5ULL) == 0ULL) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            if (is_noop_intrinsic_name(cn) || cn.find("air.discard_fragment") == 0) {
-                return false;
-            }
-            if (callee.is_declaration) {
-                const AirParamAttr fn_pa = mod.get_param_attr(callee.param_attr_id, 0xFFFFFFFFu);
-                const AirParamAttr cs_pa = mod.get_param_attr(inst.param_attr_id, 0xFFFFFFFFu);
-                if (fn_pa.is_readnone ||
-                    fn_pa.is_readonly ||
-                    cs_pa.is_readnone ||
-                    cs_pa.is_readonly ||
-                    is_known_readonly_decl_name(cn)) {
-                    return false;
-                }
-                return true;
-            }
-            std::unordered_set<uint32_t> write_active;
-            write_active.insert(cv->func_index);
-            std::unordered_map<uint32_t, uint32_t> sub_aspaces;
-            const size_t nargs = std::min(callee.arg_vals.size(), inst.operands.size() - 1u);
-            for (size_t k = 0; k < nargs; ++k) {
-                sub_aspaces[callee.arg_vals[k]] = lookup_aspace(inst.operands[1u + k]);
-            }
-            return fn_may_write_global_memory(callee, sub_aspaces, write_active, 1);
-        }
-        return false;
-    };
-
-    const size_t nb = cur_fn.blocks.size();
-    std::vector<uint8_t> bb_gen(nb, 0u);
-    std::vector<uint8_t> bb_reads_any(nb, 0u);
-    std::vector<uint8_t> bb_reads_after_write(nb, 0u);
-    for (size_t b = 0; b < nb; ++b) {
-        bool local_dirty = false;
-        for (uint32_t ii : cur_fn.blocks[b].insts) {
-            if (ii >= cur_fn.insts.size()) {
-                continue;
-            }
-            const AirInst &inst = cur_fn.insts[ii];
-            if (inst.op == InstOp::Call) {
-                bool passes_tracked = false;
-                for (size_t oi = 1; oi < inst.operands.size(); ++oi) {
-                    if (tracked.count(inst.operands[oi]) > 0u) {
-                        passes_tracked = true;
-                        break;
-                    }
-                }
-                if (passes_tracked) {
-                    const AirValue *cv = !inst.operands.empty() ? get_value(mod, &cur_fn, inst.operands[0]) : nullptr;
-                    if (!cv || cv->kind != ValueKind::Function || cv->func_index >= mod.functions.size()) {
-                        return false;
-                    }
-                    const AirFunction &callee = mod.functions[cv->func_index];
-                    if (is_noop_intrinsic_name(callee.name)) {
-                        continue;
-                    }
-                    if (!callee.is_declaration) {
-                        std::unordered_set<uint32_t> sub_roots;
-                        for (size_t oi = 1; oi < inst.operands.size(); ++oi) {
-                            if (tracked.count(inst.operands[oi]) == 0u) {
-                                continue;
-                            }
-                            const size_t k = oi - 1u;
-                            if (k >= callee.arg_vals.size()) {
-                                return false;
-                            }
-                            sub_roots.insert(callee.arg_vals[k]);
-                        }
-                        if (!active_fns.insert(cv->func_index).second) {
-                            return false;
-                        }
-                        std::unordered_map<uint32_t, uint32_t> sub_aspaces;
-                        const size_t nargs = std::min(callee.arg_vals.size(), inst.operands.size() - 1u);
-                        for (size_t k = 0; k < nargs; ++k) {
-                            sub_aspaces[callee.arg_vals[k]] = lookup_aspace(inst.operands[1u + k]);
-                        }
-                        bool sub_reads = false;
-                        bool sub_writes = false;
-                        const bool sub_ok = fn_params_reads_precede_all_global_writes(
-                            callee, sub_roots, sub_aspaces, active_fns, depth + 1, &sub_reads, &sub_writes);
-                        active_fns.erase(cv->func_index);
-                        if (!sub_ok) {
-                            return false;
-                        }
-                        if (sub_reads) {
-                            bb_reads_any[b] = 1u;
-                            if (local_dirty) {
-                                bb_reads_after_write[b] = 1u;
-                                return false;
-                            }
-                        }
-                        if (sub_writes) {
-                            local_dirty = true;
-                        }
-                        continue;
-                    }
-                    const bool w = inst_may_write_global(inst);
-                    bb_reads_any[b] = 1u;
-                    if (local_dirty || w) {
-                        bb_reads_after_write[b] = 1u;
-                        return false;
-                    }
-                    continue;
-                }
-                if (inst_may_write_global(inst)) {
-                    local_dirty = true;
-                }
-                continue;
-            }
-            const bool r = (inst.op == InstOp::Load && !inst.operands.empty() && tracked.count(inst.operands[0]) > 0u);
-            const bool w = inst_may_write_global(inst);
-            if (r) {
-                bb_reads_any[b] = 1u;
-                if (local_dirty || w) {
-                    bb_reads_after_write[b] = 1u;
-                    return false;
-                }
-            }
-            if (w) {
-                local_dirty = true;
-            }
-        }
-        bb_gen[b] = local_dirty ? 1u : 0u;
-    }
-
-    std::vector<uint8_t> in_dirty(nb, 0u);
-    std::vector<uint8_t> out_dirty(nb, 0u);
-    for (size_t iter = 0; iter < nb + 2u; ++iter) {
-        bool changed = false;
-        for (size_t b = 0; b < nb; ++b) {
-            if (in_dirty[b] && bb_reads_any[b]) {
-                return false;
-            }
-            const uint8_t od = (in_dirty[b] || bb_gen[b]) ? 1u : 0u;
-            if (od != out_dirty[b]) {
-                out_dirty[b] = od;
-                changed = true;
-            }
-            if (od) {
-                for (uint32_t succ : cur_fn.blocks[b].succs) {
-                    if (succ < nb && !in_dirty[succ]) {
-                        in_dirty[succ] = 1u;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if (!changed) {
-            break;
-        }
-    }
-    bool any_read = false;
-    bool any_write = false;
-    for (size_t b = 0; b < nb; ++b) {
-        if ((in_dirty[b] && bb_reads_any[b]) || bb_reads_after_write[b]) {
-            return false;
-        }
-        if (bb_reads_any[b]) {
-            any_read = true;
-        }
-        if (bb_gen[b]) {
-            any_write = true;
-        }
-    }
-    if (out_reads_any) {
-        *out_reads_any = any_read;
-    }
-    if (out_writes_any) {
-        *out_writes_any = any_write;
-    }
-    return true;
 }
 
 void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
@@ -1319,7 +965,7 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
             if (it != ptrs.end() && !cands[it->second.cand_idx].disqualified) {
                 const uint64_t load_sz = mod.type_size_bytes(inst.type_id);
                 const uint64_t end_off = it->second.max_off + load_sz;
-                if (load_sz == 0u || end_off > NV_HW_CBUF_MAX_BYTES) {
+                if (inst.is_volatile || inst.atomic_ordering || !load_sz || end_off > NV_HW_CBUF_MAX_BYTES) {
                     cands[it->second.cand_idx].disqualified = true;
                 } else if (is_aggregate_type(mod, inst.type_id)) {
                     std::vector<uint32_t> leaf_tys;
@@ -1410,7 +1056,7 @@ void AirToNirConverter::analyze_hw_cbuf_fn(const AirFunction &cur_fn,
                         const uint32_t param_idx = static_cast<uint32_t>(oi - 1u);
                         const uint64_t vkey = (static_cast<uint64_t>(cv->func_index) << 32) |
                                               (static_cast<uint64_t>(param_idx) << 16) |
-                                              static_cast<uint64_t>(it->second.cand_idx & 0xFFFFu);
+                                              static_cast<uint64_t>(it->second.cand_idx & UINT16_MAX);
                         if (active_stack.count(vkey)) {
                             cands[it->second.cand_idx].disqualified = true;
                             rec_ok = false;
@@ -1457,19 +1103,11 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         const AirValue *av = get_value(mod, &fn, vid);
         const uint32_t ty_id = av ? av->type_id : kInvalidId;
         const AirArgDesc *ad = by_arg.count(i) ? by_arg.at(i) : nullptr;
-        if (ad && ad->unused) {
+        if (ad && (ad->unused || ad->disabled)) {
             continue;
         }
         ArgSemantic sem = ad ? ad->semantic : ArgSemantic::Unknown;
         uint32_t loc = ad ? ad->location_index : i;
-        if (ad && ad->location_global_val != kInvalidId) {
-            auto git = const_global_bytes.find(ad->location_global_val);
-            if (git != const_global_bytes.end() && !git->second.empty()) {
-                uint32_t eval_loc = 0;
-                std::memcpy(&eval_loc, git->second.data(), std::min<size_t>(sizeof(eval_loc), git->second.size()));
-                loc = eval_loc;
-            }
-        }
         if (sem == ArgSemantic::Unknown && ty_id < mod.types.size()) {
             const AirType &t = mod.types[ty_id];
             if (t.kind == TypeKind::Pointer || t.kind == TypeKind::OpaquePointer) {
@@ -1497,11 +1135,10 @@ void AirToNirConverter::analyze_hw_cbuf_args(const std::unordered_map<uint32_t, 
         if (ad && ad->array_size > 1u) {
             continue;
         }
-        const uint32_t slot = std::min<uint32_t>(loc, NV_ROOT_CBUF_MAX_BUFFERS - 1);
-        if (!used_slots.insert(slot).second) {
+        if (loc >= NV_ROOT_CBUF_MAX_BUFFERS || !used_slots.insert(loc).second) {
             continue;
         }
-        cands.push_back({vid, slot, 0ULL, false});
+        cands.push_back({vid, loc, 0ULL, false});
     }
     if (cands.empty()) {
         return;
@@ -1827,6 +1464,502 @@ void AirToNirConverter::find_escaped_allocas() {
     }
 }
 
+void AirToNirConverter::propagate_interpolant_spills() {
+    if (ep.stage != NVAIR_STAGE_FRAGMENT || stage_in_vars.empty() || alloca_paths.empty() || fn.blocks.empty()) {
+        return;
+    }
+
+    using Spills = std::unordered_map<uint32_t, uint32_t>;
+    auto transfer = [&](const AirBasicBlock &block, Spills &spills, bool bindLoads) {
+        for (uint32_t ii : block.insts) {
+            const AirInst &inst = fn.insts[ii];
+            if ((inst.op != InstOp::Store && inst.op != InstOp::Load) || inst.operands.empty()) {
+                continue;
+            }
+            const uint32_t ptr = inst.operands[0];
+            auto it = alloca_paths.find(ptr);
+            if (it == alloca_paths.end()) {
+                continue;
+            }
+            const AllocaPath &path = it->second;
+            if (inst.op == InstOp::Store) {
+                spills.erase(path.root_alloca);
+            }
+            if (ptr != path.root_alloca ||
+                path.is_counted_array ||
+                path.cur_air_ty >= mod.types.size() ||
+                inst.is_volatile ||
+                inst.atomic_ordering) {
+                continue;
+            }
+            const TypeKind kind = mod.types[path.cur_air_ty].kind;
+            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer) {
+                continue;
+            }
+            if (inst.op == InstOp::Store && inst.operands.size() == 2) {
+                const uint32_t src = inst.operands[1];
+                const AirValue *val = get_value(mod, &fn, src);
+                if (!val || val->type_id >= mod.types.size())
+                    continue;
+                // GEP reconstructs a typed pointer even when the spill slot is opaque.
+                const auto &stored = mod.types[val->type_id];
+                const bool inferred = kind == TypeKind::OpaquePointer &&
+                                      stored.kind == TypeKind::Pointer &&
+                                      stored.addrspace == mod.types[path.cur_air_ty].addrspace;
+                if (val->type_id != path.cur_air_ty && !inferred)
+                    continue;
+                if (auto reload = spills.find(src); reload != spills.end() && !alloca_paths.count(src))
+                    spills[ptr] = reload->second;
+                else if (stage_in_vars.count(src))
+                    spills[ptr] = src;
+            } else if (inst.op == InstOp::Load && inst.type_id == path.cur_air_ty) {
+                auto src = spills.find(ptr);
+                if (src != spills.end()) {
+                    // A re-spill copies the loaded value even if its original slot is overwritten.
+                    const uint32_t input = src->second;
+                    spills[inst.result_val] = input;
+                    if (bindLoads)
+                        stage_reload_sources[inst.result_val] = input;
+                }
+            }
+        }
+    };
+
+    // GL-AIR spills opaque inputs before branching. Bind reloads only after every
+    // reachable predecessor, including loop back-edges, agrees on the same input.
+    std::vector<Spills> incoming(fn.blocks.size());
+    std::vector<bool> reached(fn.blocks.size());
+    std::vector<uint32_t> pending {0u};
+    reached[0] = true;
+    while (!pending.empty()) {
+        const uint32_t bi = pending.back();
+        pending.pop_back();
+        Spills out = incoming[bi];
+        transfer(fn.blocks[bi], out, false);
+        for (uint32_t succ : fn.blocks[bi].succs) {
+            Spills &in = incoming[succ];
+            if (!reached[succ]) {
+                reached[succ] = true;
+                in = out;
+                pending.push_back(succ);
+                continue;
+            }
+            const size_t count = in.size();
+            for (auto it = in.begin(); it != in.end();) {
+                auto src = out.find(it->first);
+                if (src == out.end() || src->second != it->second) {
+                    it = in.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (in.size() != count) {
+                pending.push_back(succ);
+            }
+        }
+    }
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        if (reached[bi]) {
+            transfer(fn.blocks[bi], incoming[bi], true);
+        }
+    }
+}
+
+unsigned StageInRef::checked_components(const AirModule &mod, uint32_t type_id) const {
+    if (!var || scalar == TypeKind::Void || type_id >= mod.types.size())
+        return 0;
+    const auto &type = mod.types[type_id];
+    const bool vector = type.kind == TypeKind::Vector;
+    const uint64_t count = vector ? type.num_elems : 1;
+    const unsigned width = glsl_get_components(var->type);
+    if (!count || comp_offset >= width || count > width - comp_offset || (vector && type.elem_type >= mod.types.size()))
+        return 0;
+    const auto &element = vector ? mod.types[type.elem_type] : type;
+    if (element.kind != scalar || (scalar == TypeKind::Integer && element.bit_width != integer_bits))
+        return 0;
+    return static_cast<unsigned>(count);
+}
+
+static bool advance_stage_input(StageInRef &ref, const AirValue *index, uint64_t lanes = UINT64_MAX) {
+    if (!index || (index->kind != ValueKind::ConstInt && index->kind != ValueKind::ConstNull))
+        return false;
+    const uint64_t component = index->kind == ValueKind::ConstInt ? index->int_val : 0;
+    const unsigned width = glsl_get_components(ref.var->type);
+    if (component >= lanes || ref.comp_offset >= width || component >= width - ref.comp_offset)
+        return false;
+    ref.comp_offset += static_cast<uint32_t>(component);
+    return true;
+}
+
+static bool stage_input_gep(const AirModule &mod, const AirFunction &fn, const AirInst &inst, StageInRef &ref) {
+    if (inst.explicit_type_id >= mod.types.size() || inst.operands.size() < 2)
+        return false;
+    const auto &type = mod.types[inst.explicit_type_id];
+    const AirValue *outer = get_value(mod, &fn, inst.operands[1]);
+    const bool integer_lane = ref.integer_bits && ref.integer_bits <= glsl_get_bit_size(glsl_uint_type());
+    if ((ref.scalar != TypeKind::Float && ref.scalar != TypeKind::Half && !integer_lane) ||
+        !ref.checked_components(mod, inst.explicit_type_id))
+        return false;
+    if (type.kind != TypeKind::Vector)
+        return inst.operands.size() == 2 && advance_stage_input(ref, outer);
+
+    // The first index steps by whole vectors. Only a lane of the current vector is proven.
+    if (!outer || (outer->kind != ValueKind::ConstNull && (outer->kind != ValueKind::ConstInt || outer->int_val)))
+        return false;
+    if (inst.operands.size() == 2)
+        return true;
+    return inst.operands.size() == 3 && advance_stage_input(ref, get_value(mod, &fn, inst.operands[2]), type.num_elems);
+}
+
+StageInRef AirToNirConverter::stage_input_alias(const AirInst &inst) const {
+    const size_t first = inst.op == InstOp::Select ? 1u : 0u;
+    if (inst.operands.size() <= first)
+        return {};
+    uint32_t source = inst.operands[first];
+    if (inst.op == InstOp::Load) {
+        auto stored = stage_reload_sources.find(inst.result_val);
+        if (stored == stage_reload_sources.end())
+            return {};
+        source = stored->second;
+    }
+    auto it = stage_in_vars.find(source);
+    if (it == stage_in_vars.end() || !it->second.var)
+        return {};
+    StageInRef ref = it->second;
+    switch (inst.op) {
+    case InstOp::Gep:
+        return stage_input_gep(mod, fn, inst, ref) ? ref : StageInRef {};
+    case InstOp::Freeze:
+    case InstOp::Cast:
+    case InstOp::Load:
+        return ref;
+    case InstOp::Select:
+    case InstOp::Phi:
+        for (size_t i = first + 1; i < inst.operands.size(); ++i) {
+            auto other = stage_in_vars.find(inst.operands[i]);
+            if (other == stage_in_vars.end() || other->second != ref)
+                return {};
+        }
+        return ref;
+    default:
+        return {};
+    }
+}
+
+void AirToNirConverter::bind_stage_arguments(const AirInst &inst, AirToNirConverter &sub) const {
+    sub.is_inlined = true;
+    sub.inline_depth = inline_depth + 1u;
+    sub.linked_units = linked_units;
+    for (size_t k = 0; k < sub.fn.arg_vals.size() && k + 1 < inst.operands.size(); ++k) {
+        const uint32_t arg = inst.operands[k + 1];
+        const uint32_t param = sub.fn.arg_vals[k];
+        if (auto input = stage_in_vars.find(arg); input != stage_in_vars.end())
+            sub.stage_in_vars[param] = input->second;
+        if (auto agg = stage_aggregate_fields.find(arg); agg != stage_aggregate_fields.end())
+            sub.stage_aggregate_fields[param] = agg->second;
+    }
+}
+
+bool AirToNirConverter::stage_call_result(const AirInst &inst, StageFields &fields) const {
+    fields.reset();
+    if (inst.result_val == kInvalidId)
+        return true;
+    if (inst.type_id >= mod.types.size())
+        return false;
+    auto pointer = [&](uint32_t type) {
+        return type < mod.types.size() &&
+               (mod.types[type].kind == TypeKind::Pointer || mod.types[type].kind == TypeKind::OpaquePointer);
+    };
+    if (is_aggregate_type(mod, inst.type_id)) {
+        std::vector<uint32_t> leaves;
+        flatten_agg_leaves(mod, inst.type_id, leaves);
+        if (std::none_of(leaves.begin(), leaves.end(), pointer))
+            return true;
+    } else if (!pointer(inst.type_id)) {
+        return true;
+    }
+
+    // Trace actual return operands before lowering. A handle argument alone says nothing about the result.
+    const auto *callee = get_value(mod, &fn, inst.operands.front());
+    if (!callee || callee->kind != ValueKind::Function)
+        return false;
+    const auto target = resolve_module_call(callee->name);
+    if (!target.function)
+        return false;
+    AirToNirConverter sub(*target.module, ep, *target.function, target.options, nir, b.impl, refl, err);
+    bind_stage_arguments(inst, sub);
+    sub.find_escaped_allocas();
+    return sub.propagate_stage_inputs(&fields);
+}
+
+bool AirToNirConverter::propagate_stage_inputs(StageFields *returned) {
+    if (stage_in_vars.empty() && stage_aggregate_fields.empty())
+        return true;
+
+    // Reach every use, including back edges, before emitting any address arithmetic.
+    std::unordered_map<uint32_t, std::vector<const AirInst *>> users;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> reloads;
+    for (const auto &inst : fn.insts) {
+        for (uint32_t op : inst.operands)
+            users[op].push_back(&inst);
+        if (inst.op == InstOp::Load && !inst.operands.empty()) {
+            auto slot = alloca_paths.find(inst.operands.front());
+            if (slot != alloca_paths.end())
+                reloads[slot->second.root_alloca].push_back(inst.result_val);
+        }
+    }
+
+    auto fields_of = [&](uint32_t id) {
+        if (auto agg = stage_aggregate_fields.find(id); agg != stage_aggregate_fields.end())
+            return agg->second;
+        return StageFields {stage_in_vars.count(id)};
+    };
+    std::vector<const AirInst *> pending;
+    std::unordered_set<const AirInst *> queued;
+    auto enqueue_users = [&](uint32_t id) {
+        for (const auto *user : users[id])
+            if (queued.insert(user).second)
+                pending.push_back(user);
+    };
+    for (const auto &input : stage_in_vars)
+        enqueue_users(input.first);
+    for (const auto &input : stage_aggregate_fields)
+        enqueue_users(input.first);
+    auto track = [&](uint32_t id, StageInRef ref) {
+        auto [it, fresh] = stage_in_vars.try_emplace(id, ref);
+        if (fresh || (!it->second.var && ref.var)) {
+            it->second = ref;
+            enqueue_users(id);
+        }
+    };
+    while (!pending.empty()) {
+        const AirInst &inst = *pending.back();
+        pending.pop_back();
+        queued.erase(&inst);
+        auto fields = fields_of(inst.operands.front());
+        switch (inst.op) {
+        case InstOp::Load:
+            // A varying load consumes the handle and produces ordinary numeric data.
+            continue;
+        case InstOp::Store: {
+            if (inst.operands.size() != 2 || fields.any() || inst.is_volatile || inst.atomic_ordering)
+                return false;
+            const auto slot = alloca_paths.find(inst.operands[0]);
+            if (slot == alloca_paths.end() ||
+                slot->second.root_alloca != inst.operands[0] ||
+                slot->second.is_counted_array ||
+                slot->second.cur_air_ty >= mod.types.size())
+                return false;
+            const auto kind = mod.types[slot->second.cur_air_ty].kind;
+            if (kind != TypeKind::Pointer && kind != TypeKind::OpaquePointer)
+                return false;
+            for (uint32_t load : reloads[slot->second.root_alloca])
+                track(load, {});
+            continue;
+        }
+        case InstOp::Ret:
+            if (!is_inlined)
+                return false;
+            if (returned)
+                *returned |= fields;
+            continue;
+        case InstOp::Call:
+            if (fields.any() || !stage_call_result(inst, fields))
+                return false;
+            break;
+        case InstOp::InsertVal:
+        case InstOp::ExtractVal: {
+            const bool insert = inst.op == InstOp::InsertVal;
+            const auto *base = get_value(mod, &fn, inst.operands.front());
+            if (!base || (insert && inst.operands.size() != 2))
+                return false;
+            size_t first, count;
+            uint32_t member;
+            agg_path_leaf_range(mod, base->type_id, inst.indices, first, count, member);
+            if (member >= mod.types.size() || !count || first >= kMaxAggLeaves || count > kMaxAggLeaves - first)
+                return false;
+            const auto range = (~StageFields {} >> (kMaxAggLeaves - count)) << first;
+            if (insert)
+                fields = (fields & ~range) | ((fields_of(inst.operands[1]) << first) & range);
+            else
+                fields = (fields & range) >> first;
+            break;
+        }
+        case InstOp::Cast:
+            if (static_cast<CastKind>(inst.subop) != CastKind::BitCast &&
+                static_cast<CastKind>(inst.subop) != CastKind::AddrSpaceCast)
+                return false;
+            break;
+        case InstOp::Gep:
+        case InstOp::Freeze:
+            break;
+        case InstOp::Select:
+        case InstOp::Phi:
+            for (size_t i = 1; i < inst.operands.size(); ++i)
+                fields |= fields_of(inst.operands[i]);
+            break;
+        default:
+            return false;
+        }
+        if (fields.none())
+            continue;
+        if (inst.result_val == kInvalidId || inst.type_id >= mod.types.size())
+            return false;
+        const auto &ty = mod.types[inst.type_id];
+        if (is_aggregate_type(mod, inst.type_id)) {
+            if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves)
+                return false;
+            auto &known = stage_aggregate_fields[inst.result_val];
+            if ((fields & ~known).any()) {
+                known |= fields;
+                enqueue_users(inst.result_val);
+            }
+        } else if (ty.kind == TypeKind::Pointer || ty.kind == TypeKind::OpaquePointer) {
+            track(inst.result_val, stage_input_alias(inst));
+        } else {
+            return false;
+        }
+    }
+    if (!returned)
+        propagate_interpolant_spills();
+    return true;
+}
+
+SharedRange AirToNirConverter::shared_range(uint32_t vid) {
+    auto found = shared_ranges.find(vid);
+    if (found != shared_ranges.end())
+        return found->second;
+
+    // Follow back edges once. A merge has an object bound only if every root agrees.
+    std::vector<uint32_t> pending {vid};
+    std::unordered_set<uint32_t> seen;
+    SharedRange result {};
+    while (!pending.empty()) {
+        const uint32_t id = pending.back();
+        pending.pop_back();
+        if (!seen.insert(id).second)
+            continue;
+        if (auto it = shared_ranges.find(id); it != shared_ranges.end()) {
+            const auto range = it->second;
+            if (range.offset == kInvalidId || (result.offset != kInvalidId && result.offset != range.offset))
+                return {};
+            result = range;
+            continue;
+        }
+        auto it = def_inst_map.find(id);
+        if (it != def_inst_map.end()) {
+            const auto &inst = *it->second;
+            const auto &a = inst.operands;
+            if (!a.empty() &&
+                (inst.op == InstOp::Gep ||
+                 inst.op == InstOp::Freeze ||
+                 (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
+                                              static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))))
+                pending.push_back(a[0]);
+            else if (inst.op == InstOp::Select && a.size() == 3)
+                pending.insert(pending.end(), a.begin() + 1, a.end());
+            else if (inst.op == InstOp::Phi && !a.empty())
+                pending.insert(pending.end(), a.begin(), a.end());
+            else
+                return {};
+            continue;
+        }
+        const auto *v = get_value(mod, &fn, id);
+        if (!v)
+            return {};
+        if (v->kind == ValueKind::ConstExpr) {
+            uint32_t base;
+            uint64_t offset;
+            if (v->expr_op == ConstCast && v->expr_operands.size() >= 3)
+                pending.push_back(v->expr_operands[2]);
+            else if (decode_const_gep(mod, fn, *v, base, offset))
+                pending.push_back(base);
+            else
+                return {};
+            continue;
+        }
+        if (v->kind != ValueKind::GlobalVar || v->addrspace != kAddrSpaceThreadgroup)
+            return {};
+        const auto range = shared_global(id);
+        if (range.offset == kInvalidId || (result.offset != kInvalidId && result.offset != range.offset))
+            return {};
+        result = range;
+    }
+    shared_ranges[vid] = result;
+    return result;
+}
+
+void AirToNirConverter::analyze_disjoint_buffers() {
+    std::unordered_set<uint32_t> roots;
+    uint32_t slots = 0;
+    bool unknown = opts && opts->num_linked_functions;
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        if (binding.kind == NVAIR_BINDING_VISIBLE_FUNCTION_TABLE ||
+            binding.kind == NVAIR_BINDING_INDIRECT_BUFFER ||
+            (binding.kind == NVAIR_BINDING_TEXTURE &&
+             (binding.access == NVAIR_ACCESS_WRITE || binding.access == NVAIR_ACCESS_READ_WRITE)))
+            unknown = true;
+        if (binding.kind == NVAIR_BINDING_THREADGROUP && binding.arg_index < fn.arg_vals.size())
+            roots.insert(fn.arg_vals[binding.arg_index]);
+        if (binding.kind != NVAIR_BINDING_BUFFER)
+            continue;
+        const uint32_t bit = 1u << binding.slot;
+        if (binding.array_size != 1 || (slots & bit))
+            unknown = true;
+        slots |= bit;
+        if ((refl.writable_buffer_mask & bit) && binding.arg_index < fn.arg_vals.size())
+            roots.insert(fn.arg_vals[binding.arg_index]);
+    }
+
+    // Every path to a store must terminate in local storage or a checked writable slot.
+    std::vector<uint32_t> pending;
+    std::unordered_set<uint32_t> active {ep.func_index};
+    unknown = unknown || fn_may_write_global_memory(fn, ptr_addrspace, active, 0, &pending);
+    while (!unknown && !pending.empty()) {
+        const uint32_t vid = pending.back();
+        pending.pop_back();
+        if (!roots.insert(vid).second)
+            continue;
+        auto it = def_inst_map.find(vid);
+        if (it == def_inst_map.end()) {
+            const auto *value = get_value(mod, &fn, vid);
+            unknown = !value || value->kind != ValueKind::GlobalVar || value->addrspace != kAddrSpaceThreadgroup;
+            continue;
+        }
+        const auto &inst = *it->second;
+        const auto &args = inst.operands;
+        if (inst.op == InstOp::Alloca)
+            continue;
+        if ((inst.op == InstOp::Gep ||
+             (inst.op == InstOp::Cast && (static_cast<CastKind>(inst.subop) == CastKind::BitCast ||
+                                          static_cast<CastKind>(inst.subop) == CastKind::AddrSpaceCast))) &&
+            !args.empty())
+            pending.push_back(args.front());
+        else if (inst.op == InstOp::Select && args.size() == 3)
+            pending.insert(pending.end(), args.begin() + 1, args.end());
+        else if (inst.op == InstOp::Phi && !args.empty())
+            pending.insert(pending.end(), args.begin(), args.end());
+        else
+            unknown = true;
+    }
+    refl.has_untracked_global_writes = unknown;
+    if (unknown)
+        refl.disjoint_ro_buffer_mask = 0;
+    const uint32_t assumed =
+        opts && refl.writable_buffer_mask ? opts->assume_disjoint_ro_buffer_mask & refl.disjoint_ro_buffer_mask : 0;
+    if (!assumed)
+        return;
+    for (uint32_t i = 0; i < refl.num_bindings; ++i) {
+        const auto &binding = refl.bindings[i];
+        if (binding.kind == NVAIR_BINDING_BUFFER &&
+            binding.arg_index < fn.arg_vals.size() &&
+            (assumed & (1u << binding.slot)))
+            readonly_ptrs.insert(fn.arg_vals[binding.arg_index]);
+    }
+    refl.requires_disjoint_buffers = true;
+}
+
 void AirToNirConverter::propagate_pointer_provenance() {
     def_inst_map.clear();
     def_inst_map.reserve(fn.insts.size());
@@ -1835,6 +1968,8 @@ void AirToNirConverter::propagate_pointer_provenance() {
             def_inst_map[inst.result_val] = &inst;
         }
     }
+    if (!is_inlined && ep.stage == NVAIR_STAGE_COMPUTE)
+        analyze_disjoint_buffers();
     for (const auto &inst : fn.insts) {
         if (inst.op == InstOp::Alloca) {
             ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
@@ -2097,120 +2232,6 @@ void AirToNirConverter::propagate_pointer_provenance() {
                     if (mait == ptr_max_align.end() || phi_ma < mait->second) {
                         ptr_max_align[inst.result_val] = phi_ma;
                         changed = true;
-                    }
-                }
-            }
-
-            // Propagate fragment stage-in variable provenance through GEP/Load/Cast/Extract/Select/Phi
-            // so explicit interpolation intrinsics resolve directly to the NIR shader input variable.
-            if (inst.result_val != kInvalidId && !stage_in_vars.count(inst.result_val)) {
-                auto try_propagate = [&](const StageInRef &ref) {
-                    if (ref.var) {
-                        stage_in_vars[inst.result_val] = ref;
-                        changed = true;
-                    }
-                };
-                if (inst.op == InstOp::Gep && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end() && sit->second.var) {
-                        StageInRef derived = sit->second;
-                        uint32_t cur_ty = inst.explicit_type_id;
-                        for (size_t oi = 2; oi < inst.operands.size(); ++oi) {
-                            if (cur_ty >= mod.types.size()) {
-                                break;
-                            }
-                            const AirType &t = mod.types[cur_ty];
-                            const AirValue *iv = get_value(mod, &fn, inst.operands[oi]);
-                            const bool is_c =
-                                iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull);
-                            const uint32_t cidx =
-                                (iv && iv->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(iv->int_val) : 0u;
-                            if (t.kind == TypeKind::Vector) {
-                                if (is_c && derived.comp_offset + cidx < 4u) {
-                                    derived.comp_offset += cidx;
-                                }
-                                cur_ty = t.elem_type;
-                            } else if (t.kind == TypeKind::Struct && is_c && cidx < t.fields.size()) {
-                                cur_ty = t.fields[cidx];
-                            } else if (t.kind == TypeKind::Array) {
-                                cur_ty = t.elem_type;
-                            } else {
-                                break;
-                            }
-                        }
-                        try_propagate(derived);
-                    }
-                } else if (inst.op == InstOp::Load && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end()) {
-                        try_propagate(sit->second);
-                    }
-                } else if (inst.op == InstOp::Cast && !inst.operands.empty()) {
-                    const auto ck = static_cast<CastKind>(inst.subop);
-                    if (ck == CastKind::BitCast || ck == CastKind::AddrSpaceCast) {
-                        auto sit = stage_in_vars.find(inst.operands[0]);
-                        if (sit != stage_in_vars.end()) {
-                            try_propagate(sit->second);
-                        }
-                    }
-                } else if (inst.op == InstOp::ExtractVal && !inst.operands.empty()) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end()) {
-                        try_propagate(sit->second);
-                    }
-                } else if (inst.op == InstOp::ExtractElt && inst.operands.size() >= 2) {
-                    auto sit = stage_in_vars.find(inst.operands[0]);
-                    if (sit != stage_in_vars.end() && sit->second.var) {
-                        const AirValue *iv = get_value(mod, &fn, inst.operands[1]);
-                        if (iv && (iv->kind == ValueKind::ConstInt || iv->kind == ValueKind::ConstNull)) {
-                            const uint32_t cidx =
-                                (iv->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(iv->int_val) : 0u;
-                            if (sit->second.comp_offset + cidx < 4u) {
-                                try_propagate(StageInRef {sit->second.var, sit->second.comp_offset + cidx});
-                            }
-                        }
-                    }
-                } else if (inst.op == InstOp::Select && inst.operands.size() >= 3) {
-                    auto is_null_or_undef = [&](uint32_t vid) -> bool {
-                        const AirValue *ov = get_value(mod, &fn, vid);
-                        return ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef);
-                    };
-                    auto s1 = stage_in_vars.find(inst.operands[1]);
-                    auto s2 = stage_in_vars.find(inst.operands[2]);
-                    const bool h1 = s1 != stage_in_vars.end() && s1->second.var;
-                    const bool h2 = s2 != stage_in_vars.end() && s2->second.var;
-                    if (h1 &&
-                        h2 &&
-                        s1->second.var == s2->second.var &&
-                        s1->second.comp_offset == s2->second.comp_offset) {
-                        try_propagate(s1->second);
-                    } else if (h1 && is_null_or_undef(inst.operands[2])) {
-                        try_propagate(s1->second);
-                    } else if (h2 && is_null_or_undef(inst.operands[1])) {
-                        try_propagate(s2->second);
-                    }
-                } else if (inst.op == InstOp::Phi && !inst.operands.empty()) {
-                    bool ok = true;
-                    StageInRef common {};
-                    for (uint32_t opv : inst.operands) {
-                        const AirValue *ov = get_value(mod, &fn, opv);
-                        if (ov && (ov->kind == ValueKind::ConstNull || ov->kind == ValueKind::ConstUndef)) {
-                            continue;
-                        }
-                        auto sit = stage_in_vars.find(opv);
-                        if (sit == stage_in_vars.end() || !sit->second.var) {
-                            ok = false;
-                            break;
-                        }
-                        if (!common.var) {
-                            common = sit->second;
-                        } else if (common.var != sit->second.var || common.comp_offset != sit->second.comp_offset) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok && common.var) {
-                        try_propagate(common);
                     }
                 }
             }

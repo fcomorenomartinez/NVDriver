@@ -14,10 +14,18 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 
+#include <dirent.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 typedef struct __IOAccelDevice *IOAccelDeviceRef;
 typedef struct __IOAccelShared *IOAccelSharedRef;
@@ -53,6 +61,7 @@ typedef struct IOAccelNewResourceArgs {
 
 static_assert(sizeof(IOAccelNewResourceArgs) == 0x68, "IOAccelNewResourceArgs must be 0x68 bytes");
 
+static constexpr uint32_t kNVGpfifoOptionalZcull = 1u << 1;
 static constexpr uint32_t kNVResArgsMagic = 0x4E565231u;
 static constexpr uint32_t kNVResFlagBar1CpuVisible = (1u << 0);
 static constexpr uint32_t kNVResFlagCompressed = (1u << 1);
@@ -63,6 +72,7 @@ static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
 static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
+static constexpr uint32_t kNVResFlagBlockLinear = (1u << 10);
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
 static constexpr uint32_t kNVStatusPageVersion = 1u;
@@ -130,8 +140,26 @@ static constexpr uint32_t kNVResInfoFlagCompressed = (1u << 1);
 static constexpr uint32_t kNVResInfoFlagVram = (1u << 2);
 static constexpr uint32_t kNVResInfoFlagBlockLinear = (1u << 3);
 static constexpr uint32_t kNVResInfoFlagStatusMapped = (1u << 4);
+static constexpr uint32_t kNVResInfoFlagPteVerified = (1u << 5);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000u;
+
+enum NVSurfaceInfoWord : unsigned {
+    kNVSurfaceTilePitch,
+    kNVSurfaceGeometry,
+    kNVSurfaceWidth,
+    kNVSurfaceHeight,
+    kNVSurfaceLinearPitch,
+    kNVSurfaceInfoWords
+};
+
+struct NVSurfaceGeometry {
+    uint8_t yLog2;
+    uint8_t zLog2;
+    uint8_t gobKind;
+    uint8_t bytesPerPixel;
+};
+static_assert(sizeof(NVSurfaceGeometry) == sizeof(uint32_t));
 
 typedef struct NVResourceInfoReturn {
     uint32_t magic;
@@ -139,27 +167,27 @@ typedef struct NVResourceInfoReturn {
     uint64_t bar1UserVa;
     uint64_t sizeBytes;
     uint32_t pteKind;
-    uint32_t reserved[5];
+    uint32_t reserved[kNVSurfaceInfoWords];
 } NVResourceInfoReturn;
 static_assert(sizeof(NVResourceInfoReturn) == 0x30, "NVResourceInfoReturn must be 0x30 bytes");
 
-static constexpr size_t kNVMTLStorageKernelCmdStartOff = 0x28u;
-static constexpr size_t kNVMTLStorageKernelCmdCurOff = 0x30u;
-static constexpr size_t kNVMTLStorageKernelCmdEndOff = 0x38u;
-static constexpr size_t kNVMTLStorageResourceListOff = 0x70u;
-static constexpr size_t kNVMTLResourceInfoOff = 0x20u;
-static constexpr size_t kNVMTLResourcePrivateRefOff = 0x70u;
+// Matches IOAccelerator.framework IOAccelResourceInfo passed by value to IOAccelResourceListAddResource*.
+typedef struct NVIOAccelResourceInfo {
+    IOSurfaceRef iosurface;
+    uint64_t resourceSize : 56;
+    uint64_t iosurfaceField : 7;
+    uint64_t isRemote : 1;
+    uint32_t resourceID;
+    uint32_t reserved;
+} NVIOAccelResourceInfo;
+static_assert(sizeof(NVIOAccelResourceInfo) == 0x18, "NVIOAccelResourceInfo must be 0x18 bytes");
+static_assert(offsetof(NVIOAccelResourceInfo, resourceID) == 0x10,
+              "NVIOAccelResourceInfo::resourceID must be at +0x10");
 
 typedef void (*NVMTLStorageBeginSegFn)(MTLIOAccelCommandBufferStorage *, void *);
 typedef void (*NVMTLStorageEndSegFn)(MTLIOAccelCommandBufferStorage *);
 typedef void (*NVMTLStorageGrowKCmdFn)(MTLIOAccelCommandBufferStorage *, uint32_t);
-typedef void (*NVMTLStorageGetSegListFn)(MTLIOAccelCommandBufferStorage *, void **, void **, void **);
-typedef void (*NVMTLStorageGrowSegListFn)(MTLIOAccelCommandBufferStorage *);
-// IOAccelResourceListAddResource* takes (&storage->resourceList, &res->_res.info, usage).
-typedef int32_t (*NVIOAccelResListAddFn)(void *, void *, uint32_t);
-typedef uint64_t (*NVIOAccelResGpuVaFn)(IOAccelResourceRef);
-typedef void *(*NVIOAccelResDataBytesFn)(IOAccelResourceRef);
-typedef uint64_t (*NVIOAccelResDataSizeFn)(IOAccelResourceRef);
+typedef int32_t (*NVIOAccelResListAddFn)(void *, const NVIOAccelResourceInfo *, uint32_t);
 typedef void (*NVIOAccelSharedSetupDirtyRingFn)(IOAccelSharedRef);
 typedef void (*NVIOAccelSharedFlushDirtyRingFn)(IOAccelSharedRef, uint32_t);
 typedef uint32_t (*NVIOAccelResDirtyBufFn)(IOAccelResourceRef, uint64_t, uint64_t);
@@ -171,13 +199,9 @@ struct NVMTLDynamicABI {
     NVMTLStorageBeginSegFn beginSegment;
     NVMTLStorageEndSegFn endSegment;
     NVMTLStorageGrowKCmdFn growKernelCommandBuffer;
-    NVMTLStorageGetSegListFn getSegmentListPointers;
-    NVMTLStorageGrowSegListFn growSegmentList;
+
     NVIOAccelResListAddFn resourceListAddResource;
     NVIOAccelResListAddFn resourceListAddResourceNoThreshold;
-    NVIOAccelResGpuVaFn resourceGetGpuVa;
-    NVIOAccelResDataBytesFn resourceGetDataBytes;
-    NVIOAccelResDataSizeFn resourceGetDataSize;
     NVIOAccelSharedSetupDirtyRingFn sharedSetupDirtyRing;
     NVIOAccelSharedFlushDirtyRingFn sharedFlushDirtyRing;
     NVIOAccelResDirtyBufFn resourceDirtyBufferRange;
@@ -185,22 +209,15 @@ struct NVMTLDynamicABI {
     NVIOAccelResDirtyVendorFn resourceDirtyVendorCommand;
     NVIOAccelResGetInfoFn resourceGetInfo;
 
-    ptrdiff_t ivarCmdBufStorage;
-    ptrdiff_t ivarDeviceRef;
-    ptrdiff_t ivarSharedRef;
     ptrdiff_t ivarSegmentByteThreshold;
     ptrdiff_t ivarLimitsMaxComputeTgMem;
-    ptrdiff_t ivarResourceRes;
     ptrdiff_t ivarHeapResource;
     bool initialized;
 };
 
-static inline ptrdiff_t nvmtl_find_struct_u32_field(Ivar iv, const char *fieldName) {
-    if (!iv || !fieldName) {
-        return -1;
-    }
-    const char *enc = ivar_getTypeEncoding(iv);
-    if (!enc || *enc != '{') {
+// Avoids NSGetSizeAndAlignment, which throws on ObjC bitfield encodings.
+static inline ptrdiff_t nvmtl_find_limits_u32_field(const char *enc, const char *fieldName) {
+    if (!enc || !fieldName || *enc != '{') {
         return -1;
     }
     const char *p = strchr(enc, '=');
@@ -220,21 +237,59 @@ static inline ptrdiff_t nvmtl_find_struct_u32_field(Ivar iv, const char *fieldNa
             return -1;
         }
         p = nameEnd + 1;
-        NSUInteger fieldSize = 0u;
-        NSUInteger fieldAlign = 0u;
-        const char *next = NSGetSizeAndAlignment(p, &fieldSize, &fieldAlign);
-        if (!next || next == p || fieldAlign == 0u) {
+        while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V' || *p == 'A') {
+            ++p;
+        }
+        size_t sz = 0u;
+        size_t al = 0u;
+        const char code = *p;
+        switch (code) {
+        case 'c':
+        case 'C':
+        case 'B':
+            sz = al = 1u;
+            ++p;
+            break;
+        case 's':
+        case 'S':
+            sz = al = 2u;
+            ++p;
+            break;
+        case 'i':
+        case 'I':
+        case 'l':
+        case 'L':
+        case 'f':
+            sz = al = 4u;
+            ++p;
+            break;
+        case 'q':
+        case 'Q':
+        case 'd':
+        case '*':
+        case '#':
+        case ':':
+            sz = al = 8u;
+            ++p;
+            break;
+        default:
             return -1;
         }
-        offset = (offset + fieldAlign - 1u) & ~(fieldAlign - 1u);
+        if (offset > SIZE_MAX - (al - 1u)) {
+            return -1;
+        }
+        offset = (offset + al - 1u) & ~(al - 1u);
         if (static_cast<size_t>(nameEnd - nameStart) == targetLen &&
             memcmp(nameStart, fieldName, targetLen) == 0 &&
-            fieldSize == sizeof(uint32_t) &&
-            *p == 'I') {
-            return ivar_getOffset(iv) + static_cast<ptrdiff_t>(offset);
+            sz == sizeof(uint32_t) &&
+            code == 'I' &&
+            offset <= static_cast<size_t>(PTRDIFF_MAX)) {
+            return static_cast<ptrdiff_t>(offset);
         }
-        offset += fieldSize;
-        p = next;
+        if (offset > SIZE_MAX - sz) {
+            return -1;
+        }
+        offset += sz;
     }
     return -1;
 }
@@ -253,22 +308,12 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVMTLStorageEndSegFn>(dlsym(symScope, "MTLIOAccelCommandBufferStorageEndSegment"));
         gAbi.growKernelCommandBuffer = reinterpret_cast<NVMTLStorageGrowKCmdFn>(
             dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowKernelCommandBuffer"));
-        gAbi.getSegmentListPointers = reinterpret_cast<NVMTLStorageGetSegListFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageGetSegmentListPointers"));
-        gAbi.growSegmentList = reinterpret_cast<NVMTLStorageGrowSegListFn>(
-            dlsym(symScope, "MTLIOAccelCommandBufferStorageGrowSegmentList"));
 
         void *ioaScope = ioa ? ioa : symScope;
         gAbi.resourceListAddResource =
             reinterpret_cast<NVIOAccelResListAddFn>(dlsym(ioaScope, "IOAccelResourceListAddResource"));
         gAbi.resourceListAddResourceNoThreshold =
             reinterpret_cast<NVIOAccelResListAddFn>(dlsym(ioaScope, "IOAccelResourceListAddResourceNoThreshold"));
-        gAbi.resourceGetGpuVa =
-            reinterpret_cast<NVIOAccelResGpuVaFn>(dlsym(ioaScope, "IOAccelResourceGetGPUVirtualAddress"));
-        gAbi.resourceGetDataBytes =
-            reinterpret_cast<NVIOAccelResDataBytesFn>(dlsym(ioaScope, "IOAccelResourceGetDataBytes"));
-        gAbi.resourceGetDataSize =
-            reinterpret_cast<NVIOAccelResDataSizeFn>(dlsym(ioaScope, "IOAccelResourceGetDataSize"));
         gAbi.sharedSetupDirtyRing =
             reinterpret_cast<NVIOAccelSharedSetupDirtyRingFn>(dlsym(ioaScope, "IOAccelSharedSetupDirtyRing"));
         gAbi.sharedFlushDirtyRing =
@@ -281,32 +326,12 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
             reinterpret_cast<NVIOAccelResDirtyVendorFn>(dlsym(ioaScope, "IOAccelResourceDirtyVendorCommand"));
         gAbi.resourceGetInfo = reinterpret_cast<NVIOAccelResGetInfoFn>(dlsym(ioaScope, "IOAccelResourceGetInfo"));
 
-        // Resolve private ivar offsets dynamically so layout shifts across OS releases remain safe.
-        gAbi.ivarCmdBufStorage = -1;
-        gAbi.ivarDeviceRef = -1;
-        gAbi.ivarSharedRef = -1;
         gAbi.ivarSegmentByteThreshold = -1;
         gAbi.ivarLimitsMaxComputeTgMem = -1;
-        gAbi.ivarResourceRes = -1;
         gAbi.ivarHeapResource = -1;
 
-        Class clsCmdBuf = objc_lookUpClass("MTLIOAccelCommandBuffer");
-        if (clsCmdBuf) {
-            Ivar iv = class_getInstanceVariable(clsCmdBuf, "_storage");
-            if (iv) {
-                gAbi.ivarCmdBufStorage = ivar_getOffset(iv);
-            }
-        }
         Class clsDev = objc_lookUpClass("MTLIOAccelDevice");
         if (clsDev) {
-            Ivar iv = class_getInstanceVariable(clsDev, "_deviceRef");
-            if (iv) {
-                gAbi.ivarDeviceRef = ivar_getOffset(iv);
-            }
-            Ivar ivs = class_getInstanceVariable(clsDev, "_sharedRef");
-            if (ivs) {
-                gAbi.ivarSharedRef = ivar_getOffset(ivs);
-            }
             Ivar ivt = class_getInstanceVariable(clsDev, "_segmentByteThreshold");
             if (ivt) {
                 gAbi.ivarSegmentByteThreshold = ivar_getOffset(ivt);
@@ -315,13 +340,12 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
         Class clsBaseDev = objc_lookUpClass("_MTLDevice");
         if (clsBaseDev) {
             Ivar ivl = class_getInstanceVariable(clsBaseDev, "_limits");
-            gAbi.ivarLimitsMaxComputeTgMem = nvmtl_find_struct_u32_field(ivl, "maxComputeThreadgroupMemory");
-        }
-        Class clsRes = objc_lookUpClass("MTLIOAccelResource");
-        if (clsRes) {
-            Ivar iv = class_getInstanceVariable(clsRes, "_res");
-            if (iv) {
-                gAbi.ivarResourceRes = ivar_getOffset(iv);
+            if (ivl) {
+                const ptrdiff_t fieldOff =
+                    nvmtl_find_limits_u32_field(ivar_getTypeEncoding(ivl), "maxComputeThreadgroupMemory");
+                if (fieldOff >= 0) {
+                    gAbi.ivarLimitsMaxComputeTgMem = ivar_getOffset(ivl) + fieldOff;
+                }
             }
         }
         Class clsHeap = objc_lookUpClass("MTLIOAccelHeap");
@@ -374,19 +398,55 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
                   maxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
                              descriptor:(MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0));
+- (void)commandBufferDidComplete:(id)buffer
+                       startTime:(unsigned long long)startTime
+                  completionTime:(unsigned long long)completionTime
+                           error:(nullable NSError *)error;
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @end
 
+enum class NVMTLSegmentProvider : uint8_t { None, ObjectiveC, Storage };
+
+static inline NVMTLSegmentProvider nvmtl_segment_provider(bool begin, bool end, const NVMTLDynamicABI &abi) {
+    if (begin && end)
+        return NVMTLSegmentProvider::ObjectiveC;
+    return abi.beginSegment && abi.endSegment ? NVMTLSegmentProvider::Storage : NVMTLSegmentProvider::None;
+}
+
 @interface MTLIOAccelCommandBuffer : NSObject
 - (nullable instancetype)initWithQueue:(MTLIOAccelCommandQueue *)queue
                     retainedReferences:(BOOL)retainedReferences
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
+- (BOOL)synchronousDebugMode;
+- (MTLCommandBufferStatus)status;
+- (nullable NSError *)error;
 - (void)commit;
 - (void)commitAndReset;
+- (void)enqueue;
+- (BOOL)commitAndWaitUntilSubmitted;
+- (void)commitAndHold;
+- (void)commitWithDeadline:(uint64_t)deadline;
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
+- (void)addSynchronizationNotification:(BOOL (^)(id, const void *))notification;
+- (void)addPurgedResource:(id)resource;
+- (void)addPurgedHeap:(id)heap;
+- (void)setProtectionOptions:(NSUInteger)options;
+- (void)_debugBytes:(const char *)bytes length:(NSUInteger)length output_type:(unsigned int)type;
+- (void)encodeSubmitSleepMS:(unsigned int)milliseconds;
+- (void)setSegmentListLockedPeerIndex:(unsigned int)index;
+- (void)_encodePurgedResources;
+- (void)kernelCommandCollectTimeStamp;
+- (nullable id<MTLBlitCommandEncoder>)progressTrackingBlitCommandEncoder;
+- (nullable id<MTLComputeCommandEncoder>)progressTrackingComputeCommandEncoder;
+- (nullable id<MTLRenderCommandEncoder>)progressTrackingRenderCommandEncoder;
 - (void)commitEncoder;
+- (BOOL)isProfilingEnabled;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(nullable id)options;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout;
@@ -395,6 +455,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block;
+- (void)didScheduleWithStartTime:(unsigned long long)startTime
+                         endTime:(unsigned long long)endTime
+                           error:(nullable NSError *)error;
 - (void)didCompleteWithStartTime:(unsigned long long)startTime
                          endTime:(unsigned long long)endTime
                            error:(nullable NSError *)error;
@@ -404,13 +467,16 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (void)getCurrentKernelCommandBufferStart:(void *_Nullable *_Nullable)start
                                    current:(void *_Nullable *_Nullable)current
                                        end:(void *_Nullable *_Nullable)end;
+- (void)getCurrentKernelCommandBufferPointer:(void *_Nullable *_Nullable)current end:(void *_Nullable *_Nullable)end;
 - (void)setCurrentKernelCommandBufferPointer:(void *)current;
 - (nullable void *)_reserveKernelCommandBufferSpace:(NSUInteger)size;
 - (void)growKernelCommandBuffer:(NSUInteger)size;
+- (nullable const void *)getSegmentListHeader;
 - (void)beginSegment:(void *)kernelCommandPtr;
 - (void)endCurrentSegment;
 - (nullable void *)akResourceList;
 - (nullable void *)akPrivateResourceList;
+- (nullable void *)ioAccelResourceList;
 - (nullable MTLIOAccelCommandBufferStorage *)commandBufferStorage;
 @property(readonly) id device;
 @property(readonly) id commandQueue;
@@ -427,7 +493,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (nullable void *)virtualAddress;
 - (uint64_t)gpuAddress;
 - (NSUInteger)allocatedSize;
-- (uint64_t)resourceID;
+- (uint64_t)resourceSize;
+- (uint32_t)resourceID;
+- (nullable IOSurfaceRef)iosurface;
 - (BOOL)isWriteComplete;
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
 @property(readonly) id device;
@@ -706,5 +774,102 @@ typedef struct {
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError *_Nullable *_Nullable)error;
 @end
+
+static inline IOAccelResourceRef nvmtl_resolve_resource_ref(MTLIOAccelResource *res) {
+    if (!res || ![res respondsToSelector:@selector(resourceRef)]) {
+        return nullptr;
+    }
+    return [res resourceRef];
+}
+
+static inline bool nvmtl_is_glvm_version_token(const std::string &token) {
+    if (token.empty() || token.size() > 12u) {
+        return false;
+    }
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline std::vector<std::string> nvmtl_collect_glvm_plugin_candidates(const char *glLibDir,
+                                                                            const char *gpuCompilerVersionsDir) {
+    std::vector<std::string> candidates;
+    if (!glLibDir || !*glLibDir) {
+        return candidates;
+    }
+    const std::string glBase(glLibDir);
+    std::string currentVer;
+
+    if (gpuCompilerVersionsDir && *gpuCompilerVersionsDir) {
+        const std::string currentLink = std::string(gpuCompilerVersionsDir) + "/Current";
+        char targetBuf[PATH_MAX] {};
+        const ssize_t n = readlink(currentLink.c_str(), targetBuf, sizeof(targetBuf) - 1u);
+        if (n > 0) {
+            std::string target(targetBuf, static_cast<size_t>(n));
+            while (!target.empty() && target.back() == '/') {
+                target.pop_back();
+            }
+            const size_t slash = target.find_last_of('/');
+            const std::string base = (slash == std::string::npos) ? target : target.substr(slash + 1u);
+            if (nvmtl_is_glvm_version_token(base)) {
+                currentVer = base;
+                candidates.push_back(glBase + "/libGLVMPlugin" + currentVer + ".dylib");
+            }
+        }
+    }
+
+    std::vector<std::string> discovered;
+    if (DIR *dir = opendir(glLibDir)) {
+        static constexpr char kPrefix[] = "libGLVMPlugin";
+        static constexpr char kSuffix[] = ".dylib";
+        static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+        static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1u;
+        while (struct dirent *ent = readdir(dir)) {
+            const std::string name(ent->d_name);
+            if (name.size() > kPrefixLen + kSuffixLen &&
+                name.compare(0u, kPrefixLen, kPrefix) == 0 &&
+                name.compare(name.size() - kSuffixLen, kSuffixLen, kSuffix) == 0) {
+                const std::string ver = name.substr(kPrefixLen, name.size() - kPrefixLen - kSuffixLen);
+                if (nvmtl_is_glvm_version_token(ver)) {
+                    discovered.push_back(ver);
+                }
+            }
+        }
+        closedir(dir);
+    }
+
+    if (gpuCompilerVersionsDir && *gpuCompilerVersionsDir) {
+        if (DIR *dir = opendir(gpuCompilerVersionsDir)) {
+            while (struct dirent *ent = readdir(dir)) {
+                const std::string name(ent->d_name);
+                if (nvmtl_is_glvm_version_token(name)) {
+                    discovered.push_back(name);
+                }
+            }
+            closedir(dir);
+        }
+    }
+
+    std::sort(discovered.begin(), discovered.end(), [](const std::string &a, const std::string &b) {
+        const unsigned long long va = strtoull(a.c_str(), nullptr, 10);
+        const unsigned long long vb = strtoull(b.c_str(), nullptr, 10);
+        if (va != vb) {
+            return va > vb;
+        }
+        return a > b;
+    });
+    discovered.erase(std::unique(discovered.begin(), discovered.end()), discovered.end());
+
+    for (const std::string &ver : discovered) {
+        if (ver != currentVer) {
+            candidates.push_back(glBase + "/libGLVMPlugin" + ver + ".dylib");
+        }
+    }
+    candidates.push_back(glBase + "/libGLVMPlugin.dylib");
+    return candidates;
+}
 
 #endif

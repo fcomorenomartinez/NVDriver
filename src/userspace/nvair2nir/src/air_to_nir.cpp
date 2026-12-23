@@ -105,14 +105,12 @@ bool is_float_type(const AirModule &mod, uint32_t ty_id) {
     if (ty_id >= mod.types.size()) {
         return false;
     }
-    const AirType &t = mod.types[ty_id];
-    if (t.kind == TypeKind::Vector) {
-        return is_float_type(mod, t.elem_type);
-    }
-    return t.kind == TypeKind::Half ||
-           t.kind == TypeKind::Float ||
-           t.kind == TypeKind::Double ||
-           t.kind == TypeKind::BFloat;
+    if (mod.types[ty_id].kind == TypeKind::Vector)
+        ty_id = mod.types[ty_id].elem_type;
+    if (ty_id >= mod.types.size())
+        return false;
+    const auto kind = mod.types[ty_id].kind;
+    return kind == TypeKind::Half || kind == TypeKind::Float || kind == TypeKind::Double || kind == TypeKind::BFloat;
 }
 
 bool is_aggregate_type(const AirModule &mod, uint32_t ty_id) {
@@ -210,7 +208,7 @@ size_t agg_leaf_count(const AirModule &mod, uint32_t ty_id, int depth) {
         return total;
     }
     if (t.kind == TypeKind::Array) {
-        const uint64_t n = std::min<uint64_t>(t.num_elems, 64ULL);
+        const uint64_t n = std::min<uint64_t>(t.num_elems, kMaxAggLeaves);
         const size_t ec = agg_leaf_count(mod, t.elem_type, depth + 1);
         const size_t total = static_cast<size_t>(n) * ec;
         return total > kMaxAggLeaves ? kMaxAggLeaves : total;
@@ -364,7 +362,10 @@ nir_def *emit_load_global(nir_builder *b,
     nir_intrinsic_instr *intrin = nir_intrinsic_instr_create(b->shader, op);
     intrin->num_components = static_cast<uint8_t>(comps);
     intrin->src[0] = nir_src_for_ssa(addr);
-    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : effective_access_align(comps, mem_bits, align));
+    const bool triple = comps == 3 && bit_size >= 16 && !is_coherent && !is_volatile;
+    const auto load_align = triple ? std::min(normalize_align_mul(align, mem_bits), 2 * mem_bits / CHAR_BIT)
+                                   : effective_access_align(comps, mem_bits, align);
+    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : load_align);
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (use_const) {
@@ -382,6 +383,8 @@ nir_def *emit_load_global(nir_builder *b,
     }
     nir_def_init(&intrin->instr, &intrin->def, comps, mem_bits);
     nir_builder_instr_insert(b, &intrin->instr);
+    if (is_coherent || is_volatile)
+        nir_use(b, &intrin->def);
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
@@ -394,8 +397,17 @@ void emit_store_global(
     intrin->src[0] = nir_src_for_ssa(mval);
     intrin->src[1] = nir_src_for_ssa(addr);
     nir_intrinsic_set_write_mask(intrin, (1u << mval->num_components) - 1u);
-    nir_intrinsic_set_align_mul(intrin,
-                                is_bool ? 1u : effective_access_align(mval->num_components, mval->bit_size, align));
+    unsigned store_align = effective_access_align(mval->num_components, mval->bit_size, align);
+    if (mval->num_components == 3 &&
+        !is_coherent &&
+        !is_volatile &&
+        nir_def_instr(mval)->type == nir_instr_type_intrinsic) {
+        auto *src = nir_def_as_intrinsic(mval);
+        if (src->intrinsic == nir_intrinsic_load_global || src->intrinsic == nir_intrinsic_load_global_constant)
+            store_align =
+                std::max(store_align, std::min(normalize_align_mul(align, mval->bit_size), nir_intrinsic_align(src)));
+    }
+    nir_intrinsic_set_align_mul(intrin, is_bool ? 1u : store_align);
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (is_coherent || is_volatile) {
@@ -425,6 +437,8 @@ nir_def *emit_load_shared(
     }
     nir_def_init(&intrin->instr, &intrin->def, comps, mem_bits);
     nir_builder_instr_insert(b, &intrin->instr);
+    if (is_volatile)
+        nir_use(b, &intrin->def);
     return is_bool ? nir_ine_imm(b, &intrin->def, 0) : &intrin->def;
 }
 
@@ -528,7 +542,7 @@ nir_def *emit_atomic_cas_loop(nir_builder *b, uint32_t aspace, nir_def *addr, ni
     nir_def *init_val = (aspace == kAddrSpaceObjectPayload) ? emit_load_task_payload(b, 1, bits, addr, align)
                         : (aspace == kAddrSpaceThreadgroup) ? emit_load_shared(b, 1, bits, addr, align)
                                                             : emit_load_global(b, 1, bits, addr, align, false, true);
-    nir_store_var(b, cur_var, init_val, 0x1);
+    nir_store_var(b, cur_var, init_val, 1);
     nir_push_loop(b);
     {
         nir_def *oldv = nir_load_var(b, cur_var);
@@ -536,7 +550,7 @@ nir_def *emit_atomic_cas_loop(nir_builder *b, uint32_t aspace, nir_def *addr, ni
                          : (op_kind == 1) ? nir_fmax(b, oldv, rhs)
                                           : nir_inot(b, nir_iand(b, oldv, rhs));
         nir_def *prev = emit_atomic_cmpxchg_space(b, aspace, addr, oldv, nextv);
-        nir_store_var(b, cur_var, prev, 0x1);
+        nir_store_var(b, cur_var, prev, 1);
         nir_push_if(b, nir_ieq(b, prev, oldv));
         nir_jump(b, nir_jump_break);
         nir_pop_if(b, nullptr);
@@ -712,49 +726,73 @@ nir_def *make_zero_def(nir_builder *b, const AirModule &mod, uint32_t ty_id) {
     return nir_build_imm(b, comps, bits, cv);
 }
 
-float fp16_to_f32(uint16_t h) {
-    const uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t frac = h & 0x3FFu;
-    uint32_t fbits = 0;
-    if (exp == 0) {
-        if (frac == 0) {
-            fbits = sign;
-        } else {
-            uint32_t f = frac;
-            int32_t e = -14;
-            while ((f & 0x400u) == 0) {
-                f <<= 1;
-                --e;
-            }
-            f &= 0x3FFu;
-            fbits = sign | (static_cast<uint32_t>(e + 127) << 23) | (f << 13);
-        }
-    } else if (exp == 31) {
-        fbits = sign | 0x7F800000u | (frac << 13);
-    } else {
-        fbits = sign | ((exp + 112u) << 23) | (frac << 13);
+static bool extract_inline_sampler_bits(const AirModule &mod,
+                                        uint32_t init_id,
+                                        uint64_t &raw_bits,
+                                        unsigned depth = 0u) {
+    if (depth > 4u || init_id == kInvalidId) {
+        return false;
     }
-    float out = 0.0f;
-    std::memcpy(&out, &fbits, sizeof(out));
-    return out;
+    const AirValue *iv = get_value(mod, nullptr, init_id);
+    if (!iv) {
+        return false;
+    }
+    switch (iv->kind) {
+    case ValueKind::ConstInt:
+        raw_bits = iv->int_val;
+        return true;
+    case ValueKind::ConstNull:
+        raw_bits = 0ULL;
+        return true;
+    case ValueKind::ConstData: {
+        if (iv->data_elems.empty()) {
+            return false;
+        }
+        if (iv->data_elems.size() == 1u) {
+            raw_bits = iv->data_elems[0];
+            return true;
+        }
+        size_t esz = 8u;
+        if (iv->type_id < mod.types.size()) {
+            const AirType &t = mod.types[iv->type_id];
+            const uint32_t ety = (t.kind == TypeKind::Vector || t.kind == TypeKind::Array) ? t.elem_type : iv->type_id;
+            const uint64_t bytes = mod.type_size_bytes(ety);
+            if (bytes > 0u && bytes <= 8u) {
+                esz = static_cast<size_t>(bytes);
+            }
+        }
+        uint8_t buf[8] {};
+        for (size_t i = 0; i < iv->data_elems.size() && (i * esz) < sizeof(buf); ++i) {
+            const uint64_t raw = iv->data_elems[i];
+            const size_t n = std::min<size_t>(esz, sizeof(buf) - i * esz);
+            std::memcpy(buf + i * esz, &raw, n);
+        }
+        std::memcpy(&raw_bits, buf, sizeof(raw_bits));
+        return true;
+    }
+    case ValueKind::ConstAggregate:
+        return !iv->elements.empty() && extract_inline_sampler_bits(mod, iv->elements[0], raw_bits, depth + 1u);
+    default:
+        return false;
+    }
 }
 
 NVAirInlineSampler decode_air_inline_sampler(uint64_t bits) {
     NVAirInlineSampler s {};
     s.raw_bits = bits;
-    s.addr_u = static_cast<uint8_t>(bits & 0x7u);
-    s.addr_v = static_cast<uint8_t>((bits >> 3) & 0x7u);
-    s.addr_w = static_cast<uint8_t>((bits >> 6) & 0x7u);
-    s.mag_filter = static_cast<uint8_t>((bits >> 9) & 0x1u);
-    s.min_filter = static_cast<uint8_t>((bits >> 11) & 0x1u);
-    s.mip_filter = static_cast<uint8_t>((bits >> 13) & 0x3u);
-    s.normalized_coords = ((bits >> 15) & 0x1u) == 0u;
-    const uint8_t aniso = static_cast<uint8_t>((bits >> 19) & 0x1Fu);
-    s.max_anisotropy = aniso ? aniso : 1u;
-    s.lod_min_clamp = fp16_to_f32(static_cast<uint16_t>((bits >> 24) & 0xFFFFu));
-    s.lod_max_clamp = fp16_to_f32(static_cast<uint16_t>((bits >> 40) & 0xFFFFu));
-    s.border_color = static_cast<uint8_t>((bits >> 56) & 0x3u);
+    auto field = [bits](unsigned shift, unsigned width) { return (bits >> shift) & BITFIELD64_MASK(width); };
+    constexpr unsigned kAddressBits = 3;
+    s.addr_u = field(0, kAddressBits);
+    s.addr_v = field(kAddressBits, kAddressBits);
+    s.addr_w = field(2 * kAddressBits, kAddressBits);
+    s.mag_filter = field(9, 1);
+    s.min_filter = field(11, 1);
+    s.mip_filter = field(13, 2);
+    s.normalized_coords = !field(15, 1);
+    s.max_anisotropy = field(20, 4) + 1;
+    s.lod_min_clamp = _mesa_half_to_float(field(24, 16));
+    s.lod_max_clamp = _mesa_half_to_float(field(40, 16));
+    s.border_color = field(56, 2);
     return s;
 }
 
@@ -767,7 +805,10 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
                                            bool src_is_ro,
                                            bool src_is_hw_cbuf,
                                            uint8_t src_cbuf_bank,
-                                           uint32_t total_bytes) {
+                                           uint32_t total_bytes,
+                                           bool src_volatile,
+                                           bool dst_volatile,
+                                           nir_def *readable) {
     if (total_bytes == 0u) {
         return;
     }
@@ -782,25 +823,27 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
             return emit_ldc(&b, 1, lbits, src_cbuf_bank, a, la);
         if (src_aspace == kAddrSpaceObjectPayload)
             return emit_load_task_payload(&b, 1, lbits, a, la);
-        if (src_aspace == kAddrSpaceThreadgroup)
-            return emit_load_shared(&b, 1, lbits, a, la);
+        if (src_aspace == kAddrSpaceThreadgroup) {
+            auto *guard = readable ? nir_push_if(&b, readable) : nullptr;
+            return end_shared(guard, emit_load_shared(&b, 1, lbits, a, la, src_volatile));
+        }
         if (src_aspace == kAddrSpacePrivate)
             return emit_load_scratch(&b, 1, lbits, a, la);
-        return emit_load_global(&b, 1, lbits, a, la, src_is_ro);
+        return emit_load_global(&b, 1, lbits, a, la, src_is_ro, false, src_volatile);
     };
     auto do_store = [&](nir_def *v, nir_def *a, uint32_t sa) {
         if (dst_aspace == kAddrSpaceObjectPayload)
             emit_store_task_payload(&b, v, a, sa);
         else if (dst_aspace == kAddrSpaceThreadgroup)
-            emit_store_shared(&b, v, a, sa);
+            emit_store_shared(&b, v, a, sa, dst_volatile);
         else if (dst_aspace == kAddrSpacePrivate)
             emit_store_scratch(&b, v, a, sa);
         else
-            emit_store_global(&b, v, a, sa);
+            emit_store_global(&b, v, a, sa, false, dst_volatile);
     };
     if (main_bytes > 0u) {
         nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "agg_cp_i");
-        nir_store_var(&b, iv, nir_imm_int(&b, 0), 0x1);
+        nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
         nir_push_loop(&b);
         {
             nir_def *off32 = nir_load_var(&b, iv);
@@ -810,7 +853,7 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
             nir_def *sa = nir_iadd(&b, src_base, src_is_32 ? off32 : nir_u2u64(&b, off32));
             nir_def *da = nir_iadd(&b, dst_base, dst_is_32 ? off32 : nir_u2u64(&b, off32));
             do_store(do_load(sa, bits, step), da, step);
-            nir_store_var(&b, iv, nir_iadd_imm(&b, off32, static_cast<int64_t>(step)), 0x1);
+            nir_store_var(&b, iv, nir_iadd_imm(&b, off32, static_cast<int64_t>(step)), 1);
         }
         nir_pop_loop(&b, nullptr);
     }
@@ -821,11 +864,12 @@ void AirToNirConverter::emit_mem_copy_loop(uint32_t dst_aspace,
     }
 }
 
-void AirToNirConverter::serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) const {
+static void serialize_air_constant(
+    const AirModule &mod, const AirFunction *fn, uint32_t vid, uint32_t ty_id, uint8_t *dst, size_t dst_sz) {
     if (dst_sz == 0) {
         return;
     }
-    const AirValue *v = get_value(mod, nullptr, vid);
+    const AirValue *v = get_value(mod, fn, vid);
     if (!v || v->kind == ValueKind::ConstNull || v->kind == ValueKind::ConstUndef) {
         return;
     }
@@ -862,19 +906,29 @@ void AirToNirConverter::serialize_const_val(uint32_t vid, uint32_t ty_id, uint8_
                 const size_t foff = static_cast<size_t>(mod.struct_field_offset(eff_ty, static_cast<uint32_t>(i)));
                 const size_t fsz = static_cast<size_t>(mod.type_size_bytes(t.fields[i]));
                 if (foff < dst_sz) {
-                    serialize_const_val(v->elements[i], t.fields[i], dst + foff, std::min(fsz, dst_sz - foff));
+                    serialize_air_constant(
+                        mod, fn, v->elements[i], t.fields[i], dst + foff, std::min(fsz, dst_sz - foff));
                 }
             }
         } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
             const size_t esz = std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(t.elem_type)));
             for (size_t i = 0; i < v->elements.size() && (i * esz) < dst_sz; ++i) {
-                serialize_const_val(v->elements[i], t.elem_type, dst + i * esz, std::min(esz, dst_sz - i * esz));
+                serialize_air_constant(
+                    mod, fn, v->elements[i], t.elem_type, dst + i * esz, std::min(esz, dst_sz - i * esz));
             }
         }
     }
 }
 
 void AirToNirConverter::init_and_eval_const_globals() {
+    evaluate_air_globals(mod, opts, const_global_bytes, defined_func_const_globals, nullptr);
+}
+
+void evaluate_air_globals(const AirModule &mod,
+                          const NVAirCompileOptions *opts,
+                          std::unordered_map<uint32_t, std::vector<uint8_t>> &const_global_bytes,
+                          std::unordered_set<uint32_t> &defined_func_const_globals,
+                          std::unordered_set<uint32_t> *unresolved) {
     for (uint32_t gid = 0; gid < mod.values.size(); ++gid) {
         const AirValue &v = mod.values[gid];
         if (v.kind != ValueKind::GlobalVar) {
@@ -892,22 +946,31 @@ void AirToNirConverter::init_and_eval_const_globals() {
             if (opts && opts->function_constants) {
                 for (uint32_t i = 0; i < opts->num_function_constants; ++i) {
                     if (opts->function_constants[i].index == fcit->second) {
-                        const size_t copy_n = std::min<size_t>(sz, opts->function_constants[i].byte_size);
-                        if (copy_n > 0) {
-                            std::memcpy(bytes.data(), opts->function_constants[i].data, copy_n);
-                        }
+                        const auto &constant = opts->function_constants[i];
+                        if (constant.byte_size != mod.function_constant_size(v.global_elem_type) ||
+                            constant.byte_size > sizeof(constant.data) ||
+                            constant.byte_size > sz)
+                            break;
+                        std::memcpy(bytes.data(), constant.data, constant.byte_size);
                         defined_func_const_globals.insert(gid);
                         break;
                     }
                 }
             }
+            if (unresolved && !defined_func_const_globals.count(gid))
+                unresolved->insert(gid);
             const_global_bytes[gid] = std::move(bytes);
             continue;
         }
         if (v.addrspace == kAddrSpaceConstant || v.is_constant_global) {
             std::vector<uint8_t> bytes(sz, 0u);
+            if (unresolved) {
+                const auto *init = get_value(mod, nullptr, v.global_init_val);
+                if (!v.is_constant_global || !init || init->kind == ValueKind::ConstUndef)
+                    unresolved->insert(gid);
+            }
             if (v.global_init_val != kInvalidId) {
-                serialize_const_val(v.global_init_val, v.global_elem_type, bytes.data(), sz);
+                serialize_air_constant(mod, nullptr, v.global_init_val, v.global_elem_type, bytes.data(), sz);
             }
             const_global_bytes[gid] = std::move(bytes);
         }
@@ -919,7 +982,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
             continue;
         }
         std::unordered_map<uint32_t, std::vector<uint8_t>> regs;
+        // A missing constant may be zero-filled for lowering, but cannot select a storage slot.
+        std::unordered_set<uint32_t> unknown_regs;
+        bool unknown = false;
+        bool unknown_branch = false;
         auto get_bytes = [&](uint32_t vid, size_t want_sz) -> std::vector<uint8_t> {
+            if (unresolved && unknown_regs.count(vid))
+                unknown = true;
             auto it = regs.find(vid);
             if (it != regs.end()) {
                 std::vector<uint8_t> out = it->second;
@@ -929,9 +998,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
             }
             std::vector<uint8_t> out(want_sz, 0u);
             const AirValue *av = get_value(mod, &ctor, vid);
-            if (av) {
-                serialize_const_val(vid, av->type_id, out.data(), want_sz);
-            }
+            if (unresolved && (!av ||
+                               av->kind == ValueKind::Instruction ||
+                               av->kind == ValueKind::ConstUndef ||
+                               av->kind == ValueKind::ConstExpr))
+                unknown = true;
+            if (av)
+                serialize_air_constant(mod, &ctor, vid, av->type_id, out.data(), want_sz);
             return out;
         };
         auto read_u64 = [&](uint32_t vid, unsigned bits, bool sign_ext) -> uint64_t {
@@ -955,10 +1028,12 @@ void AirToNirConverter::init_and_eval_const_globals() {
 
         uint32_t cur_bb = 0;
         uint32_t prev_bb = kInvalidId;
-        for (uint32_t step = 0; step < 4096u && cur_bb < ctor.blocks.size(); ++step) {
+        constexpr uint32_t kMaxConstructorSteps = 4096;
+        for (uint32_t step = 0; step < kMaxConstructorSteps && cur_bb < ctor.blocks.size(); ++step) {
             uint32_t next_bb = kInvalidId;
             for (uint32_t ii : ctor.blocks[cur_bb].insts) {
                 const AirInst &ins = ctor.insts[ii];
+                unknown = unknown_branch;
                 const unsigned rbits = scalar_bit_size(mod, ins.type_id);
                 const unsigned rcomps = value_num_components(mod, ins.type_id);
                 const size_t rbytes = std::max<size_t>(1u, static_cast<size_t>(rcomps) * ((rbits + 7u) / 8u));
@@ -970,11 +1045,13 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         next_bb = ins.true_bb;
                     } else {
                         const uint64_t c = read_u64(ins.operands[0], 1u, false);
+                        unknown_branch = unknown;
                         next_bb = c ? ins.true_bb : ins.false_bb;
                     }
                     break;
                 } else if (ins.op == InstOp::Switch) {
                     const uint64_t c = read_u64(ins.operands[0], 64u, false);
+                    unknown_branch = unknown;
                     next_bb = ins.switch_default_bb;
                     for (size_t ci = 0; ci < ins.switch_vals.size() && ci < ins.switch_bbs.size(); ++ci) {
                         if (ins.switch_vals[ci] == c) {
@@ -993,6 +1070,8 @@ void AirToNirConverter::init_and_eval_const_globals() {
                 } else if (ins.op == InstOp::Load && !ins.operands.empty()) {
                     const uint32_t ptr_vid = ins.operands[0];
                     auto git = const_global_bytes.find(ptr_vid);
+                    if (unresolved && (git == const_global_bytes.end() || unresolved->count(ptr_vid)))
+                        unknown = true;
                     if (git != const_global_bytes.end()) {
                         std::vector<uint8_t> out(rbytes, 0u);
                         const size_t n = std::min(rbytes, git->second.size());
@@ -1003,20 +1082,32 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         regs[ins.result_val] = std::vector<uint8_t>(rbytes, 0u);
                     }
                 } else if (ins.op == InstOp::Store && ins.operands.size() >= 2) {
-                    const uint32_t ptr_vid = ins.operands[0];
+                    uint32_t root = ins.operands[0];
+                    uint64_t offset = 0;
+                    const auto *address = get_value(mod, &ctor, root);
+                    if (address &&
+                        address->kind == ValueKind::ConstExpr &&
+                        !decode_const_gep(mod, ctor, *address, root, offset))
+                        continue;
                     const AirValue *sv = get_value(mod, &ctor, ins.operands[1]);
-                    const size_t ssz =
-                        sv ? std::max<size_t>(1u, static_cast<size_t>(mod.type_size_bytes(sv->type_id))) : 4u;
-                    auto val_bytes = get_bytes(ins.operands[1], ssz);
-                    auto git = const_global_bytes.find(ptr_vid);
-                    if (git != const_global_bytes.end()) {
-                        if (git->second.size() < val_bytes.size()) {
-                            git->second.resize(val_bytes.size(), 0u);
-                        }
-                        std::memcpy(git->second.data(), val_bytes.data(), val_bytes.size());
-                    } else if (ptr_vid < mod.values.size() && mod.values[ptr_vid].kind == ValueKind::GlobalVar) {
-                        const_global_bytes[ptr_vid] = std::move(val_bytes);
+                    const size_t size = sv ? mod.type_size_bytes(sv->type_id) : 0;
+                    auto git = const_global_bytes.find(root);
+                    if (!size ||
+                        git == const_global_bytes.end() ||
+                        offset > git->second.size() ||
+                        size > git->second.size() - offset) {
+                        if (unresolved)
+                            unresolved->insert(root);
+                        continue;
                     }
+                    auto bytes = get_bytes(ins.operands[1], size);
+                    if (unresolved) {
+                        if (unknown)
+                            unresolved->insert(root);
+                        else if (size == git->second.size())
+                            unresolved->erase(root);
+                    }
+                    std::memcpy(git->second.data() + offset, bytes.data(), size);
                 } else if (ins.op == InstOp::BinOp && ins.operands.size() >= 2) {
                     const auto bop = static_cast<BinOpKind>(ins.subop);
                     const uint64_t a = read_u64(ins.operands[0], rbits, false);
@@ -1065,6 +1156,7 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         res = a ^ bv;
                         break;
                     default:
+                        unknown = true;
                         break;
                     }
                     write_u64(ins.result_val, res, rbytes);
@@ -1084,34 +1176,34 @@ void AirToNirConverter::init_and_eval_const_globals() {
                     const int64_t sb = static_cast<int64_t>(read_u64(ins.operands[1], sbits, true));
                     bool c = false;
                     switch (ins.subop) {
-                    case 32:
+                    case ICmpEq:
                         c = (ua == ub);
                         break;
-                    case 33:
+                    case ICmpNe:
                         c = (ua != ub);
                         break;
-                    case 34:
+                    case ICmpUgt:
                         c = (ua > ub);
                         break;
-                    case 35:
+                    case ICmpUge:
                         c = (ua >= ub);
                         break;
-                    case 36:
+                    case ICmpUlt:
                         c = (ua < ub);
                         break;
-                    case 37:
+                    case ICmpUle:
                         c = (ua <= ub);
                         break;
-                    case 38:
+                    case ICmpSgt:
                         c = (sa > sb);
                         break;
-                    case 39:
+                    case ICmpSge:
                         c = (sa >= sb);
                         break;
-                    case 40:
+                    case ICmpSlt:
                         c = (sa < sb);
                         break;
-                    case 41:
+                    case ICmpSle:
                         c = (sa <= sb);
                         break;
                     default:
@@ -1147,6 +1239,12 @@ void AirToNirConverter::init_and_eval_const_globals() {
                         regs[ins.result_val] = get_bytes(ins.operands[1], rbytes);
                     }
                 }
+                if (unresolved && ins.result_val != kInvalidId) {
+                    if (unknown || !regs.count(ins.result_val))
+                        unknown_regs.insert(ins.result_val);
+                    else
+                        unknown_regs.erase(ins.result_val);
+                }
             }
             if (next_bb == kInvalidId) {
                 break;
@@ -1157,48 +1255,38 @@ void AirToNirConverter::init_and_eval_const_globals() {
     }
 }
 
-nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid, bool &out_is_temp_var) {
-    out_is_temp_var = false;
+nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid) {
     auto git = const_global_bytes.find(gid);
-    if (git == const_global_bytes.end()) {
-        return nir_imm_int(&b, 0);
+    if (git == const_global_bytes.end() || !rodata_pool) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "Missing constant storage";
+        return nir_undef(&b, 1, 64);
     }
+    // A pointer can escape through a select, a PHI, a call or memory. Give every materialized address a real VA.
     const auto &bytes = git->second;
-    if (bytes.size() <= 64u) {
-        out_is_temp_var = true;
-        if (!const_global_temp_vars.count(gid)) {
-            const unsigned nwords = static_cast<unsigned>((bytes.size() + 3u) / 4u);
-            const glsl_type *arr_ty = glsl_array_type(glsl_uint_type(), std::max<unsigned>(1u, nwords), 4);
-            nir_variable *var = nir_local_variable_create(b.impl, arr_ty, "const_lut");
-            nir_cursor saved = b.cursor;
-            b.cursor = nir_before_block(nir_start_block(b.impl));
-            nir_deref_instr *base_deref = nir_build_deref_var(&b, var);
-            for (unsigned w = 0; w < nwords; ++w) {
-                uint32_t word = 0;
-                const size_t off = static_cast<size_t>(w) * 4u;
-                const size_t n = std::min<size_t>(4u, bytes.size() - off);
-                std::memcpy(&word, bytes.data() + off, n);
-                nir_deref_instr *elem = nir_build_deref_array_imm(&b, base_deref, w);
-                nir_store_deref(&b, elem, nir_imm_int(&b, static_cast<int>(word)), 1u);
-            }
-            b.cursor = saved;
-            const_global_temp_vars[gid] = var;
-        }
-        return nir_imm_int(&b, 0);
-    }
-
-    // Back larger constant globals in shared read-only GPU rodata instead of per-thread SLM.
     uint32_t off = 0u;
     auto rit = const_global_rodata_offsets.find(gid);
     if (rit == const_global_rodata_offsets.end()) {
-        if (rodata_pool) {
-            const size_t aligned = (rodata_pool->size() + 15u) & ~size_t(15u);
-            off = static_cast<uint32_t>(aligned);
-            const size_t sz = (bytes.size() + 3u) & ~size_t(3u);
-            rodata_pool->resize(aligned + sz, 0u);
-            if (!bytes.empty()) {
-                std::memcpy(rodata_pool->data() + aligned, bytes.data(), bytes.size());
-            }
+        const auto &global = mod.values[gid];
+        constexpr size_t word = sizeof(uint32_t);
+        const size_t alignment = std::max<size_t>({word, global.align, mod.type_align_bytes(global.global_elem_type)});
+        const size_t size = rodata_pool->size();
+        if (alignment > NVAIR_SHADER_ALIGNMENT || (alignment & (alignment - 1)) || size > kMaxSectionBytes) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "Unsupported constant storage layout";
+            return nir_undef(&b, 1, 64);
+        }
+        const size_t aligned = (size + alignment - 1) & ~(alignment - 1);
+        if (aligned > kMaxSectionBytes || bytes.size() > kMaxSectionBytes - aligned) {
+            fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+            err = "Constant storage exceeds section limit";
+            return nir_undef(&b, 1, 64);
+        }
+        static_assert(kMaxSectionBytes % word == 0);
+        off = static_cast<uint32_t>(aligned);
+        rodata_pool->resize((aligned + bytes.size() + word - 1) & ~(word - 1), 0u);
+        if (!bytes.empty()) {
+            std::memcpy(rodata_pool->data() + aligned, bytes.data(), bytes.size());
         }
         const_global_rodata_offsets[gid] = off;
     } else {
@@ -1209,125 +1297,90 @@ nir_def *AirToNirConverter::ensure_const_global_backing(uint32_t gid, bool &out_
     return (off > 0u) ? nir_iadd_imm(&b, rodata_base, static_cast<int64_t>(off)) : rodata_base;
 }
 
-nir_def *AirToNirConverter::const_global_address(uint32_t vid, const ConstGlobalPtr &ptr, nir_variable *&lut) {
-    bool temp = false;
-    nir_def *base = ensure_const_global_backing(ptr.root_gid, temp);
-    lut = temp ? const_global_temp_vars[ptr.root_gid] : nullptr;
+nir_def *AirToNirConverter::const_global_address(uint32_t vid, const ConstGlobalPtr &ptr) {
+    nir_def *base = ensure_const_global_backing(ptr.root_gid);
     if (ptr.is_static)
         return nir_iadd_imm(&b, base, ptr.static_byte_off);
 
     nir_def *addr = get_val(vid);
-    if (temp || addr->bit_size == 64u)
+    if (addr->bit_size == 64u)
         return addr;
     // Private AIR pointers carry only 32 bits. Recover the in-object displacement before adding it to the full VA.
     nir_def *offset = nir_isub(&b, addr, nir_u2u32(&b, base));
     return nir_iadd(&b, base, nir_u2u64(&b, offset));
 }
 
-nir_def *AirToNirConverter::load_from_const_temp_var(
-    nir_variable *var, nir_def *byte_off, unsigned comps, unsigned bits, uint32_t align) {
-    nir_deref_instr *base_deref = nir_build_deref_var(&b, var);
-    nir_def *off32 = coerce_bits(&b, byte_off, 32u, false);
-    const unsigned nwords = std::max<unsigned>(1u, glsl_get_length(var->type));
-    auto read_u32 = [&](nir_def *boff) -> nir_def * {
-        // Clamp word index so speculative or unaligned tail reads cannot fault past the LUT bounds.
-        nir_def *widx = nir_umin(&b, nir_ushr_imm(&b, boff, 2), nir_imm_int(&b, static_cast<int>(nwords - 1u)));
-        return nir_load_deref(&b, nir_build_deref_array(&b, base_deref, widx));
-    };
-    auto read_unaligned_u32 = [&](nir_def *boff) -> nir_def * {
-        nir_def *sub = nir_iand_imm(&b, boff, 3);
-        nir_def *w0 = read_u32(boff);
-        nir_def *w1 = read_u32(nir_iadd_imm(&b, boff, 4));
-        nir_def *sh_lo = nir_ishl_imm(&b, sub, 3);
-        nir_def *sh_hi = nir_isub_imm(&b, 32, sh_lo);
-        nir_def *comb = nir_ior(&b, nir_ushr(&b, w0, sh_lo), nir_ishl(&b, w1, sh_hi));
-        return nir_bcsel(&b, nir_ieq_imm(&b, sub, 0), w0, comb);
-    };
-    nir_def *ch[16] {};
-    const unsigned n = std::min<unsigned>(comps, 16u);
-    const uint32_t stride = (bits == 1) ? 1u : (bits / 8u);
-    for (unsigned c = 0; c < n; ++c) {
-        nir_def *co = (c == 0) ? off32 : nir_iadd_imm(&b, off32, static_cast<int64_t>(c * stride));
-        if (bits == 64u) {
-            nir_def *lo = (align >= 4u) ? read_u32(co) : read_unaligned_u32(co);
-            nir_def *co_hi = nir_iadd_imm(&b, co, 4);
-            nir_def *hi = (align >= 4u) ? read_u32(co_hi) : read_unaligned_u32(co_hi);
-            ch[c] = nir_pack_64_2x32_split(&b, lo, hi);
-        } else if (bits == 32u) {
-            ch[c] = (align >= 4u) ? read_u32(co) : read_unaligned_u32(co);
-        } else if (bits == 16u) {
-            if (align >= 4u) {
-                ch[c] = coerce_bits(&b, read_u32(co), 16, false);
-            } else if (align >= 2u) {
-                nir_def *w = read_u32(co);
-                nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, co, 2), 3);
-                ch[c] = coerce_bits(&b, nir_ushr(&b, w, shift), 16, false);
-            } else {
-                ch[c] = coerce_bits(&b, read_unaligned_u32(co), 16, false);
-            }
-        } else {
-            nir_def *w = read_u32(co);
-            nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, co, 3), 3);
-            nir_def *shifted = nir_ushr(&b, w, shift);
-            ch[c] = coerce_bits(&b, shifted, bits, false);
-        }
-    }
-    return (n == 1) ? ch[0] : nir_vec(&b, ch, n);
-}
-
-bool AirToNirConverter::decode_const_gep(const AirValue &v, uint32_t &out_base_vid, uint64_t &out_byte_off) const {
+bool decode_const_gep(
+    const AirModule &mod, const AirFunction &fn, const AirValue &v, uint32_t &out_base_vid, uint64_t &out_byte_off) {
     out_base_vid = kInvalidId;
     out_byte_off = 0;
     uint32_t cur_ty = kInvalidId;
     size_t pos = 0;
-    if (v.expr_op == 12 || v.expr_op == 20) { // CE_GEP / CE_INBOUNDS_GEP
-        if (v.expr_operands.size() < 3)
-            return false;
-        cur_ty = v.expr_operands[0];
-        out_base_vid = v.expr_operands[2];
-        pos = 3;
-    } else if (v.expr_op == 24) { // CE_GEP_WITH_INRANGE_INDEX
-        if (v.expr_operands.size() < 4)
-            return false;
-        cur_ty = v.expr_operands[1];
-        out_base_vid = v.expr_operands[3];
-        pos = 4;
-    } else if (v.expr_op == 26) { // CE_GEP_OLD
-        if (v.expr_operands.size() < 2)
-            return false;
-        out_base_vid = v.expr_operands[1];
-        const AirValue *bv = get_value(mod, nullptr, out_base_vid);
-        if (bv && bv->type_id < mod.types.size() && mod.types[bv->type_id].kind == TypeKind::Pointer) {
-            cur_ty = mod.types[bv->type_id].elem_type;
-        }
+    const auto &ops = v.expr_operands;
+    if (v.expr_op == ConstOldGep || v.expr_op == ConstInboundsGep) {
+        pos = ops.size() % 2;
+    } else if (v.expr_op == ConstGep || v.expr_op == ConstOldInrangeGep) {
         pos = 2;
+    } else if (v.expr_op == ConstInrangeGep) {
+        // The range prefix carries its bit width followed by the two endpoints.
+        if (ops.size() < 5 || ops[2] > 64)
+            return false;
+        pos = 5;
     } else {
         return false;
     }
+    if (ops.size() < pos + 2 || (ops.size() - pos) % 2)
+        return false;
+    out_base_vid = ops[pos + 1];
+    if (pos)
+        cur_ty = ops[0];
+    else if (ops[0] < mod.types.size())
+        cur_ty = mod.types[ops[0]].elem_type;
+    pos += 2;
 
+    const bool shared = v.type_id < mod.types.size() && mod.types[v.type_id].addrspace == kAddrSpaceThreadgroup;
+    bool overflow = false;
+    auto add_offset = [&](int64_t index, uint64_t stride) {
+        if (!shared) {
+            out_byte_off += static_cast<uint64_t>(index) * stride;
+            return;
+        }
+        int64_t term, sum;
+        if (__builtin_mul_overflow(index, stride, &term) ||
+            __builtin_add_overflow(static_cast<int64_t>(out_byte_off), term, &sum))
+            overflow = true;
+        else
+            out_byte_off = static_cast<uint64_t>(sum);
+    };
     size_t step = 0;
-    while (pos + 1 < v.expr_operands.size()) {
-        const uint32_t idx_vid = v.expr_operands[pos + 1];
+    while (pos + 1 < ops.size()) {
+        const uint32_t idx_vid = ops[pos + 1];
         pos += 2;
-        const AirValue *iv = get_value(mod, nullptr, idx_vid);
-        int64_t idx = (iv && iv->kind == ValueKind::ConstInt) ? static_cast<int64_t>(iv->int_val) : 0;
+        const AirValue *iv = get_value(mod, &fn, idx_vid);
+        if (shared && (!iv || (iv->kind != ValueKind::ConstInt && iv->kind != ValueKind::ConstNull))) {
+            overflow = true;
+            break;
+        }
+        const int64_t idx = (iv && iv->kind == ValueKind::ConstInt) ? static_cast<int64_t>(iv->int_val) : 0;
         if (step == 0) {
             if (cur_ty < mod.types.size()) {
-                out_byte_off += static_cast<uint64_t>(idx) * mod.type_size_bytes(cur_ty);
+                add_offset(idx, mod.type_size_bytes(cur_ty));
             }
         } else if (cur_ty < mod.types.size()) {
             const AirType &t = mod.types[cur_ty];
             if (t.kind == TypeKind::Struct) {
                 const uint32_t f = static_cast<uint32_t>(idx);
-                out_byte_off += mod.struct_field_offset(cur_ty, f);
+                add_offset(1, mod.struct_field_offset(cur_ty, f));
                 cur_ty = (f < t.fields.size()) ? t.fields[f] : kInvalidId;
             } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
-                out_byte_off += static_cast<uint64_t>(idx) * mod.type_size_bytes(t.elem_type);
+                add_offset(idx, mod.type_size_bytes(t.elem_type));
                 cur_ty = t.elem_type;
             }
         }
         ++step;
     }
+    if (overflow)
+        out_byte_off = INT64_MIN;
     return out_base_vid != kInvalidId;
 }
 
@@ -1343,10 +1396,10 @@ uint32_t AirToNirConverter::get_ptr_space(uint32_t vid) const {
     if (v->kind == ValueKind::ConstExpr) {
         uint32_t base_vid = kInvalidId;
         uint64_t boff = 0;
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return get_ptr_space(v->expr_operands[2]);
         }
-        if (decode_const_gep(*v, base_vid, boff)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, boff)) {
             return get_ptr_space(base_vid);
         }
     }
@@ -1357,6 +1410,31 @@ uint32_t AirToNirConverter::get_ptr_space(uint32_t vid) const {
         }
     }
     return v->addrspace;
+}
+
+SharedRange AirToNirConverter::shared_global(uint32_t gid) {
+    if (auto it = shared_globals.find(gid); it != shared_globals.end())
+        return it->second;
+    const auto &v = mod.values[gid];
+    const uint64_t bytes = mod.type_size_bytes(v.global_elem_type);
+    const uint64_t size = std::max<uint64_t>(4, bytes);
+    // LDSM and 128-bit shared operations require 16-byte alignment.
+    const uint64_t raw_align =
+        std::max<uint64_t>({size >= 16 ? 16u : 4u, mod.type_align_bytes(v.global_elem_type), v.align});
+    uint32_t align = 4;
+    while (align < raw_align && align < 64)
+        align <<= 1;
+    const uint64_t offset = (uint64_t {nir->info.shared_size} + align - 1) & ~(uint64_t {align} - 1);
+    if (offset > UINT16_MAX || size > UINT16_MAX - offset) {
+        fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+        err = "Threadgroup global exceeds the shared memory limit";
+        return {};
+    }
+    nir->info.shared_size = static_cast<uint32_t>(offset + size);
+    ptr_known_align[gid] = ptr_max_align[gid] = std::min(align, 16u);
+    SharedRange range {static_cast<uint32_t>(offset), static_cast<uint32_t>(bytes)};
+    shared_globals.emplace(gid, range);
+    return range;
 }
 
 nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
@@ -1372,9 +1450,9 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
     if (v.kind == ValueKind::ConstFloat) {
         nir_const_value cv {};
         if (bits == 16) {
-            cv.u16 = static_cast<uint16_t>(v.float_bits & 0xFFFFu);
+            cv.u16 = static_cast<uint16_t>(v.float_bits & UINT16_MAX);
         } else if (bits == 32) {
-            cv.u32 = static_cast<uint32_t>(v.float_bits & 0xFFFFFFFFu);
+            cv.u32 = static_cast<uint32_t>(v.float_bits & UINT32_MAX);
         } else {
             cv.u64 = v.float_bits;
         }
@@ -1409,9 +1487,9 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
     if (v.kind == ValueKind::GlobalVar) {
         const uint32_t gid = static_cast<uint32_t>(&v - mod.values.data());
         if (v.name.find("__air_sampler_state") == 0 && v.global_init_val != kInvalidId) {
-            const AirValue *iv = get_value(mod, nullptr, v.global_init_val);
-            if (iv && iv->kind == ValueKind::ConstData && !iv->data_elems.empty()) {
-                const uint64_t raw_bits = iv->data_elems[0];
+            uint64_t raw_bits = 0ULL;
+            // Older AIR bitcode emits scalar ConstInt i64 while newer AIR emits ConstData arrays.
+            if (extract_inline_sampler_bits(mod, v.global_init_val, raw_bits)) {
                 uint32_t slot = NV_ROOT_CBUF_MAX_INLINE_SAMPLERS;
                 for (uint32_t i = 0; i < refl.num_inline_samplers; ++i) {
                     if (refl.inline_samplers[i].raw_bits == raw_bits) {
@@ -1434,45 +1512,32 @@ nir_def *AirToNirConverter::materialize_const(const AirValue &v) {
             }
         }
         if (v.addrspace == kAddrSpaceThreadgroup) {
-            auto sit = shared_global_offsets.find(gid);
-            if (sit == shared_global_offsets.end()) {
-                const uint64_t sz = std::max<uint64_t>(4, mod.type_size_bytes(v.global_elem_type));
-                // Align >= 16 B threadgroup allocations to 16 B for LDSM and 128-bit shared ops.
-                const uint64_t raw_align = std::max<uint64_t>({sz >= 16ULL ? 16ULL : 4ULL,
-                                                               mod.type_align_bytes(v.global_elem_type),
-                                                               static_cast<uint64_t>(v.align)});
-                uint64_t align = 4ULL;
-                while (align < raw_align && align < 64ULL) {
-                    align <<= 1;
-                }
-                const uint32_t off = static_cast<uint32_t>((nir->info.shared_size + align - 1) & ~(align - 1));
-                nir->info.shared_size = off + static_cast<uint32_t>(sz);
-                shared_global_offsets[gid] = off;
-                const uint32_t clamped_align = static_cast<uint32_t>(align > 16ULL ? 16ULL : align);
-                ptr_known_align[gid] = clamped_align;
-                ptr_max_align[gid] = clamped_align;
-                return nir_imm_int(&b, static_cast<int>(off));
-            }
-            return nir_imm_int(&b, static_cast<int>(sit->second));
+            const auto range = shared_global(gid);
+            return nir_imm_int(&b, range.offset);
         }
         if (const_global_bytes.count(gid)) {
-            bool is_temp = false;
-            nir_def *base = ensure_const_global_backing(gid, is_temp);
+            nir_def *base = ensure_const_global_backing(gid);
             return coerce_bits(&b, base, bits, false);
         }
         return nir_imm_int64(&b, 0);
     }
     if (v.kind == ValueKind::ConstExpr) {
-        if (v.expr_op == 11 && v.expr_operands.size() >= 3) { // CE_CAST
+        if (v.expr_op == ConstCast && v.expr_operands.size() >= 3) {
             nir_def *src = get_val(v.expr_operands[2]);
             return lower_cast(static_cast<CastKind>(v.expr_operands[0]), src, v.type_id);
         }
         uint32_t base_vid = kInvalidId;
         uint64_t byte_off = 0;
-        if (decode_const_gep(v, base_vid, byte_off)) {
+        if (decode_const_gep(mod, fn, v, base_vid, byte_off)) {
             const uint32_t aspace = get_ptr_space(base_vid);
             const unsigned ptr_bits = is_32bit_addrspace(aspace) ? 32u : 64u;
             nir_def *base = coerce_bits(&b, get_val(base_vid), ptr_bits, false);
+            if (aspace == kAddrSpaceThreadgroup && byte_off) {
+                nir_def *sum = nir_iadd_imm(&b, nir_u2u64(&b, base), byte_off);
+                nir_def *valid =
+                    nir_iand(&b, nir_ult_imm(&b, base, UINT16_MAX + 1u), nir_ult_imm(&b, sum, UINT16_MAX + 1u));
+                return nir_bcsel(&b, valid, nir_u2u32(&b, sum), nir_imm_int(&b, -1));
+            }
             if (byte_off != 0) {
                 base = nir_iadd(&b, base, nir_imm_intN_t(&b, static_cast<int64_t>(byte_off), ptr_bits));
             }
@@ -1515,8 +1580,10 @@ nir_def *AirToNirConverter::lookup_function_constant(uint32_t fc_index, uint32_t
     return nir_build_imm(&b, comps, bits, cv);
 }
 
-AggLeafMeta AirToNirConverter::capture_leaf_meta(uint32_t vid) const {
+AggLeafMeta AirToNirConverter::capture_leaf_meta(uint32_t vid) {
     AggLeafMeta m;
+    if (get_ptr_space(vid) == kAddrSpaceThreadgroup)
+        m.shared = shared_range(vid);
     auto asit = ptr_addrspace.find(vid);
     if (asit != ptr_addrspace.end()) {
         m.addrspace = asit->second;
@@ -1574,7 +1641,24 @@ void AirToNirConverter::materialize_const_agg(const AirValue *v, uint32_t ty_id,
         return;
     }
     if (t.kind == TypeKind::Array) {
-        const uint64_t n = std::min<uint64_t>(t.num_elems, 64ULL);
+        if (v && v->kind == ValueKind::ConstData) {
+            if (v->data_elems.size() != t.num_elems ||
+                t.elem_type >= mod.types.size() ||
+                is_aggregate_type(mod, t.elem_type) ||
+                mod.types[t.elem_type].kind == TypeKind::Vector ||
+                t.num_elems > kMaxAggLeaves - out.fields.size()) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Invalid constant array layout";
+                return;
+            }
+            const unsigned bits = scalar_bit_size(mod, t.elem_type);
+            for (uint64_t raw : v->data_elems) {
+                out.fields.push_back(nir_imm_intN_t(&b, raw, bits));
+                out.meta.emplace_back();
+            }
+            return;
+        }
+        const uint64_t n = std::min<uint64_t>(t.num_elems, kMaxAggLeaves);
         for (uint64_t i = 0; i < n && out.fields.size() < kMaxAggLeaves; ++i) {
             if (v && v->kind == ValueKind::ConstAggregate && i < v->elements.size()) {
                 const uint32_t ev_id = v->elements[static_cast<size_t>(i)];
@@ -1746,11 +1830,7 @@ nir_def *AirToNirConverter::lower_binop(BinOpKind op, nir_def *lhs, nir_def *rhs
         res = nir_fmul(&b, lhs, rhs);
         break;
     case BinOpKind::FDiv:
-        if (((flags & (0x01u | 0x10u)) != 0u) && lhs->bit_size <= 32u) {
-            res = nir_fmul(&b, lhs, nir_frcp(&b, rhs));
-        } else {
-            res = nir_fdiv(&b, lhs, rhs);
-        }
+        res = divide(lhs, rhs, flags & (Fast | AllowReciprocal));
         break;
     case BinOpKind::FRem:
         res = nir_frem(&b, lhs, rhs);
@@ -1760,6 +1840,30 @@ nir_def *AirToNirConverter::lower_binop(BinOpKind op, nir_def *lhs, nir_def *rhs
     }
     b.fp_math_ctrl = saved_fp;
     return res;
+}
+
+nir_def *AirToNirConverter::divide(nir_def *num, nir_def *den, bool reciprocal) {
+    // NAK lowers division to a reciprocal that can overflow even when the half quotient is finite.
+    const unsigned bits = num->bit_size;
+    const unsigned workBits = std::max<unsigned>(bits, nir_alu_type_get_type_size(nir_type_float32));
+    num = convert_float_width(num, workBits);
+    den = convert_float_width(den, workBits);
+    nir_def *quotient = reciprocal && workBits == 32u ? nir_fmul(&b, num, nir_frcp(&b, den)) : nir_fdiv(&b, num, den);
+    return convert_float_width(quotient, bits);
+}
+
+nir_def *AirToNirConverter::convert_float_width(nir_def *src, unsigned bits) {
+    if (src->bit_size == bits)
+        return src;
+
+    // Widening a half must preserve the rounding performed when its value was produced.
+    const unsigned half_bits = nir_alu_type_get_type_size(nir_type_float16);
+    const uint32_t saved = b.fp_math_ctrl;
+    if (src->bit_size == half_bits || bits == half_bits)
+        b.fp_math_ctrl = nir_fp_no_fast_math;
+    nir_def *result = nir_f2fN(&b, src, bits);
+    b.fp_math_ctrl = saved;
+    return result;
 }
 
 nir_def *AirToNirConverter::lower_cast(CastKind ck, nir_def *src, uint32_t dst_ty, uint32_t src_ty) {
@@ -1811,7 +1915,7 @@ nir_def *AirToNirConverter::lower_cast(CastKind ck, nir_def *src, uint32_t dst_t
             nir_def *f32 = (fsrc->bit_size == 32u) ? fsrc : nir_f2f32(&b, fsrc);
             return f32_to_bf16(f32);
         }
-        return (fsrc->bit_size == dst_bits) ? fsrc : nir_f2fN(&b, fsrc, dst_bits);
+        return convert_float_width(fsrc, dst_bits);
     }
     case CastKind::PtrToInt:
     case CastKind::IntToPtr:
@@ -1837,62 +1941,62 @@ nir_def *AirToNirConverter::lower_cmp(uint32_t pred, bool is_fcmp, nir_def *lhs,
     }
     if (!is_fcmp) {
         switch (pred) {
-        case 32:
+        case ICmpEq:
             return nir_ieq(&b, lhs, rhs);
-        case 33:
+        case ICmpNe:
             return nir_ine(&b, lhs, rhs);
-        case 34:
+        case ICmpUgt:
             return nir_ult(&b, rhs, lhs);
-        case 35:
+        case ICmpUge:
             return nir_uge(&b, lhs, rhs);
-        case 36:
+        case ICmpUlt:
             return nir_ult(&b, lhs, rhs);
-        case 37:
+        case ICmpUle:
             return nir_uge(&b, rhs, lhs);
-        case 38:
+        case ICmpSgt:
             return nir_ilt(&b, rhs, lhs);
-        case 39:
+        case ICmpSge:
             return nir_ige(&b, lhs, rhs);
-        case 40:
+        case ICmpSlt:
             return nir_ilt(&b, lhs, rhs);
-        case 41:
+        case ICmpSle:
             return nir_ige(&b, rhs, lhs);
         default:
             return nir_ieq(&b, lhs, rhs);
         }
     }
     switch (pred) {
-    case 0:
+    case FCmpFalse:
         return nir_imm_bool(&b, false);
-    case 1:
+    case FCmpOeq:
         return nir_feq(&b, lhs, rhs);
-    case 2:
+    case FCmpOgt:
         return nir_flt(&b, rhs, lhs);
-    case 3:
+    case FCmpOge:
         return nir_fge(&b, lhs, rhs);
-    case 4:
+    case FCmpOlt:
         return nir_flt(&b, lhs, rhs);
-    case 5:
+    case FCmpOle:
         return nir_fge(&b, rhs, lhs);
-    case 6:
+    case FCmpOne:
         return nir_iand(&b, nir_iand(&b, nir_feq(&b, lhs, lhs), nir_feq(&b, rhs, rhs)), nir_fneu(&b, lhs, rhs));
-    case 7:
+    case FCmpOrd:
         return nir_iand(&b, nir_feq(&b, lhs, lhs), nir_feq(&b, rhs, rhs));
-    case 8:
+    case FCmpUno:
         return nir_ior(&b, nir_fneu(&b, lhs, lhs), nir_fneu(&b, rhs, rhs));
-    case 9:
+    case FCmpUeq:
         return nir_fequ(&b, lhs, rhs);
-    case 10:
+    case FCmpUgt:
         return nir_fltu(&b, rhs, lhs);
-    case 11:
+    case FCmpUge:
         return nir_fgeu(&b, lhs, rhs);
-    case 12:
+    case FCmpUlt:
         return nir_fltu(&b, lhs, rhs);
-    case 13:
+    case FCmpUle:
         return nir_fgeu(&b, rhs, lhs);
-    case 14:
+    case FCmpUne:
         return nir_fneu(&b, lhs, rhs);
-    case 15:
+    case FCmpTrue:
         return nir_imm_bool(&b, true);
     default:
         return nir_feq(&b, lhs, rhs);
@@ -1913,12 +2017,12 @@ bool AirToNirConverter::resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &o
     }
     const AirValue *v = get_value(mod, &fn, vid);
     if (v && v->kind == ValueKind::ConstExpr) {
-        if (v->expr_op == 11 && v->expr_operands.size() >= 3) {
+        if (v->expr_op == ConstCast && v->expr_operands.size() >= 3) {
             return resolve_const_global_ptr(v->expr_operands[2], out);
         }
         uint32_t base_vid = kInvalidId;
         uint64_t boff = 0;
-        if (decode_const_gep(*v, base_vid, boff)) {
+        if (decode_const_gep(mod, fn, *v, base_vid, boff)) {
             ConstGlobalPtr base_info;
             if (resolve_const_global_ptr(base_vid, base_info)) {
                 out = base_info;
@@ -1932,6 +2036,63 @@ bool AirToNirConverter::resolve_const_global_ptr(uint32_t vid, ConstGlobalPtr &o
     return false;
 }
 
+nir_def *AirToNirConverter::shared_condition(uint32_t vid, nir_def *&addr, nir_def *bytes, bool whole) {
+    const auto range = shared_range(vid);
+    nir_def *size;
+    nir_def *relative;
+    if (range.offset != kInvalidId) {
+        size = nir_imm_int64(&b, range.size);
+        // A direct GEP still has its wide displacement. Only the guarded memory instruction needs the narrow address.
+        if (auto it = shared_displacements.find(addr); it != shared_displacements.end()) {
+            relative = it->second;
+            addr = nir_iadd_imm(&b, nir_u2u32(&b, relative), range.offset);
+        } else {
+            // A merged pointer carries a 32-bit offset. Any borrow exceeds the 16-bit allocation limit.
+            relative = nir_u2u64(&b, nir_iadd_imm(&b, addr, -static_cast<int64_t>(range.offset)));
+        }
+    } else {
+        // Ordinary opaque accesses are checked after SSA folding. Composite operations need one decision.
+        if (!whole || dynamic_shared)
+            return nullptr;
+        if (!shared_capacity)
+            shared_capacity = nir_local_variable_create(b.impl, glsl_uint_type(), nullptr);
+        size = nir_u2u64(&b, nir_load_var(&b, shared_capacity));
+        relative = nir_u2u64(&b, addr);
+    }
+    bytes = coerce_bits(&b, bytes, 64, false);
+    nir_def *last = nir_isub(&b, size, bytes);
+    return nir_iand(&b, nir_uge(&b, size, bytes), nir_ult(&b, relative, nir_iadd_imm(&b, last, 1)));
+}
+
+nir_if *AirToNirConverter::begin_shared(uint32_t vid, nir_def *&addr, uint64_t bytes, bool whole) {
+    nir_def *valid = shared_condition(vid, addr, nir_imm_int64(&b, bytes), whole);
+    return valid ? nir_push_if(&b, valid) : nullptr;
+}
+
+nir_def *AirToNirConverter::end_shared(nir_if *guard, nir_def *value) {
+    if (!guard)
+        return value;
+    nir_def *zero = nullptr;
+    if (value) {
+        nir_push_else(&b, guard);
+        zero = nir_imm_zero(&b, value->num_components, value->bit_size);
+    }
+    nir_pop_if(&b, guard);
+    if (!dynamic_shared) {
+        nir_foreach_block_in_cf_node(block, &guard->cf_node) {
+            nir_foreach_instr(ins, block) {
+                if (ins->type != nir_instr_type_intrinsic)
+                    continue;
+                auto *op = nir_instr_as_intrinsic(ins);
+                if (is_shared_access(op->intrinsic))
+                    nir_intrinsic_set_access(
+                        op, static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_IN_BOUNDS));
+            }
+        }
+    }
+    return value ? nir_if_phi(&b, value, zero) : nullptr;
+}
+
 nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const uint32_t base_vid = inst.operands[0];
     const uint32_t aspace = get_ptr_space(base_vid);
@@ -1941,14 +2102,37 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     bool gep_has_dynamic_idx = false;
     ConstGlobalPtr cg_info;
     const bool is_const_global = resolve_const_global_ptr(base_vid, cg_info);
-    const bool is_const_temp = is_const_global && is_const_global_temp(cg_info.root_gid);
     auto hcit = hw_cbuf_ptrs.find(base_vid);
     const bool is_hw_cbuf = (hcit != hw_cbuf_ptrs.end());
-    const unsigned ptr_bits = (is_32bit_addrspace(aspace) || is_const_temp || is_hw_cbuf) ? 32u : 64u;
+    const unsigned ptr_bits = (is_32bit_addrspace(aspace) || is_hw_cbuf) ? 32u : 64u;
 
     nir_def *addr = coerce_bits(&b, get_val(base_vid), ptr_bits, false);
     uint32_t cur_ty = inst.explicit_type_id;
     uint64_t total_const_off = 0;
+    const auto range = aspace == kAddrSpaceThreadgroup ? shared_range(base_vid) : SharedRange {};
+    const bool check_shared = aspace == kAddrSpaceThreadgroup && (!dynamic_shared || range.offset != kInvalidId);
+    const uint32_t origin = range.offset == kInvalidId ? 0 : range.offset;
+    nir_def *valid = nullptr;
+    if (check_shared) {
+        valid = nir_ult_imm(&b, addr, UINT16_MAX + 1u);
+        addr = nir_iadd_imm(&b, nir_u2u64(&b, addr), -static_cast<int64_t>(origin));
+    }
+    auto shared_term = [&](nir_def *index, uint64_t stride) {
+        index = coerce_bits(&b, index, 64, true);
+        if (stride > INT64_MAX) {
+            valid = nir_iand(&b, valid, nir_ieq_imm(&b, index, 0));
+        } else if (stride > 1) {
+            nir_def *positive = nir_ult_imm(&b, index, INT64_MAX / stride + 1);
+            nir_def *negative = nir_uge_imm(&b, index, INT64_MIN / static_cast<int64_t>(stride));
+            valid = nir_iand(&b, valid, nir_ior(&b, positive, negative));
+        }
+        nir_def *term = nir_imul_imm(&b, index, stride);
+        nir_def *sum = nir_iadd(&b, addr, term);
+        // A signed sum overflows only if its sign differs from both operands.
+        nir_def *changed = nir_iand(&b, nir_ixor(&b, addr, sum), nir_ixor(&b, term, sum));
+        valid = nir_iand(&b, valid, nir_ige_imm(&b, changed, 0));
+        addr = sum;
+    };
 
     auto peel_index_offset = [ptr_bits](nir_def *v32, bool is_zext, uint64_t &out_const) -> nir_def * {
         if (!v32 || v32->bit_size != 32u || v32->num_components != 1u) {
@@ -1988,7 +2172,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
             return var_side;
         }
         // Bit 31 must stay clear so signed and unsigned extensions agree without carry.
-        if (cval == 0 || (cval & 0x80000000ULL) != 0ULL) {
+        if (cval == 0 || (cval & (uint64_t {1} << 31)) != 0ULL) {
             return v32;
         }
         if (valu->op == nir_op_ishl && nir_src_is_const(valu->src[1].src)) {
@@ -2055,9 +2239,9 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
                     const unsigned sh = static_cast<unsigned>(__builtin_ctzll(stride));
                     nir_def *ext = is_zext ? nir_u2u64(&b, src32) : nir_i2i64(&b, src32);
                     byte_off = nir_ishl_imm(&b, ext, sh);
-                } else if (is_zext && stride <= 0xFFFFFFFFULL) {
+                } else if (is_zext && stride <= UINT32_MAX) {
                     byte_off = nir_umul_2x32_64(&b, src32, nir_imm_int(&b, static_cast<int>(stride)));
-                } else if (!is_zext && stride <= 0x7FFFFFFFULL) {
+                } else if (!is_zext && stride <= INT32_MAX) {
                     byte_off = nir_imul_2x32_64(&b, src32, nir_imm_int(&b, static_cast<int>(stride)));
                 } else {
                     nir_def *ext = is_zext ? nir_u2u64(&b, src32) : nir_i2i64(&b, src32);
@@ -2100,7 +2284,9 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
                         cg_info.is_static = false;
                     }
                 }
-                if (idx_is_const) {
+                if (check_shared) {
+                    shared_term(get_val(idx_vid), stride);
+                } else if (idx_is_const) {
                     total_const_off += static_cast<uint64_t>(const_idx) * stride;
                 } else {
                     add_dynamic_gep_term(idx_vid, stride);
@@ -2114,7 +2300,10 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
                 if (is_const_global && cg_info.is_static) {
                     cg_info.static_byte_off += foff;
                 }
-                total_const_off += foff;
+                if (check_shared)
+                    shared_term(nir_imm_int64(&b, 1), foff);
+                else
+                    total_const_off += foff;
                 cur_ty = (field < t.fields.size()) ? t.fields[field] : kInvalidId;
             } else if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
                 const uint64_t stride = mod.type_size_bytes(t.elem_type);
@@ -2126,7 +2315,9 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
                             cg_info.is_static = false;
                         }
                     }
-                    if (idx_is_const) {
+                    if (check_shared) {
+                        shared_term(get_val(idx_vid), stride);
+                    } else if (idx_is_const) {
                         total_const_off += static_cast<uint64_t>(const_idx) * stride;
                     } else {
                         add_dynamic_gep_term(idx_vid, stride);
@@ -2138,6 +2329,13 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     }
     if (total_const_off != 0) {
         addr = nir_iadd_imm(&b, addr, static_cast<int64_t>(total_const_off));
+    }
+    if (check_shared) {
+        nir_def *relative = nir_bcsel(&b, valid, addr, nir_imm_int64(&b, -1));
+        nir_def *fits = nir_ult_imm(&b, relative, UINT16_MAX + 1u - origin);
+        addr = nir_bcsel(&b, fits, nir_iadd_imm(&b, nir_u2u32(&b, relative), origin), nir_imm_int(&b, -1));
+        if (range.offset != kInvalidId)
+            shared_displacements[addr] = relative;
     }
     const uint32_t known_al = compute_gep_known_align(inst);
     if (known_al > 0u) {
@@ -2247,6 +2445,25 @@ static bool extend_load_guard(nir_builder &b, nir_if *guard, nir_def *aligned) {
 }
 
 void AirToNirConverter::lower_instruction(const AirInst &inst) {
+    if (auto it = stage_in_vars.find(inst.result_val);
+        it != stage_in_vars.end() && !is_aggregate_type(mod, inst.type_id)) {
+        switch (inst.op) {
+        case InstOp::Gep:
+        case InstOp::Cast:
+        case InstOp::Select:
+        case InstOp::Phi:
+        case InstOp::Freeze:
+        case InstOp::Load:
+            // Inline returns and extracted fields can acquire a binding during lowering.
+            if (!it->second.var)
+                it->second = stage_input_alias(inst);
+            if (!it->second.var)
+                reject_stage_input();
+            return;
+        default:
+            break;
+        }
+    }
     switch (inst.op) {
     case InstOp::Nop:
     case InstOp::Ret:
@@ -2282,7 +2499,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         b.fp_math_ctrl = air_fmf_to_nir_fp_ctrl(inst.fast_math);
         nir_def *src = get_val(inst.operands[0]);
         nir_def *r =
-            is_bfloat_type(inst.type_id) ? nir_ixor(&b, src, nir_imm_intN_t(&b, 0x8000, 16u)) : nir_fneg(&b, src);
+            is_bfloat_type(inst.type_id) ? nir_ixor(&b, src, nir_imm_intN_t(&b, 1u << 15, 16u)) : nir_fneg(&b, src);
         b.fp_math_ctrl = saved_fp;
         bind_val(inst.result_val, r);
         break;
@@ -2360,12 +2577,12 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     }
     case InstOp::Gep: {
-        if (alloca_paths.count(inst.result_val)) {
-            ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
-            bind_val(inst.result_val, nir_imm_int(&b, 0));
+        if (stage_in_vars.count(inst.operands.front())) {
+            reject_stage_input();
             break;
         }
-        if (!inst.operands.empty() && stage_in_vars.count(inst.operands[0])) {
+        if (alloca_paths.count(inst.result_val)) {
+            ptr_addrspace[inst.result_val] = kAddrSpacePrivate;
             bind_val(inst.result_val, nir_imm_int(&b, 0));
             break;
         }
@@ -2397,6 +2614,19 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
         }
         nir_def *cond = coerce_bits(&b, get_val(inst.operands[0]), 1, false);
+        // Specialization may select a constructor-built config instead of a runtime buffer.
+        if (cond->num_components == 1 && nir_def_is_alu(cond)) {
+            auto *cmp = nir_def_as_alu(cond);
+            if ((cmp->op == nir_op_ieq || cmp->op == nir_op_ine) &&
+                nir_src_is_const(cmp->src[0].src) &&
+                nir_src_is_const(cmp->src[1].src)) {
+                const bool equal = nir_alu_src_as_uint(cmp->src[0]) == nir_alu_src_as_uint(cmp->src[1]);
+                const auto selected = inst.operands[equal == (cmp->op == nir_op_ieq) ? 1 : 2];
+                ConstGlobalPtr global;
+                if (resolve_const_global_ptr(selected, global))
+                    const_global_ptrs[inst.result_val] = global;
+            }
+        }
         if (is_aggregate_type(mod, inst.type_id)) {
             AggValue tav = get_agg_val(inst.operands[1]);
             AggValue fav = get_agg_val(inst.operands[2]);
@@ -2586,50 +2816,29 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         const bool is_vol = inst.is_volatile;
         const bool is_atomic_ld = (inst.atomic_ordering != 0u);
         auto stage_it = stage_in_vars.find(ptr_vid);
-        if (stage_it != stage_in_vars.end() && stage_it->second.var) {
-            nir_def *loaded = nir_load_var(&b, stage_it->second.var);
-            const uint32_t coff = stage_it->second.comp_offset;
-            if (is_aggregate_type(mod, inst.type_id)) {
-                std::vector<uint32_t> leaf_tys;
-                flatten_agg_leaves(mod, inst.type_id, leaf_tys);
-                AggValue av;
-                av.fields.reserve(leaf_tys.size());
-                av.meta.resize(leaf_tys.size());
-                for (size_t i = 0; i < leaf_tys.size(); ++i) {
-                    const unsigned lcomps = value_num_components(mod, leaf_tys[i]);
-                    const unsigned lbits = scalar_bit_size(mod, leaf_tys[i]);
-                    nir_def *lv = resize_vec(&b, loaded, lcomps);
-                    if (lv->bit_size != lbits) {
-                        lv = is_float_type(mod, leaf_tys[i]) ? nir_f2fN(&b, lv, lbits)
-                                                             : coerce_bits(&b, lv, lbits, false);
-                    }
-                    av.fields.push_back(lv);
-                    av.meta[i].stage_in = stage_it->second;
-                }
-                bind_agg(inst.result_val, av);
-            } else {
-                const unsigned comps = value_num_components(mod, inst.type_id);
-                const unsigned bits = scalar_bit_size(mod, inst.type_id);
-                nir_def *val = loaded;
-                if (coff > 0u && coff < loaded->num_components) {
-                    nir_def *ch[4] {};
-                    const unsigned avail = loaded->num_components - coff;
-                    const unsigned take = std::min<unsigned>(comps, std::min<unsigned>(avail, 4u));
-                    for (unsigned c = 0u; c < take; ++c) {
-                        ch[c] = nir_channel(&b, loaded, coff + c);
-                    }
-                    val = (take == 1u) ? ch[0] : nir_vec(&b, ch, take);
-                }
-                val = resize_vec(&b, val, comps);
-                if (val->bit_size != bits) {
-                    val =
-                        is_float_type(mod, inst.type_id) ? nir_f2fN(&b, val, bits) : coerce_bits(&b, val, bits, false);
-                }
-                bind_val(inst.result_val, val);
+        if (stage_it != stage_in_vars.end()) {
+            const auto &ref = stage_it->second;
+            const unsigned count = ref.checked_components(mod, inst.type_id);
+            if (!count || is_atomic_ld || is_vol) {
+                reject_stage_input();
+                break;
             }
+            nir_def *loaded = nir_load_var(&b, ref.var);
+            const auto mask = nir_component_mask(count) << ref.comp_offset;
+            nir_def *value = nir_channels(&b, loaded, mask);
+            const unsigned bits = scalar_bit_size(mod, inst.type_id);
+            if (value->bit_size != bits)
+                value = is_float_type(mod, inst.type_id) ? convert_float_width(value, bits)
+                                                         : coerce_bits(&b, value, bits, false);
+            bind_val(inst.result_val, value);
             break;
         }
         if (is_aggregate_type(mod, inst.type_id)) {
+            if (is_atomic_ld) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Atomic aggregate access cannot be split";
+                return;
+            }
             auto ap = alloca_paths.find(ptr_vid);
             if (ap != alloca_paths.end()) {
                 nir_deref_instr *deref = materialize_alloca_deref(ap->second);
@@ -2652,6 +2861,10 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             const unsigned pbits = (is_32bit_addrspace(aspace) || is_hw_cbuf) ? 32u : 64u;
             nir_def *base = coerce_bits(&b, get_val(ptr_vid), pbits, false);
             const uint32_t base_align = inst.align ? std::min<uint32_t>(inst.align, get_ptr_max_align(ptr_vid)) : 1u;
+            nir_def *readable =
+                aspace == kAddrSpaceThreadgroup
+                    ? shared_condition(ptr_vid, base, nir_imm_int64(&b, mod.type_size_bytes(inst.type_id)), true)
+                    : nullptr;
             if (agg_leaf_count(mod, inst.type_id) >= kMaxAggLeaves) {
                 const uint32_t sz = static_cast<uint32_t>(mod.type_size_bytes(inst.type_id));
                 const uint32_t soff = alloc_scratch_temp(sz, 4u);
@@ -2664,10 +2877,14 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    is_ro,
                                    is_hw_cbuf,
                                    is_hw_cbuf ? hcit->second.bank : 0u,
-                                   sz);
+                                   sz,
+                                   is_vol,
+                                   false,
+                                   readable);
                 oversized_agg_slots[inst.result_val] = OversizedAggSlot {soff, sz, inst.type_id};
                 break;
             }
+            auto *guard = readable ? nir_push_if(&b, readable) : nullptr;
             std::vector<uint32_t> leaf_tys;
             std::vector<uint64_t> leaf_offs;
             flatten_agg_leaves(mod, inst.type_id, leaf_tys, &leaf_offs);
@@ -2694,6 +2911,15 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 }
                 av.fields.push_back(lv);
             }
+            if (guard) {
+                nir_push_else(&b, guard);
+                std::vector<nir_def *> zeros;
+                for (auto *field : av.fields)
+                    zeros.push_back(nir_imm_zero(&b, field->num_components, field->bit_size));
+                end_shared(guard);
+                for (size_t i = 0; i < av.fields.size(); ++i)
+                    av.fields[i] = nir_if_phi(&b, av.fields[i], zeros[i]);
+            }
             bind_agg(inst.result_val, av);
             break;
         }
@@ -2717,10 +2943,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     bind_val(inst.result_val, v);
                     break;
                 }
-                nir_variable *lut = nullptr;
-                nir_def *addr = const_global_address(ptr_vid, cgp, lut);
-                nir_def *v = lut ? load_from_const_temp_var(lut, addr, comps, bits, align)
-                                 : emit_load_global(&b, comps, bits, addr, align, true);
+                nir_def *addr = const_global_address(ptr_vid, cgp);
+                nir_def *v = emit_load_global(&b, comps, bits, addr, align, true);
                 bind_val(inst.result_val, v);
                 break;
             }
@@ -2739,7 +2963,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
         }
         const uint32_t aspace = get_ptr_space(ptr_vid);
-        if (inst.atomic_ordering == 7u) {
+        if (inst.atomic_ordering == kSequentiallyConsistent) {
             emit_atomic_ordering_pre_barrier(inst.atomic_ordering, aspace);
         }
         nir_def *addr = get_val(ptr_vid);
@@ -2750,7 +2974,9 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         } else if (aspace == kAddrSpaceObjectPayload) {
             val = emit_load_task_payload(&b, comps, bits, coerce_bits(&b, addr, 32, false), align);
         } else if (aspace == kAddrSpaceThreadgroup) {
-            val = emit_load_shared(&b, comps, bits, coerce_bits(&b, addr, 32, false), align, is_vol || is_atomic_ld);
+            addr = coerce_bits(&b, addr, 32, false);
+            auto *guard = begin_shared(ptr_vid, addr, comps * std::max(1u, bits / 8u));
+            val = end_shared(guard, emit_load_shared(&b, comps, bits, addr, align, is_vol || is_atomic_ld));
         } else if (aspace == kAddrSpacePrivate) {
             val = emit_load_scratch(&b, comps, bits, coerce_bits(&b, addr, 32, false), align);
         } else {
@@ -2794,6 +3020,8 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         break;
     }
     case InstOp::Store: {
+        if (stage_in_vars.count(inst.operands[1]))
+            break;
         const uint32_t ptr_vid = inst.operands[0];
         const bool is_vol = inst.is_volatile;
         const bool is_atomic_st = (inst.atomic_ordering != 0u);
@@ -2802,6 +3030,11 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         }
         const AirValue *sv = get_value(mod, &fn, inst.operands[1]);
         if (sv && is_aggregate_type(mod, sv->type_id)) {
+            if (is_atomic_st) {
+                fatal_status = NVAIR_ERR_UNSUPPORTED_IR;
+                err = "Atomic aggregate access cannot be split";
+                return;
+            }
             auto ap = alloca_paths.find(ptr_vid);
             if (ap != alloca_paths.end()) {
                 nir_deref_instr *deref = materialize_alloca_deref(ap->second);
@@ -2819,6 +3052,9 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             const unsigned pbits = is_32bit_addrspace(aspace) ? 32u : 64u;
             nir_def *base = coerce_bits(&b, get_val(ptr_vid), pbits, false);
             const uint32_t base_align = inst.align ? std::min<uint32_t>(inst.align, get_ptr_max_align(ptr_vid)) : 1u;
+            auto *guard = aspace == kAddrSpaceThreadgroup
+                              ? begin_shared(ptr_vid, base, mod.type_size_bytes(sv->type_id), true)
+                              : nullptr;
             auto oit = oversized_agg_slots.find(inst.operands[1]);
             if (oit != oversized_agg_slots.end()) {
                 emit_mem_copy_loop(aspace,
@@ -2830,7 +3066,10 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                                    false,
                                    false,
                                    0u,
-                                   oit->second.byte_size);
+                                   oit->second.byte_size,
+                                   false,
+                                   is_vol);
+                end_shared(guard);
                 break;
             }
             std::vector<uint32_t> leaf_tys;
@@ -2852,6 +3091,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                     emit_store_global(&b, lv, laddr, lalign, is_atomic_st, is_vol);
                 }
             }
+            end_shared(guard);
             break;
         }
         nir_def *val = get_val(inst.operands[1]);
@@ -2886,13 +3126,16 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         if (aspace == kAddrSpaceObjectPayload) {
             emit_store_task_payload(&b, val, coerce_bits(&b, addr, 32, false), align);
         } else if (aspace == kAddrSpaceThreadgroup) {
-            emit_store_shared(&b, val, coerce_bits(&b, addr, 32, false), align, is_vol || is_atomic_st);
+            addr = coerce_bits(&b, addr, 32, false);
+            auto *guard = begin_shared(ptr_vid, addr, val->num_components * std::max(1u, val->bit_size / 8u));
+            emit_store_shared(&b, val, addr, align, is_vol || is_atomic_st);
+            end_shared(guard);
         } else if (aspace == kAddrSpacePrivate) {
             emit_store_scratch(&b, val, coerce_bits(&b, addr, 32, false), align);
         } else {
             emit_store_global(&b, val, coerce_bits(&b, addr, 64, false), align, is_atomic_st, is_vol);
         }
-        if (inst.atomic_ordering == 7u) {
+        if (inst.atomic_ordering == kSequentiallyConsistent) {
             emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);
         }
         break;
@@ -3076,7 +3319,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
                 }
             }
         } else {
-            nir_def *elt = get_val(elt_vid);
+            nir_def *elt = get_carried_val(elt_vid);
             if (start >= av.fields.size()) {
                 av.fields.resize(start + 1u, elt);
                 av.meta.resize(av.fields.size());
@@ -3102,6 +3345,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         nir_def *rhs = get_val(inst.operands[1]);
         emit_atomic_ordering_pre_barrier(inst.atomic_ordering, aspace);
         const auto aok = static_cast<AtomicOpKind>(inst.subop);
+        auto *guard = aspace == kAddrSpaceThreadgroup ? begin_shared(ptr_vid, addr, rhs->bit_size / 8u, true) : nullptr;
         nir_def *oldv = nullptr;
         if (aok == AtomicOpKind::Nand) {
             oldv = emit_atomic_cas_loop(&b, aspace, addr, rhs, 2);
@@ -3157,6 +3401,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             }
             oldv = emit_atomic_op_space(&b, aspace, aop, addr, rhs, target_sm);
         }
+        oldv = end_shared(guard, oldv);
         emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);
         bind_val(inst.result_val, oldv);
         break;
@@ -3173,10 +3418,13 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
         nir_def *cmp = get_val(inst.operands[1]);
         nir_def *newv = get_val(inst.operands[2]);
         emit_atomic_ordering_pre_barrier(inst.atomic_ordering, aspace);
-        nir_def *oldv = emit_atomic_cmpxchg_space(&b, aspace, addr, cmp, newv);
+        auto *guard =
+            aspace == kAddrSpaceThreadgroup ? begin_shared(ptr_vid, addr, newv->bit_size / 8u, true) : nullptr;
+        nir_def *oldv = end_shared(guard, emit_atomic_cmpxchg_space(&b, aspace, addr, cmp, newv));
         emit_atomic_ordering_post_barrier(inst.atomic_ordering, aspace);
         AggValue av;
-        av.fields.assign({oldv, nir_ieq(&b, oldv, cmp)});
+        nir_def *matched = nir_ieq(&b, oldv, cmp);
+        av.fields.assign({oldv, guard ? nir_iand(&b, guard->condition.ssa, matched) : matched});
         bind_agg(inst.result_val, av);
         break;
     }
@@ -3185,7 +3433,10 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             &b, SCOPE_NONE, SCOPE_DEVICE, static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_global));
         break;
     case InstOp::Freeze:
-        bind_val(inst.result_val, get_val(inst.operands[0]));
+        if (is_aggregate_type(mod, inst.type_id))
+            bind_agg(inst.result_val, get_agg_val(inst.operands[0]));
+        else
+            bind_val(inst.result_val, get_val(inst.operands[0]));
         break;
     }
 }
@@ -3228,6 +3479,10 @@ void AirToNirConverter::run_body() {
         }
     }
     propagate_pointer_provenance();
+    if (!propagate_stage_inputs()) {
+        reject_stage_input();
+        return;
+    }
 
     if (!multi_block) {
         if (!fn.blocks.empty()) {
@@ -3411,6 +3666,17 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
     if (refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
         return;
     }
+    // After inlining, a coherent or volatile use may share a root with an ordinary fixed read.
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic == nir_intrinsic_load_global &&
+                (nir_intrinsic_access(op) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+                return;
+        }
+    }
     FixedReadState state {*this, refl.num_hw_cbufs, {}};
     bool seen[NV_ROOT_CBUF_MAX_BUFFERS] {};
     for (uint32_t i = 0; i < refl.num_hw_cbufs; ++i) {
@@ -3421,7 +3687,9 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
     }
     for (uint32_t i = 0; i < refl.num_bindings; ++i) {
         const NVAirBinding &arg = refl.bindings[i];
-        if (arg.kind != NVAIR_BINDING_BUFFER && arg.kind != NVAIR_BINDING_INDIRECT_BUFFER) {
+        if (arg.kind != NVAIR_BINDING_BUFFER &&
+            arg.kind != NVAIR_BINDING_INDIRECT_BUFFER &&
+            arg.kind != NVAIR_BINDING_VISIBLE_FUNCTION_TABLE) {
             continue;
         }
         if (arg.slot >= NV_ROOT_CBUF_MAX_BUFFERS || arg.array_size != 1u) {
@@ -3495,11 +3763,7 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
         uint16_t wg[3] {32, 1, 1};
         bool variable_wg = false;
-        if (stage != MESA_SHADER_COMPUTE && opts && opts->workgroup_size_override[0] > 0) {
-            wg[0] = opts->workgroup_size_override[0];
-            wg[1] = opts->workgroup_size_override[1] ? opts->workgroup_size_override[1] : 1;
-            wg[2] = opts->workgroup_size_override[2] ? opts->workgroup_size_override[2] : 1;
-        } else if (ep.has_fixed_workgroup_size) {
+        if (stage != MESA_SHADER_COMPUTE || ep.has_fixed_workgroup_size) {
             wg[0] = ep.workgroup_size[0] ? ep.workgroup_size[0] : 1;
             wg[1] = ep.workgroup_size[1] ? ep.workgroup_size[1] : 1;
             wg[2] = ep.workgroup_size[2] ? ep.workgroup_size[2] : 1;
