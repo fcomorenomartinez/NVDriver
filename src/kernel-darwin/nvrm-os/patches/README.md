@@ -15,3 +15,4 @@ upstream `open-gpu-kernel-modules/` submodule remains unmodified. Pass
 - `0004-nvkms-restore-RG-semaphore-vblank-interrupts-on-unch.patch`
 - `0005-nvkms-recompute-EVO-pushbuffer-free-space-immediatel.patch`
 - `0006-nvkms-keep-the-eDP-panel-powered-across-the-first-mo.patch`
+- `0007-rm-describe-the-UEFI-console-where-the-firmware-scan.patch`
