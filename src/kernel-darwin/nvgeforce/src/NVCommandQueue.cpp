@@ -2151,8 +2151,8 @@ void NVChannel::resumeFromSleep() {
     }
     IOLockLock(_ringLock);
     _extBaseValid = false;
-    for (auto &ready : _metalReady)
-        __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
+    // RM saves and restores the channel context, so _metalReady stays valid. Clearing it here without advancing the
+    // reset generation makes Metal keep submitting with ReuseChannel, and that work is rejected.
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     _sleeping = _offline || _stopUnconfirmed;
     IOLockUnlock(_ringLock);
