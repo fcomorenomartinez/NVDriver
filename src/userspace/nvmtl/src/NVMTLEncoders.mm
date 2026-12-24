@@ -366,7 +366,7 @@ static bool planEncoderSamples(NVMTLCommandBuffer *cmdBuf,
                                std::vector<NVMTLEncoderSample> &samples) {
     auto *attachments = [descriptor sampleBufferAttachments];
     for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
-        auto *attachment = attachments[i];
+        auto *attachment = nvmtl_existing_attachment(attachments, i);
         if (![attachment.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
             continue;
         auto *buffer = static_cast<NVMTLCounterSampleBuffer *>(attachment.sampleBuffer);

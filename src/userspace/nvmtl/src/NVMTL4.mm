@@ -1903,7 +1903,7 @@ static MTLRenderPassDescriptor *convertMTL4RenderPassDescriptor(MTL4RenderPassDe
     const BOOL suspending = (options & MTL4RenderEncoderOptionSuspending) != 0u;
 
     for (NSUInteger i = 0u; i < 8u; ++i) {
-        MTLRenderPassColorAttachmentDescriptor *src = desc.colorAttachments[i];
+        MTLRenderPassColorAttachmentDescriptor *src = nvmtl_existing_attachment(desc.colorAttachments, i);
         if (!src || !src.texture) continue;
         MTLRenderPassColorAttachmentDescriptor *dst = rp.colorAttachments[i];
         dst.texture = src.texture;
