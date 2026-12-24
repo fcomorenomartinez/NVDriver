@@ -31,12 +31,11 @@ static constexpr size_t kTicPoolOffset = 0x00002000u;
 static constexpr size_t kTscPoolOffset = 0x001E2000u;
 static constexpr size_t kDescPoolBytes = 0x00200000u;
 static constexpr size_t kShaderSlabSize = 0x01000000u;
-static constexpr size_t kTransientSlabBytes = 0x00100000u;
-static constexpr size_t kTransientBar1SlabBytes = 0x00040000u;
-static constexpr size_t kIdleBar1Bytes = 2u * kTransientBar1SlabBytes;
-static constexpr size_t kActiveBar1PoolBytes = 8u * 1024u * 1024u;
-static constexpr size_t kTransientBar1MaxSlabBytes = 0x00400000u;
-static constexpr size_t kTransientPoolMaxBytes = 0x04000000u;
+static constexpr size_t kTransientSlabBytes = 0x00040000u;
+static constexpr size_t kIdleTransientBytes = 2u * kTransientSlabBytes;
+static constexpr size_t kActiveTransientBytes = 8u * 1024u * 1024u;
+static constexpr size_t kTransientMaxSlabBytes = 0x00400000u;
+static constexpr size_t kInternalBar1MaxBytes = 0x04000000u;
 static constexpr size_t kPersistentSlabAlignment = 64u * 1024u;
 static constexpr size_t kPersistentSlabBytes = 256u * 1024u;
 static constexpr NSUInteger kSupportedFPConfig = 0x7eu;
@@ -375,9 +374,8 @@ struct NVMTLAddressRange {
     std::mutex _transientPoolLock;
     NSMutableArray<NVMTLBuffer *> *_freeTransientSlabs;
     size_t _freeTransientBytes;
-    size_t _freeBar1TransientBytes;
-    uint64_t _bar1TrimDeadline;
-    bool _bar1TrimScheduled;
+    uint64_t _transientTrimDeadline;
+    bool _transientTrimScheduled;
     std::mutex _builtinLock;
     NVMTLShaderCodeSlice _builtinSlices[NVAIR_BUILTIN_COUNT];
     std::shared_ptr<NVMTLShaderUpload> _recentUploads[8];
@@ -593,7 +591,6 @@ struct NVMTLAddressRange {
     _tscPoolGeneration.store(1u, std::memory_order_relaxed);
     _freeTransientSlabs = [[NSMutableArray alloc] initWithCapacity:16];
     _freeTransientBytes = 0u;
-    _freeBar1TransientBytes = 0u;
     memset(_builtinSlices, 0, sizeof(_builtinSlices));
     _builtinIndirectPrepResult = nullptr;
     _builtinIcbComputePrepResult = nullptr;
@@ -849,7 +846,7 @@ struct NVMTLAddressRange {
 }
 - (BOOL)reserveBar1Bytes:(uint64_t)bytes {
     auto &counter = _internalBar1Bytes;
-    const uint64_t limit = std::min<uint64_t>(_bar1WcRingCap / 8u, kTransientPoolMaxBytes);
+    const uint64_t limit = std::min<uint64_t>(_bar1WcRingCap / 8u, kInternalBar1MaxBytes);
     uint64_t used = counter.load(std::memory_order_relaxed);
     while (used <= limit && bytes <= limit - used) {
         if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
@@ -1862,8 +1859,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (minBytes > SIZE_MAX - 4095u) {
         return nil;
     }
-    const size_t defaultSlabBytes = _staticBar1 ? kTransientSlabBytes : kTransientBar1SlabBytes;
-    const size_t wantBytes = alignUp(std::max(minBytes, defaultSlabBytes), kNVMTLPageBytes);
+    const size_t wantBytes = alignUp(std::max(minBytes, kTransientSlabBytes), kNVMTLPageBytes);
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         NSUInteger bestIdx = NSNotFound;
@@ -1882,98 +1878,77 @@ static bool copySurfaceRows(IOSurfaceRef surface,
         if (bestIdx != NSNotFound) {
             NVMTLBuffer *candidate = _freeTransientSlabs[bestIdx];
             [_freeTransientSlabs removeObjectAtIndex:bestIdx];
-            if (candidate.isBar1Vram) {
-                _freeBar1TransientBytes =
-                    (_freeBar1TransientBytes >= bestCap) ? (_freeBar1TransientBytes - bestCap) : 0u;
-            } else {
-                _freeTransientBytes = (_freeTransientBytes >= bestCap) ? (_freeTransientBytes - bestCap) : 0u;
-            }
+            _freeTransientBytes = (_freeTransientBytes >= bestCap) ? (_freeTransientBytes - bestCap) : 0u;
             return candidate;
         }
     }
-    if (_bar1WcRingCap > 0u && wantBytes <= kTransientBar1MaxSlabBytes) {
-        NVMTLBuffer *bar1Slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:wantBytes];
-        if (bar1Slab) {
-            return bar1Slab;
-        }
-    }
+    // The CPU writes these bytes in small pieces and the GPU reads them once. Through BAR1 the next locked instruction
+    // waits for each piece to cross PCIe, so commands and constants stay in cached memory that the GPU snoops.
     NVMTLBuffer *slab =
         [[NVMTLBuffer alloc] initWithDevice:self
                                      length:wantBytes
-                                    options:(MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined)
+                                    options:MTLResourceStorageModeShared
                                       bytes:nullptr
                                      noCopy:NO
                                 deallocator:nil];
     return [slab contents] && [slab gpuAddress] ? slab : nil;
 }
 
-- (void)scheduleIdleBar1TrimLocked {
-    if (_staticBar1 ||
-        _freeBar1TransientBytes <= kIdleBar1Bytes ||
-        _inFlightCommandBuffers.load(std::memory_order_acquire))
+- (void)scheduleIdleTrimLocked {
+    if (_freeTransientBytes <= kIdleTransientBytes || _inFlightCommandBuffers.load(std::memory_order_acquire))
         return;
-    _bar1TrimDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
-    if (!_bar1TrimScheduled)
-        [self scheduleBar1TrimAfter:NSEC_PER_SEC];
+    _transientTrimDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
+    if (!_transientTrimScheduled)
+        [self scheduleTransientTrimAfter:NSEC_PER_SEC];
 }
 
-- (void)scheduleBar1TrimAfter:(int64_t)delay {
-    _bar1TrimScheduled = true;
+- (void)scheduleTransientTrimAfter:(int64_t)delay {
+    _transientTrimScheduled = true;
     __weak NVMTLDevice *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [weakSelf trimIdleBar1Slabs];
+        [weakSelf trimIdleTransientSlabs];
     });
 }
 
-- (void)trimIdleBar1Slabs {
+- (void)trimIdleTransientSlabs {
     NSMutableArray<NVMTLBuffer *> *evicted = nil;
     {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
-        _bar1TrimScheduled = false;
-        if (_staticBar1 ||
-            _freeBar1TransientBytes <= kIdleBar1Bytes ||
+        _transientTrimScheduled = false;
+        if (_freeTransientBytes <= kIdleTransientBytes ||
             _inFlightCommandBuffers.load(std::memory_order_acquire) != 0u) {
             return;
         }
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now < _bar1TrimDeadline) {
-            [self scheduleBar1TrimAfter:static_cast<int64_t>(_bar1TrimDeadline - now)];
+        if (now < _transientTrimDeadline) {
+            [self scheduleTransientTrimAfter:static_cast<int64_t>(_transientTrimDeadline - now)];
             return;
         }
+        evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
         size_t kept = 0u;
         for (NSUInteger i = _freeTransientSlabs.count; i > 0u; --i) {
             NVMTLBuffer *slab = _freeTransientSlabs[i - 1u];
-            if (slab.isBar1Vram) {
-                if (kept < kIdleBar1Bytes && slab.length == kTransientBar1SlabBytes) {
-                    kept += kTransientBar1SlabBytes;
-                    continue;
-                }
-                if (!evicted) {
-                    evicted = [[NSMutableArray alloc] initWithCapacity:_freeTransientSlabs.count];
-                }
-                [evicted addObject:slab];
-                [_freeTransientSlabs removeObjectAtIndex:i - 1u];
+            if (kept < kIdleTransientBytes && slab.length == kTransientSlabBytes) {
+                kept += kTransientSlabBytes;
+                continue;
             }
+            [evicted addObject:slab];
+            [_freeTransientSlabs removeObjectAtIndex:i - 1u];
         }
-        _freeBar1TransientBytes = kept;
+        _freeTransientBytes = kept;
     }
+    // Release the slabs outside the pool lock.
     [evicted removeAllObjects];
-    evicted = nil;
 }
 
 - (void)recycleTransientSlabLocked:(NVMTLBuffer *)slab {
     const NSUInteger bytes = slab.length;
-    if (!bytes || bytes > kTransientBar1MaxSlabBytes) {
+    if (!bytes || bytes > kTransientMaxSlabBytes) {
         return;
     }
-    const bool local = slab.isBar1Vram;
-    const size_t activeBar1Limit =
-        std::max(kIdleBar1Bytes, std::min<size_t>(static_cast<size_t>(_bar1WcRingCap / 16u), kActiveBar1PoolBytes));
-    const size_t limit = (local && !_staticBar1) ? activeBar1Limit : kTransientPoolMaxBytes;
-    size_t &used = local ? _freeBar1TransientBytes : _freeTransientBytes;
-    if (used <= limit && bytes <= limit - used) {
+    if (_freeTransientBytes <= kActiveTransientBytes && bytes <= kActiveTransientBytes - _freeTransientBytes) {
         [_freeTransientSlabs addObject:slab];
-        used += bytes;
+        _freeTransientBytes += bytes;
     }
 }
 
@@ -1981,7 +1956,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (slab) {
         std::lock_guard<std::mutex> lock(_transientPoolLock);
         [self recycleTransientSlabLocked:slab];
-        [self scheduleIdleBar1TrimLocked];
+        [self scheduleIdleTrimLocked];
     }
 }
 
@@ -1993,7 +1968,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     for (NVMTLBuffer *slab in slabs) {
         [self recycleTransientSlabLocked:slab];
     }
-    [self scheduleIdleBar1TrimLocked];
+    [self scheduleIdleTrimLocked];
 }
 
 - (void)commandBufferDidCommit {
@@ -2002,11 +1977,11 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (void)commandBufferDidComplete {
     const uint32_t prev = _inFlightCommandBuffers.fetch_sub(1u, std::memory_order_acq_rel);
-    if (prev != 1u || _staticBar1) {
+    if (prev != 1u) {
         return;
     }
     std::lock_guard<std::mutex> lock(_transientPoolLock);
-    [self scheduleIdleBar1TrimLocked];
+    [self scheduleIdleTrimLocked];
 }
 
 - (nullable id)compiler {

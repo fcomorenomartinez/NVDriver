@@ -5700,7 +5700,6 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
         return;
     }
     NVMTLBuffer *scratch = nil;
-    bool adoptScratch = false;
     if (src.is_buffer || dst.is_buffer) {
         NVMTLCopySurface &buf = src.is_buffer ? src : dst;
         id<MTLBuffer> buffer = src.is_buffer ? source : destination;
@@ -5732,15 +5731,18 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
         }
         if (req.scratch_rows) {
             buf.scratch_bytes = req.scratch_rows * req.scratch_pitch;
-            // Both stencil passes are non-pipelined. The command buffer owns each slab through completion.
+            // Only the GPU touches the intermediate. Both stencil passes are non-pipelined, so one buffer serves the
+            // whole encoder, and the command buffer owns it through completion.
             scratch = _stencilScratch;
             if (!scratch || scratch.length < buf.scratch_bytes) {
-                scratch = [_nvDevice acquireTransientSlabMinBytes:buf.scratch_bytes];
-                adoptScratch = true;
+                scratch = [[NVMTLBuffer alloc] initWithDevice:_nvDevice
+                                                       length:buf.scratch_bytes
+                                                      options:MTLResourceStorageModePrivate
+                                                        bytes:nullptr
+                                                       noCopy:NO
+                                                  deallocator:nil];
             }
             if (!scratch || !scratch.gpuAddress || scratch.length < buf.scratch_bytes) {
-                if (adoptScratch && scratch)
-                    [_nvDevice recycleTransientSlab:scratch];
                 [_cmdBuf markPushBufferError];
                 return;
             }
@@ -5751,12 +5753,8 @@ static bool initBlitTexture(NVMTLCopySurface &surface,
     [_cmdBuf trackResource:source access:kNVMTLResAccessRead];
     [_cmdBuf trackResource:destination access:kNVMTLResAccessWrite];
     if (scratch) {
-        if (adoptScratch) {
-            NSArray *slabs = [[NSArray alloc] initWithObjects:scratch, nil];
-            [_cmdBuf adoptTransientSlabs:slabs];
-            _stencilScratch = scratch;
-        }
-        [_cmdBuf trackResource:scratch access:kNVMTLResAccessReadWrite];
+        [_cmdBuf trackInternalResource:scratch];
+        _stencilScratch = scratch;
     }
     if (![self prepareForCopyOpOnPushBuf:pb] ||
         !nvmtl_emit_copy_texture(_nvDevice.hwInfo, pb, &src, &dst, width, height, layers)) {

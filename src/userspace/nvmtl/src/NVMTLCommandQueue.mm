@@ -1269,7 +1269,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         off > _generation->curSlabCap ||
         size > _generation->curSlabCap - off) {
         // Count the command buffer as active before acquiring a slab so concurrent completions
-        // do not drop active CB count to zero and evict the BAR1 slab pool mid-burst.
+        // do not drop active CB count to zero and trim the slab pool mid-burst.
         if (!_generation->countedInFlight.exchange(true, std::memory_order_acq_rel)) {
             [_nvDevice commandBufferDidCommit];
         }
