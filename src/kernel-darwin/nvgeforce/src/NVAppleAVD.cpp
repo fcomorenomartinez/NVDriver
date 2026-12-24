@@ -165,6 +165,9 @@ class NVAv1AvdSession final : public NVVideoSession {
     bool pendValid = false;
     uint32_t pendCe = 0;
     uint8_t pendSlot = 0xFFU;
+    // One copy in flight and the one being submitted.
+    static constexpr unsigned kUnfinishedWrites = 2;
+    IOSurface *unfinished[kUnfinishedWrites] {};
 
 public:
     bool waitPend() {
@@ -178,6 +181,23 @@ public:
         return true;
     }
     bool waitCopy(uint32_t stamp) { return waitStamp(copy, stamp); }
+
+    // Ends the write of a surface. A copy that did not finish may still be writing: the surface then stays locked until
+    // the channels have stopped, and the session is replaced on the next frame.
+    void finishWrite(IOSurface *surface, bool finished) {
+        if (finished) {
+            endSurfaceWrite(surface);
+            return;
+        }
+        failed = true;
+        for (auto *&slot : unfinished) {
+            if (!slot) {
+                slot = surface;
+                return;
+            }
+        }
+        IOLog("AppleAVD: surface left locked after more than %u unfinished copies\n", kUnfinishedWrites);
+    }
 
     // Channels answer NotReady while the system goes to sleep. Quiescing let the submitted work finish, so the stamp
     // is there after wake: losing the session instead would stop playback until the next key frame.
@@ -343,7 +363,14 @@ public:
     bool open(NVAccelerator *owner) { return init(owner, NVRM_ENGINE_NVDEC, kNVVideoCodecAV1); }
     // NVVideoSession calls retireJobs only after both channels have stopped,
     // including deferred disposal after a timeout.
-    void retireJobs() override { dropAllSurfs(); }
+    void retireJobs() override {
+        for (auto *&surface : unfinished) {
+            if (surface)
+                endSurfaceWrite(surface);
+            surface = nullptr;
+        }
+        dropAllSurfs();
+    }
     void closeSession() { close(); }
     bool isStale() const { return failed || !accel || resetGeneration() != generation; }
 
@@ -678,7 +705,8 @@ public:
         } else {
             uint8_t *dst = nullptr;
             const uint8_t *src = nullptr;
-            bool written = waitPend();
+            const bool copied = waitPend();
+            bool written = copied;
             if (written && packed) {
                 dst = kernelView(dstSurf, surfMd);
                 src = static_cast<const uint8_t *>(stage->getBytesNoCopy());
@@ -690,7 +718,7 @@ public:
                         packRow10(reinterpret_cast<const uint16_t *>(src + stOff[i] + stPitch[i] * y),
                                   reinterpret_cast<uint32_t *>(dst + dOff[i] + dPitch[i] * y), pkSamples[i]);
             }
-            endSurfaceWrite(dstSurf);
+            finishWrite(dstSurf, copied);
             if (!written)
                 return false;
         }
@@ -781,7 +809,7 @@ class AppleAVDUserClient : public IOUserClient {
         const bool ok = _pend.sess->waitCopy(_pend.ce);
         if (!ok)
             IOLog("AppleAVD: async copy wait failed frame %u\n", _pend.frameId);
-        endSurfaceWrite(_pend.surf);
+        _pend.sess->finishWrite(_pend.surf, ok);
         _pend.surf = nullptr;
         _pend.valid = false;
         sendFrameEvent(_pend.frameId, ok);
