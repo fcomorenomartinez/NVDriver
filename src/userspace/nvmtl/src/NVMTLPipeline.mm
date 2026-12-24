@@ -3180,6 +3180,7 @@ struct NVMTLComputeVariant {
     std::call_once(_indirectOnce, [self] {
         MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
         descriptor.computeFunction = self->_computeFunction;
+        descriptor.stageInputDescriptor = self->_stageInput;
         descriptor.linkedFunctions = self->_linkedFunctions;
         descriptor.supportIndirectCommandBuffers = YES;
         descriptor.maxTotalThreadsPerThreadgroup = self->_requestedMaxThreads;

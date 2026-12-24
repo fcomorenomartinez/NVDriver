@@ -66,6 +66,22 @@ bool is_tensor_call(const std::string &name) {
     return tensor_op(name) != TensorOp::None;
 }
 
+uint32_t tensor_pointer_space(std::string_view name) {
+    switch (tensor_op(name)) {
+    case TensorOp::Null:
+        return kAddrSpaceDevice;
+    case TensorOp::DataPointer:
+    case TensorOp::Load:
+    case TensorOp::Store:
+        return name.find(".private") != std::string_view::npos    ? kAddrSpacePrivate
+               : name.find(".local") != std::string_view::npos    ? kAddrSpaceThreadgroup
+               : name.find(".constant") != std::string_view::npos ? kAddrSpaceConstant
+                                                                  : kAddrSpaceDevice;
+    default:
+        return kAddrSpaceGeneric;
+    }
+}
+
 bool is_tensor_index_operand(const std::string &name, size_t operand) {
     switch (tensor_op(name)) {
     case TensorOp::Init:
@@ -323,10 +339,7 @@ bool AirToNirConverter::lower_tensor_call(const AirInst &inst, const std::string
     const bool store = op == TensorOp::Store;
     if (count < (store ? 5u : 4u))
         return fail("Malformed tensor call");
-    const uint32_t space = full.find(".private") != std::string_view::npos    ? kAddrSpacePrivate
-                           : full.find(".local") != std::string_view::npos    ? kAddrSpaceThreadgroup
-                           : full.find(".constant") != std::string_view::npos ? kAddrSpaceConstant
-                                                                              : kAddrSpaceDevice;
+    const uint32_t space = tensor_pointer_space(full);
     const Descriptor d = descriptor(0);
     std::vector<nir_def *> indices;
     if (rank && !read_tensor_indices(operand(2), rank, width, is_signed, indices) && op != TensorOp::DataPointer)

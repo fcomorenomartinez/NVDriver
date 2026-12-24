@@ -2317,8 +2317,11 @@ struct PointerFlow {
         const auto target = callee && callee->kind == ValueKind::Function ? ctx.resolve_module_call(callee->name)
                                                                           : AirToNirConverter::InlineTarget {};
         if (!target.function || active.count(target.function)) {
-            if (out)
+            if (out) {
                 link(*out, {});
+                if (callee && is_tensor_call(callee->name) && out->size() == 1)
+                    out->front()->fact.space = tensor_pointer_space(callee->name);
+            }
             for (size_t i = 1; i < args.size(); ++i)
                 if (ctx.scratch_paths.count(args[i]))
                     link(frame.slot(args[i], true), {});

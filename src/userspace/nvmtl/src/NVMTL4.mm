@@ -66,6 +66,41 @@ static NSErrorDomain nvmtl4CommandQueueErrorDomain(void) {
                                                                                     : @"NVMTLDriver";
 }
 
+// Metal 4 reports its own error domain. The underlying error keeps what the backing command buffer said.
+API_AVAILABLE(macos(26.0))
+static NSError *_Nullable nvmtl4CommitError(NSError *_Nullable error) {
+    if (!error)
+        return nil;
+    MTL4CommandQueueError code = MTL4CommandQueueErrorInternal;
+    if ([error.domain isEqualToString:MTLCommandBufferErrorDomain]) {
+        switch (error.code) {
+        case MTLCommandBufferErrorTimeout:
+            code = MTL4CommandQueueErrorTimeout;
+            break;
+        case MTLCommandBufferErrorAccessRevoked:
+            code = MTL4CommandQueueErrorAccessRevoked;
+            break;
+        case MTLCommandBufferErrorNotPermitted:
+            code = MTL4CommandQueueErrorNotPermitted;
+            break;
+        case MTLCommandBufferErrorOutOfMemory:
+            code = MTL4CommandQueueErrorOutOfMemory;
+            break;
+        case MTLCommandBufferErrorDeviceRemoved:
+            code = MTL4CommandQueueErrorDeviceRemoved;
+            break;
+        default:
+            break;
+        }
+    }
+    return [NSError errorWithDomain:nvmtl4CommandQueueErrorDomain()
+                               code:code
+                           userInfo:@{
+                               NSLocalizedDescriptionKey : error.localizedDescription ?: @"Metal 4 commit failed",
+                               NSUnderlyingErrorKey : error
+                           }];
+}
+
 static NSError *nvmtlMacOS26RequiredError(void) {
     return [NSError errorWithDomain:@"NVMTLDriver"
                                code:45
@@ -2358,27 +2393,38 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
     return out ? out : fallback;
 }
 
+- (void)pushBarrierWithScope:(MTLBarrierScope)scope after:(MTLStages)after before:(MTLStages)before {
+    const MTLRenderStages afterSt = mapMTL4StagesToRenderStages(after, MTLRenderStageFragment);
+    const MTLRenderStages beforeSt = mapMTL4StagesToRenderStages(before, MTLRenderStageVertex);
+    [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
+        [enc memoryBarrierWithScope:scope afterStages:afterSt beforeStages:beforeSt];
+    }];
+}
+// Queue barriers order this pass against other encoders. Their targets are complete once a pass ends, so publishing
+// this one's in the middle would only copy contents that nothing may read yet.
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
     (void)visibilityOptions;
-    const MTLRenderStages afterSt = mapMTL4StagesToRenderStages(afterQueueStages, MTLRenderStageFragment);
-    const MTLRenderStages beforeSt = mapMTL4StagesToRenderStages(beforeStages, MTLRenderStageVertex);
-    [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        [enc memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)
-                        afterStages:afterSt
-                       beforeStages:beforeSt];
-    }];
+    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                         after:afterQueueStages
+                        before:beforeStages];
 }
 - (void)barrierAfterStages:(MTLStages)afterStages
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    [self barrierAfterQueueStages:afterStages beforeStages:beforeQueueStages visibilityOptions:visibilityOptions];
+    (void)visibilityOptions;
+    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                         after:afterStages
+                        before:beforeQueueStages];
 }
 - (void)barrierAfterEncoderStages:(MTLStages)afterEncoderStages
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
-    [self barrierAfterQueueStages:afterEncoderStages beforeStages:beforeEncoderStages visibilityOptions:visibilityOptions];
+    (void)visibilityOptions;
+    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets
+                         after:afterEncoderStages
+                        before:beforeEncoderStages];
 }
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)afterEncoderStages {
     MTLRenderStages st = (afterEncoderStages & MTLStageFragment) ? MTLRenderStageFragment : MTLRenderStageVertex;
@@ -2940,7 +2986,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
               toTensor:(id<MTLTensor>)destinationTensor
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions {
-    (void)destinationDimensions;
     id srcUnwrapped = nvmtlUnwrapProxy(sourceTensor);
     id dstUnwrapped = nvmtlUnwrapProxy(destinationTensor);
     if (![srcUnwrapped isKindOfClass:[NVMTLTensor class]] || ![dstUnwrapped isKindOfClass:[NVMTLTensor class]]) {
@@ -2964,6 +3009,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const NSInteger so = sourceOrigin ? [sourceOrigin extentAtDimensionIndex:d] : 0;
         const NSInteger dOrig = destinationOrigin ? [destinationOrigin extentAtDimensionIndex:d] : 0;
         const NSInteger ext = sourceDimensions ? [sourceDimensions extentAtDimensionIndex:d] : srcT.dimsArray[d];
+        if (destinationDimensions && [destinationDimensions extentAtDimensionIndex:d] != ext) {
+            [_cmdBuf recordError:@"Tensor copy cannot reshape between slices of different dimensions"];
+            return;
+        }
         if (so < 0 || dOrig < 0 || ext <= 0 || so + ext > srcT.dimsArray[d] || dOrig + ext > dstT.dimsArray[d]) {
             [_cmdBuf recordError:@"Tensor copy exceeds the source or destination extents"];
             return;
@@ -3354,6 +3403,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (nullable id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
+    [self recordError:@"This device does not support machine learning encoders"];
     return nil;
 }
 
@@ -3463,7 +3513,6 @@ API_AVAILABLE(macos(26.0))
     NSString *_label;
     dispatch_queue_t _feedbackQueue;
     std::mutex _queueLock;
-    NSMutableArray<id<MTLResidencySet>> *_residencySets;
     __weak id<MTL4CommandBuffer> _lastCommittedCb4;
     uint64_t _lastCommittedGen;
 }
@@ -3478,7 +3527,9 @@ API_AVAILABLE(macos(26.0))
     if (!self) {
         return nil;
     }
-    id<MTLCommandQueue> q = [device newCommandQueueWithMaxCommandBufferCount:64u];
+    // Metal 4 queues have no limit on pending work. With one, a thread that commits past it would block before it can
+    // signal the event that the queue waits for.
+    id<MTLCommandQueue> q = [device newCommandQueueWithMaxCommandBufferCount:INT32_MAX];
     id unwrappedQ = nvmtlUnwrapProxy(q);
     if (!unwrappedQ || ![unwrappedQ isKindOfClass:[NVMTLCommandQueue class]]) {
         if (error) {
@@ -3497,7 +3548,6 @@ API_AVAILABLE(macos(26.0))
     _feedbackQueue = (descriptor && descriptor.feedbackQueue)
                          ? descriptor.feedbackQueue
                          : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    _residencySets = [[NSMutableArray alloc] initWithCapacity:8];
     _lastCommittedCb4 = nil;
     _lastCommittedGen = 0u;
     return self;
@@ -3568,9 +3618,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
         return;
     }
     NVMTLCommandBuffer *backingCb = static_cast<NVMTLCommandBuffer *>(unwrappedCb);
-    for (id<MTLResidencySet> rs in _residencySets) {
-        [backingCb useResidencySet:rs];
-    }
     for (NSUInteger i = 0u; i < count; ++i) {
         id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (!cb4) {
@@ -3591,7 +3638,7 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
         [backingCb addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
             CFTimeInterval st = completedCb.GPUStartTime;
             CFTimeInterval et = completedCb.GPUEndTime;
-            NSError *err = completedCb.error;
+            NSError *err = nvmtl4CommitError(completedCb.error);
             NVMTL4CommitFeedback *fb = [[NVMTL4CommitFeedback alloc] initWithGPUStartTime:st gpuEndTime:et error:err];
             dispatch_async(fq, ^{
                 SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
@@ -3647,9 +3694,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     id unwrapped = nvmtlUnwrapProxy(residencySet);
     if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    if (![_residencySets containsObject:unwrapped]) {
-        [_residencySets addObject:unwrapped];
-    }
     [_backingQueue addResidencySet:unwrapped];
 }
 
@@ -3664,7 +3708,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     id unwrapped = nvmtlUnwrapProxy(residencySet);
     if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
-    [_residencySets removeObject:unwrapped];
     [_backingQueue removeResidencySet:unwrapped];
 }
 
