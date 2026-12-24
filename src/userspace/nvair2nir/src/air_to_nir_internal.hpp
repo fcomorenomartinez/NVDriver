@@ -33,6 +33,7 @@ constexpr uint32_t kAddrSpacePrivate = 0;
 constexpr uint32_t kAddrSpaceDevice = NVAIR_ADDRESS_SPACE_DEVICE;
 constexpr uint32_t kAddrSpaceConstant = NVAIR_ADDRESS_SPACE_CONSTANT;
 constexpr uint32_t kAddrSpaceThreadgroup = NVAIR_ADDRESS_SPACE_THREADGROUP;
+constexpr uint32_t kAddrSpaceGeneric = 4;
 constexpr uint32_t kAddrSpaceObjectPayload = 6;
 constexpr uint32_t kAddrSpaceMesh = 7;
 static inline bool is_32bit_addrspace(uint32_t as) {
@@ -64,6 +65,7 @@ uint32_t normalize_align_mul(uint32_t align, unsigned bit_size);
 uint32_t effective_access_align(unsigned comps, unsigned bit_size, uint32_t align);
 uint32_t align_for_byte_offset(uint32_t base_align, uint64_t byte_off);
 constexpr size_t kMaxAggLeaves = 256u;
+constexpr int kMaxAggregateDepth = 16;
 void flatten_agg_leaves(const AirModule &mod,
                         uint32_t ty_id,
                         std::vector<uint32_t> &out_tys,
@@ -174,14 +176,18 @@ struct SharedRange {
     uint32_t size = 0;
 };
 
+struct PointerFact {
+    // Unvisited edges contribute no space. Generic denotes an unresolved or conflicting source.
+    uint32_t space = kInvalidId;
+    bool declared_readonly = false;
+};
+
 struct AggLeafMeta {
     SharedRange shared;
-    uint32_t addrspace = 0;
     uint32_t known_align = 0;
     uint32_t max_align = 0;
     uint32_t tex_slot = kInvalidId;
     uint32_t samp_slot = kInvalidId;
-    bool has_addrspace = false;
     bool is_readonly = false;
     StageInRef stage_in {};
 };
@@ -246,6 +252,7 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, std::vector<AggLeafMeta>> cross_agg_meta;
 
     std::unordered_map<uint32_t, uint32_t> ptr_addrspace;
+    std::unordered_map<uint32_t, std::vector<PointerFact>> aggregate_pointers;
 
     std::unordered_map<uint32_t, uint32_t> ptr_known_align;
 
@@ -254,6 +261,7 @@ struct AirToNirConverter {
     std::unordered_map<uint32_t, const AirInst *> def_inst_map;
 
     std::unordered_set<uint32_t> readonly_ptrs;
+    std::unordered_set<uint32_t> write_protected_ptrs;
 
     nir_if *last_load_guard = nullptr;
 
@@ -284,7 +292,14 @@ struct AirToNirConverter {
         std::vector<AllocaStep> steps;
     };
 
+    struct PointerSpill {
+        uint32_t type;
+        std::vector<PointerFact> fields;
+    };
+
     std::unordered_map<uint32_t, AllocaPath> alloca_paths;
+    std::unordered_map<uint32_t, AllocaPath> scratch_paths;
+    std::unordered_map<uint32_t, PointerSpill> pointer_spills;
 
     std::unordered_map<uint32_t, const glsl_type *> promotable_alloca_types;
 
@@ -512,6 +527,7 @@ struct AirToNirConverter {
     nir_def *ensure_const_global_backing(uint32_t gid);
     nir_def *const_global_address(uint32_t vid, const ConstGlobalPtr &ptr);
     uint32_t get_ptr_space(uint32_t vid) const;
+    bool check_memory_access(uint32_t vid, bool write);
     nir_def *materialize_const(const AirValue &v);
     nir_def *lookup_function_constant(uint32_t fc_index, uint32_t elem_ty);
     void reject_stage_input() {
@@ -552,9 +568,6 @@ struct AirToNirConverter {
     void apply_leaf_meta(uint32_t vid, const AggLeafMeta &m) {
         if (m.shared.offset != kInvalidId)
             shared_ranges[vid] = m.shared;
-        if (m.has_addrspace) {
-            ptr_addrspace[vid] = m.addrspace;
-        }
         if (m.known_align > 0u) {
             ptr_known_align[vid] = m.known_align;
         }
@@ -577,10 +590,6 @@ struct AirToNirConverter {
 
     static AggLeafMeta merge_leaf_meta(const AggLeafMeta &a, const AggLeafMeta &b_meta) {
         AggLeafMeta out;
-        if (a.has_addrspace && b_meta.has_addrspace && a.addrspace == b_meta.addrspace) {
-            out.has_addrspace = true;
-            out.addrspace = a.addrspace;
-        }
         if (a.shared.offset == b_meta.shared.offset)
             out.shared = a.shared;
         out.is_readonly = a.is_readonly && b_meta.is_readonly;
@@ -600,6 +609,15 @@ struct AirToNirConverter {
         return out;
     }
 
+    static void merge_aggregate_meta(std::vector<AggLeafMeta> &out, const std::vector<AggLeafMeta> &incoming) {
+        if (out.empty()) {
+            out = incoming;
+            return;
+        }
+        for (size_t i = 0; i < out.size() && i < incoming.size(); ++i)
+            out[i] = merge_leaf_meta(out[i], incoming[i]);
+    }
+
     static uint32_t pow2_factor_u64(uint64_t v);
     uint32_t get_ptr_max_align(uint32_t vid, int depth = 0) const;
     uint32_t compute_min_shift_amount(uint32_t vid, int depth) const;
@@ -610,6 +628,8 @@ struct AirToNirConverter {
     uint32_t compute_gep_known_align(const AirInst &inst) const;
     uint32_t get_known_ptr_align(uint32_t vid, int depth = 0) const;
     void materialize_const_agg(const AirValue *v, uint32_t ty_id, AggValue &out, int depth = 0);
+    OversizedAggSlot allocate_scratch_agg(uint32_t type);
+    AggValue load_scratch_agg(uint32_t type, uint32_t offset);
     AggValue get_agg_val(uint32_t vid);
     void bind_val(uint32_t vid, nir_def *def) {
         if (!multi_block) {
@@ -731,6 +751,11 @@ struct AirToNirConverter {
     nir_def *lower_gep(const AirInst &inst);
     void lower_texture_call(const AirInst &inst, const std::string &cname, const AirTexCallInfo &tc);
     nir_intrinsic_op interpolation_op(const AirInst &inst, std::string_view name, const StageInRef &ref) const;
+    nir_def *patch_ids = nullptr;
+    nir_def *patch_index(nir_def *index, uint32_t address_offset, uint32_t count_offset, uint32_t bytes);
+    nir_def *load_stage_index(nir_def *index, nir_def *base, nir_def *count, unsigned bytes);
+    nir_def *grid_attribute_index(const NVAirStageAttribute &attr);
+    nir_def *fetch_attribute(const AirArgDesc &field, uint32_t type, nir_def *point);
     bool lower_graphics_call(const AirInst &inst, const std::string &cname);
     void emit_inline_return(const AirInst &inst);
     static std::string strip_visible_fn_suffix(const std::string &name);
@@ -768,6 +793,8 @@ struct AirToNirConverter {
         uint32_t vid, unsigned rank, unsigned bits, bool is_signed, std::vector<nir_def *> &out);
     bool lower_opencl_call(const AirInst &inst, const std::string &name);
     void lower_call(const AirInst &inst);
+    void store_value(
+        uint32_t ptr_vid, nir_def *val, uint32_t alignment = 0, uint32_t ordering = 0, bool is_vol = false);
     void lower_instruction(const AirInst &inst);
     void emit_phi_edge_copies(uint32_t from_bb, uint32_t to_bb);
     void emit_block_body(uint32_t bi, nir_variable *pc_var, nir_variable *done_var);
@@ -821,28 +848,6 @@ struct AirToNirConverter {
             }
         }
         return d;
-    }
-
-    size_t count_agg_leaves(uint32_t ty_id) const {
-        if (ty_id >= mod.types.size()) {
-            return 1u;
-        }
-        const AirType &t = mod.types[ty_id];
-        if (t.kind == TypeKind::Struct) {
-            size_t total = 0u;
-            for (uint32_t ft : t.fields) {
-                total += count_agg_leaves(ft);
-                if (total > 32u)
-                    return total;
-            }
-            return total;
-        }
-        if (t.kind == TypeKind::Array) {
-            if (t.num_elems > 32u)
-                return 33u;
-            return static_cast<size_t>(t.num_elems) * count_agg_leaves(t.elem_type);
-        }
-        return 1u;
     }
 
     void load_alloca_agg(nir_deref_instr *d, uint32_t ty_id, AggValue &out) {

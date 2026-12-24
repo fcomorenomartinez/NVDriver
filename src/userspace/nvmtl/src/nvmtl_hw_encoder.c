@@ -932,6 +932,31 @@ static bool validate_render_targets(const NVMTLDeviceInfo *dev,
     return true;
 }
 
+bool nvmtl_render_pass_needs_shadow(const NVMTLRenderPassDesc *rp) {
+    // Pitched color targets require an entirely pitched, aligned color-only pass.
+    const uint32_t alignment = 128u;
+    bool linear = false;
+    bool tiled = rp->depth_stencil.has_depth || rp->depth_stencil.has_stencil;
+    for (uint32_t i = 0; i < rp->color_count; ++i) {
+        const NVMTLColorAttachmentHW *att = &rp->color[i];
+        if (!att->enabled)
+            continue;
+        const NVMTLTextureLayout *layout = att->layout;
+        if (!layout->is_linear) {
+            tiled = true;
+            continue;
+        }
+        linear = true;
+        const NVMTLTextureLevel *level = &layout->levels[att->mip_level];
+        const uint64_t addr = att->gpu_va + level->offset_bytes + att->base_slice * layout->array_stride_bytes;
+        if (addr % alignment ||
+            level->row_stride_bytes % alignment ||
+            (rp->layer_count > 1 && layout->array_stride_bytes % alignment))
+            return true;
+    }
+    return linear && tiled;
+}
+
 bool nvmtl_render_pass_is_valid(const NVMTLDeviceInfo *dev, const NVMTLRenderPassDesc *rp) {
     NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
     uint32_t zs_fmt = 0u;
@@ -1025,7 +1050,7 @@ bool nvmtl_emit_color_target_select(NVMTLPushBuf *pb, const uint8_t targets[NVMT
 bool nvmtl_emit_render_pass_begin(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, const NVMTLRenderPassDesc *rp) {
     NVMTLFormatInfo formats[NVMTL_MAX_COLOR_TARGETS];
     uint32_t zs_fmt = 0u;
-    if (!pb || !validate_render_targets(dev, rp, formats, &zs_fmt)) {
+    if (!pb || !validate_render_targets(dev, rp, formats, &zs_fmt) || nvmtl_render_pass_needs_shadow(rp)) {
         return false;
     }
     const uint32_t color_count = rp->color_count;
@@ -1488,60 +1513,6 @@ typedef struct VertexAttribFmt {
 } VertexAttribFmt;
 
 // Metal headers require Objective-C. Keep these C values in sync with the SDK.
-enum NVMTLVertexFormat {
-    NVMTLVertexFormatUChar2 = 1,
-    NVMTLVertexFormatUChar3 = 2,
-    NVMTLVertexFormatUChar4 = 3,
-    NVMTLVertexFormatChar2 = 4,
-    NVMTLVertexFormatChar3 = 5,
-    NVMTLVertexFormatChar4 = 6,
-    NVMTLVertexFormatUChar2Normalized = 7,
-    NVMTLVertexFormatUChar3Normalized = 8,
-    NVMTLVertexFormatUChar4Normalized = 9,
-    NVMTLVertexFormatChar2Normalized = 10,
-    NVMTLVertexFormatChar3Normalized = 11,
-    NVMTLVertexFormatChar4Normalized = 12,
-    NVMTLVertexFormatUShort2 = 13,
-    NVMTLVertexFormatUShort3 = 14,
-    NVMTLVertexFormatUShort4 = 15,
-    NVMTLVertexFormatShort2 = 16,
-    NVMTLVertexFormatShort3 = 17,
-    NVMTLVertexFormatShort4 = 18,
-    NVMTLVertexFormatUShort2Normalized = 19,
-    NVMTLVertexFormatUShort3Normalized = 20,
-    NVMTLVertexFormatUShort4Normalized = 21,
-    NVMTLVertexFormatShort2Normalized = 22,
-    NVMTLVertexFormatShort3Normalized = 23,
-    NVMTLVertexFormatShort4Normalized = 24,
-    NVMTLVertexFormatHalf2 = 25,
-    NVMTLVertexFormatHalf3 = 26,
-    NVMTLVertexFormatHalf4 = 27,
-    NVMTLVertexFormatFloat = 28,
-    NVMTLVertexFormatFloat2 = 29,
-    NVMTLVertexFormatFloat3 = 30,
-    NVMTLVertexFormatFloat4 = 31,
-    NVMTLVertexFormatInt = 32,
-    NVMTLVertexFormatInt2 = 33,
-    NVMTLVertexFormatInt3 = 34,
-    NVMTLVertexFormatInt4 = 35,
-    NVMTLVertexFormatUInt = 36,
-    NVMTLVertexFormatUInt2 = 37,
-    NVMTLVertexFormatUInt3 = 38,
-    NVMTLVertexFormatUInt4 = 39,
-    NVMTLVertexFormatInt1010102Normalized = 40,
-    NVMTLVertexFormatUInt1010102Normalized = 41,
-    NVMTLVertexFormatUChar4Normalized_BGRA = 42,
-    NVMTLVertexFormatUChar = 45,
-    NVMTLVertexFormatChar = 46,
-    NVMTLVertexFormatUCharNormalized = 47,
-    NVMTLVertexFormatCharNormalized = 48,
-    NVMTLVertexFormatUShort = 49,
-    NVMTLVertexFormatShort = 50,
-    NVMTLVertexFormatUShortNormalized = 51,
-    NVMTLVertexFormatShortNormalized = 52,
-    NVMTLVertexFormatHalf = 53,
-};
-
 static VertexAttribFmt decode_mtl_vertex_format(uint32_t fmt) {
     VertexAttribFmt out = {
         NV9097_SET_VERTEX_ATTRIBUTE_A_COMPONENT_BIT_WIDTHS_R32_G32_B32_A32,
@@ -1766,6 +1737,19 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
         return false;
     }
 
+    const NVMTLTessellationHW *tess = &pipe->tessellation;
+    if (tess->enabled && (pipe->mesh_shader.enabled ||
+                          pipe->object_shader.enabled ||
+                          !tess->vertex.enabled ||
+                          !tess->control.enabled ||
+                          !pipe->vertex_shader.enabled ||
+                          !tess->vertex.hdr_gpu_va ||
+                          !tess->control.hdr_gpu_va ||
+                          !pipe->vertex_shader.hdr_gpu_va ||
+                          tess->points > NVAIR_MAX_PATCH_POINTS ||
+                          !tess->max_factor ||
+                          tess->max_factor > NVAIR_MAX_TESS_FACTOR))
+        return false;
     if (pipe->object_shader.enabled) {
         const NVMTLShaderBindHW *object = &pipe->object_shader;
         if (object->smem_size > NVMTL_MAX_OBJECT_SHARED_BYTES ||
@@ -1857,9 +1841,27 @@ bool nvmtl_emit_render_pipeline(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, co
         P_IMMD(&p, NV9097, SET_DA_PRIMITIVE_RESTART, ENABLE_FALSE);
     } else {
         P_IMMD(&p, NVC597, SET_MESH_CONTROL, ENABLE_FALSE);
-        emit_shader_stage(dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_VERTEX, 0u, &pipe->vertex_shader);
-        emit_shader_stage(dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION_INIT, 1u, NULL);
-        emit_shader_stage(dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION, 2u, NULL);
+        if (tess->enabled) {
+            // Metal winding in patch coordinates is reversed by the upper-left viewport transform.
+            P_IMMD(&p, NV9097, SET_PATCH, 1u);
+            P_IMMD(&p,
+                   NV9097,
+                   SET_TESSELLATION_PARAMETERS,
+                   {
+                       .domain_type = tess->quad ? DOMAIN_TYPE_QUAD : DOMAIN_TYPE_TRIANGLE,
+                       .spacing = tess->fractional_odd    ? SPACING_FRACTIONAL_ODD
+                                  : tess->fractional_even ? SPACING_FRACTIONAL_EVEN
+                                                          : SPACING_INTEGER,
+                       .output_primitives =
+                           tess->counter_clockwise ? OUTPUT_PRIMITIVES_TRIANGLES_CW : OUTPUT_PRIMITIVES_TRIANGLES_CCW,
+                   });
+        }
+        emit_shader_stage(
+            dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_VERTEX, 0u, tess->enabled ? &tess->vertex : &pipe->vertex_shader);
+        emit_shader_stage(
+            dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION_INIT, 1u, tess->enabled ? &tess->control : NULL);
+        emit_shader_stage(
+            dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION, 2u, tess->enabled ? &pipe->vertex_shader : NULL);
         emit_shader_stage(dev, &p, NV9097_SET_PIPELINE_SHADER_TYPE_GEOMETRY, 3u, NULL);
     }
 
@@ -2435,7 +2437,9 @@ bool nvmtl_emit_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
                    .shader_slot = NV_ROOT_CBUF_INDEX,
                });
     }
-    if (stage_mask & NVMTL_STAGE_BIT_MESH) {
+    if (stage_mask & NVMTL_STAGE_BIT_TESSELLATION)
+        P_IMMD(&p, NV9097, BIND_GROUP_CONSTANT_BUFFER(1), {.valid = VALID_TRUE, .shader_slot = NV_ROOT_CBUF_INDEX});
+    if (stage_mask & (NVMTL_STAGE_BIT_MESH | NVMTL_STAGE_BIT_TESSELLATION)) {
         P_IMMD(&p,
                NV9097,
                BIND_GROUP_CONSTANT_BUFFER(2),
@@ -2506,7 +2510,9 @@ bool nvmtl_emit_bind_cbuf_graphics(const NVMTLDeviceInfo *dev,
                    .shader_slot = cbuf_index,
                });
     }
-    if (stage_mask & NVMTL_STAGE_BIT_MESH) {
+    if (stage_mask & NVMTL_STAGE_BIT_TESSELLATION)
+        P_IMMD(&p, NV9097, BIND_GROUP_CONSTANT_BUFFER(1), {.valid = VALID_TRUE, .shader_slot = cbuf_index});
+    if (stage_mask & (NVMTL_STAGE_BIT_MESH | NVMTL_STAGE_BIT_TESSELLATION)) {
         P_IMMD(&p,
                NV9097,
                BIND_GROUP_CONSTANT_BUFFER(2),
@@ -2547,6 +2553,8 @@ bool nvmtl_emit_bind_root_cbuf_graphics(const NVMTLDeviceInfo *dev,
 
 static uint32_t to_hw_topology(NVMTLPrimitiveType pt) {
     switch (pt) {
+    case NVMTL_PRIM_PATCH:
+        return NV9097_SET_PRIMITIVE_TOPOLOGY_V_PATCHLIST;
     case NVMTL_PRIM_POINT:
         return NV9097_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST;
     case NVMTL_PRIM_LINE:
@@ -4349,6 +4357,10 @@ void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPr
                     .shader_slot = NV_ROOT_CBUF_INDEX,
                 });
     params->hw_cb_bind_vs = scratch[0];
+    P_IMMD_WORD(&p, NV9097, BIND_GROUP_CONSTANT_BUFFER(1), {.valid = VALID_TRUE, .shader_slot = NV_ROOT_CBUF_INDEX});
+    params->hw_cb_bind_tcs = scratch[1];
+    P_IMMD_WORD(&p, NV9097, BIND_GROUP_CONSTANT_BUFFER(2), {.valid = VALID_TRUE, .shader_slot = NV_ROOT_CBUF_INDEX});
+    params->hw_cb_bind_tes = scratch[2];
 
     nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
     P_IMMD_WORD(&p,
@@ -4369,14 +4381,16 @@ void nvmtl_icb_fill_render_hw_words(const NVMTLDeviceInfo *dev, NVAirIcbRenderPr
                 });
     params->hw_cb_inv_nowfi = scratch[0];
 
-    static const NVMTLPrimitiveType kPrims[5] = {
+    static const NVMTLPrimitiveType kPrims[] = {
         NVMTL_PRIM_POINT,
         NVMTL_PRIM_LINE,
         NVMTL_PRIM_LINE_STRIP,
         NVMTL_PRIM_TRIANGLE,
         NVMTL_PRIM_TRIANGLE_STRIP,
+        NVMTL_PRIM_PATCH,
     };
-    for (uint32_t i = 0u; i < 5u; ++i) {
+    _Static_assert(sizeof(kPrims) == sizeof(params->hw_topo), "ICB topologies");
+    for (uint32_t i = 0u; i < ARRAY_SIZE(kPrims); ++i) {
         nv_push_init(&p, scratch, 16u, SUBC_MASK_ALL);
         P_IMMD_WORD(&p, NV9097, SET_PRIMITIVE_TOPOLOGY, to_hw_topology(kPrims[i]));
         params->hw_topo[i] = scratch[0];
