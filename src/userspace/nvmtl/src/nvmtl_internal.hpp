@@ -895,6 +895,8 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) const NVMTLRenderPipelineHW *hwPipeline;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *vertexShaderBuffer;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *patchVertexBuffer;
+@property(nonatomic, readonly, nullable) NVMTLBuffer *patchControlBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *fragmentShaderBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *objectShaderBuffer;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *meshShaderBuffer;
@@ -1064,6 +1066,7 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords;
 - (BOOL)trackCompressedAttachment:(NVMTLTexture *)texture;
 - (void)trackResource:(nullable id)resource;
+- (void)trackInternalResource:(id)resource;
 - (void)trackResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
