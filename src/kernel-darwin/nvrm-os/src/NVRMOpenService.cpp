@@ -771,7 +771,10 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
 
         const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
         if (st == NV_OK) {
-            (void)rm_restart_user_channels(nullptr, &adapter->nv);
+            const NV_STATUS restartSt = rm_restart_user_channels(nullptr, &adapter->nv);
+            if (restartSt != NV_OK) {
+                NVRM_LOG("resumeAdapter: user channels did not restart (0x%x)", restartSt);
+            }
         }
         if (st != NV_OK) {
             for (uint32_t i = 0; i < adapter->intrCount; ++i) {

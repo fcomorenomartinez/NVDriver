@@ -2145,7 +2145,17 @@ void NVChannel::quiesceForSleep() {
         if (_accel) {
             _accel->wakeAllChannels();
         }
-        (void)waitForLastStampLocked(true);
+        const IOReturn rc = waitForLastStampLocked(true);
+        if (rc != kIOReturnSuccess || _unfenced) {
+            // Left in the ring, this work would run again after RESUME against mappings released during sleep.
+            NVGFX_LOG("NVChannel: resetting stamp %d before sleep: wait 0x%x, unfenced %u",
+                      _stampIndex,
+                      rc,
+                      _unfenced ? 1U : 0U);
+            IOLockUnlock(_ringLock);
+            restart();
+            return;
+        }
     }
     IOLockUnlock(_ringLock);
 }

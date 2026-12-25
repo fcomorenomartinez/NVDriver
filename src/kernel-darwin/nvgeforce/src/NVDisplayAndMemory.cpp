@@ -1805,6 +1805,9 @@ void NVResource::releaseSysPagingMappings() {
 void NVResource::releaseBar1UserMapping() {
     _bar1UserVa = 0;
     OSSafeReleaseNULL(_bar1UserMap);
+    if (_bar1UserDesc != nullptr && _accel != nullptr) {
+        _accel->removeCpuMap(_bar1UserDesc);
+    }
     OSSafeReleaseNULL(_bar1UserDesc);
     if (_bar1PinnedVidMem) {
         _bar1PinnedVidMem->complete();
@@ -2073,7 +2076,7 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
         return false;
     }
     IOMemoryMap *map = desc->createMappingInTask(userTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-    if (!map || map->getVirtualAddress() == 0) {
+    if (!map || map->getVirtualAddress() == 0 || !_accel || !_accel->addCpuMap(desc)) {
         OSSafeReleaseNULL(map);
         desc->release();
         vidMem->complete();
@@ -4078,7 +4081,7 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
     }
     // IOSurface gets here without going through a client that can be held. While RM is in standby nothing can be wired,
     // and trying would only evict other resources: residency is acquired on the next preparation instead.
-    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr && !(_accel != nullptr && _accel->clientsHeld())) {
+    if (state == kIOMemoryPurgeableNonVolatile && _rmMem == nullptr && (_accel == nullptr || _accel->canEvict())) {
         (void)wire();
         if (_rmMem == nullptr && _accel != nullptr) {
             if (_accel->freeToPrepareMemory(this)) {

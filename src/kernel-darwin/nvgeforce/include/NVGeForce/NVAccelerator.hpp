@@ -237,10 +237,23 @@ private:
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
-    bool _pmQuiesced = false;
-    // True from nvrm_kpi_power_suspend() until handlePostResume(). VRAM releases that arrive meanwhile are queued
-    // on _standbyReleases and carried out after resume.
-    bool _rmStandby = false;
+    // The one record of the sleep transition. Written under _pmLock; every gate below derives from it.
+    enum PowerState : uint32_t {
+        kPowerAwake,    // clients run
+        kPowerHeld,     // clients wait, the GPU still works: draining before sleep, reopening after it
+        kPowerQuiesced, // nothing reaches the GPU, RM still answers: the family frees memory before RM saves it
+        kPowerStandby,  // RM is asleep: releases are queued on _standbyReleases until it resumes
+        kPowerLost,     // RESUME failed: clients get errors instead of waiting, and nothing is evicted
+        kPowerStopped,  // the accelerator is being torn down
+    };
+    uint32_t _powerState = kPowerAwake;
+    uint32_t powerState() const { return __atomic_load_n(&_powerState, __ATOMIC_ACQUIRE); }
+    void enterPowerState(PowerState state) { __atomic_store_n(&_powerState, state, __ATOMIC_RELEASE); }
+    bool isQuiesced() const { return powerState() >= kPowerQuiesced; }
+    IOLock *_cpuMapLock = nullptr;
+    OSArray *_cpuMaps = nullptr;
+    bool _cpuMapsRevoked = false;
+    void setCpuMapsRevoked(bool revoked);
     NVStandbyRelease *_standbyReleases = nullptr;
     uint32_t _standbyReleaseCount = 0;
     void retireStandbyRelease(NVStandbyRelease *rel);
@@ -249,11 +262,6 @@ private:
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
     bool _ptimerSuspended = false;
-
-    // Clients are held from the start of the sleep transition until channels are open again. The deadline is awake
-    // time: a GPU that never comes back must not park them for good.
-    bool _clientHold = false;
-    uint64_t _clientHoldDeadline = 0;
 
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
@@ -429,22 +437,29 @@ public:
                                  NVRMMemoryHandle *linearVidRm = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
-    bool isRmStandby() const { return __atomic_load_n(&_rmStandby, __ATOMIC_ACQUIRE); }
+    // Work prepared while RM is in standby fails to map and would still be submitted, faulting on resume. Command
+    // queues and contexts answer IOAcceleratorFamily2 with this, which waits with the accelerator lock released: the
+    // family runs the sleep and wake callbacks under that lock, so waiting any deeper could block them.
+    bool clientsHeld() const {
+        const uint32_t state = powerState();
+        return state >= kPowerHeld && state <= kPowerStandby;
+    }
+    // Residency can only be acquired while awake. Anywhere else, evicting other clients makes no room.
+    bool canEvict() const { return powerState() == kPowerAwake; }
+    // Video memory mapped into a process. RM copies it out for sleep and back on wake, so a CPU write in between is
+    // lost. As in the Linux driver, access is revoked for that time: a thread that touches it sleeps until it returns.
+    bool addCpuMap(IOMemoryDescriptor *desc);
+    void removeCpuMap(IOMemoryDescriptor *desc);
+    void waitWhileHeld() const;
+    virtual IOReturn newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler)
+        APPLE_KEXT_OVERRIDE;
+    bool isRmStandby() const { return powerState() == kPowerStandby; }
     NVStandbyRelease *allocStandbyRelease(uint32_t bindingCount);
     void freeStandbyRelease(NVStandbyRelease *rel);
     bool queueStandbyRelease(NVStandbyRelease *rel);
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();
-    // Work prepared while RM is in standby fails to map and would still be submitted, faulting on resume. Command
-    // queues and contexts answer IOAcceleratorFamily2 with this, which waits with the accelerator lock released: the
-    // family runs the sleep and wake callbacks under that lock, so waiting any deeper could block them.
-    bool clientsHeld() const {
-        return __atomic_load_n(&_clientHold, __ATOMIC_ACQUIRE) &&
-               mach_absolute_time() < __atomic_load_n(&_clientHoldDeadline, __ATOMIC_ACQUIRE);
-    }
-    virtual IOReturn newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler)
-        APPLE_KEXT_OVERRIDE;
     void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
     void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
@@ -493,6 +508,7 @@ public:
     virtual IOAccelSharedUserClient2 *newSharedUserClient() APPLE_KEXT_OVERRIDE;
     virtual bool freeWaitToPrepareVidMemory(IOAccelVidMemory *mem, bool wait, bool force) APPLE_KEXT_OVERRIDE;
     virtual bool freeWaitToPrepareVidMap(IOAccelMemoryMap *map, bool wait, bool force) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareSysMemory(IOAccelSysMemory *mem, bool wait) APPLE_KEXT_OVERRIDE;
     virtual bool freeWaitToPrepareSysMap(IOAccelMemoryMap *map, bool wait) APPLE_KEXT_OVERRIDE;
     virtual IOAccelCommandQueue *newCommandQueue() APPLE_KEXT_OVERRIDE;
     virtual IOAccelBlockFence *newBlockFence() APPLE_KEXT_OVERRIDE;
