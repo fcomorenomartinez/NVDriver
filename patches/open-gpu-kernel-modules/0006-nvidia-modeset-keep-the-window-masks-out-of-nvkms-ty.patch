@@ -1,0 +1,116 @@
+From fecf6f8fb3fed2935fc19dd9505a770d8a542151 Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:41:54 +0100
+Subject: [PATCH 6/7] nvidia-modeset: keep the window masks out of
+ nvkms-types.h, as in the patch for upstream
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/nvidia-modeset/include/nvkms-types.h |  2 --
+ src/nvidia-modeset/src/nvkms-evo3.c      | 12 ++++++++----
+ src/nvidia-modeset/src/nvkms-modeset.c   | 17 +++++++++++------
+ 3 files changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index 576e698..0771958 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -409,8 +409,6 @@ struct _NVEvoModesetUpdateState {
+     const NVDPLibModesetStateRec
+         *pDpLibModesetState[NVKMS_MAX_HEADS_PER_DISP];
+     NvBool windowMappingChanged;
+-    NvU32 changedWindowsMask;     /* windows that get a different owner head */
+-    NvU32 headsLosingWindowsMask; /* heads that currently own one of those */
+     struct {
+         struct _NVEvoModesetUpdateStateOneLayer {
+             struct nvkms_ref_ptr *ref_ptr;
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+index 645f5bc..1b4651b 100644
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1377,6 +1377,10 @@ static NvU32 GetWindowOwnerHead(const NVDevEvoRec *pDevEvo, const NvU32 win)
+     return pDevEvo->headForWindow[win];
+ }
+ 
++/* Defined in nvkms-modeset.c. */
++extern NvU32 nvkmsChangedWindowsMask;
++extern NvU32 nvkmsHeadsLosingWindowsMask;
++
+ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                                   NVEvoModesetUpdateState *pModesetUpdateState)
+ {
+@@ -1403,8 +1407,8 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+     }
+ 
+     pModesetUpdateState->windowMappingChanged = FALSE;
+-    pModesetUpdateState->changedWindowsMask = 0;
+-    pModesetUpdateState->headsLosingWindowsMask = 0;
++    nvkmsChangedWindowsMask = 0;
++    nvkmsHeadsLosingWindowsMask = 0;
+ 
+     /* This core channel must be idle before reading state cache */
+     do {
+@@ -1431,9 +1435,9 @@ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                 DRF_VAL(C37D, _WINDOW_SET_CONTROL, _OWNER, data);
+ 
+             pModesetUpdateState->windowMappingChanged = TRUE;
+-            pModesetUpdateState->changedWindowsMask |= NVBIT(win);
++            nvkmsChangedWindowsMask |= NVBIT(win);
+             if (owner < pDevEvo->numHeads) {
+-                pModesetUpdateState->headsLosingWindowsMask |= NVBIT(owner);
++                nvkmsHeadsLosingWindowsMask |= NVBIT(owner);
+             }
+ 
+             nvDisableCoreInterlockUpdateState(pDevEvo,
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index b136632..9d81a42 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -110,6 +110,13 @@
+  */
+ NvBool nvkmsFirstModesetActive = FALSE;
+ 
++/*
++ * Set by EvoInitWindowMapping3(): the windows that get a different owner head,
++ * and the heads that currently own one of those.
++ */
++NvU32 nvkmsChangedWindowsMask = 0;
++NvU32 nvkmsHeadsLosingWindowsMask = 0;
++
+ /*
+  * Provided by the OS layer: compare a proposed raster with the state that the
+  * firmware (GOP) left armed on a head at boot. Always FALSE after
+@@ -3805,17 +3812,16 @@ static void AllocatePostModesetDispBandwidth(NVDispEvoPtr pDispEvo,
+ static NvBool FirmwareHeadWindowsAreCompatible(
+     const NVDevEvoRec *pDevEvo,
+     const NvU32 head,
+-    const NVFlipEvoHwState *pFlip,
+-    const NVEvoModesetUpdateState *pModesetUpdateState)
++    const NVFlipEvoHwState *pFlip)
+ {
+-    if ((pModesetUpdateState->headsLosingWindowsMask & NVBIT(head)) != 0x0) {
++    if ((nvkmsHeadsLosingWindowsMask & NVBIT(head)) != 0x0) {
+         return FALSE;
+     }
+ 
+     for (NvU32 layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+         for (NvU32 win = 0; win < pDevEvo->numWindows; win++) {
+             if ((pDevEvo->window[win] == pDevEvo->head[head].layer[layer]) &&
+-                ((pModesetUpdateState->changedWindowsMask & NVBIT(win)) != 0) &&
++                ((nvkmsChangedWindowsMask & NVBIT(win)) != 0) &&
+                 (pFlip->layer[layer].pSurfaceEvo[NVKMS_LEFT] != NULL)) {
+                 return FALSE;
+             }
+@@ -3882,8 +3888,7 @@ static void InheritFirmwareHead(
+         }
+ 
+         if (!FirmwareHeadWindowsAreCompatible(
+-                pDevEvo, head, &pProposed->sd[sd].head[head].flip,
+-                &pWorkArea->modesetUpdateState)) {
++                pDevEvo, head, &pProposed->sd[sd].head[head].flip)) {
+             continue;
+         }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

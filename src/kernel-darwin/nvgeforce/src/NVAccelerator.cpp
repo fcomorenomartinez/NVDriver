@@ -468,6 +468,8 @@ bool NVAccelerator::start(IOService *provider) {
     _pagingLock = IOLockAlloc();
     _sysPagingCacheLock = IOLockAlloc();
     _pmLock = IOLockAlloc();
+    _cpuMapLock = IOLockAlloc();
+    _cpuMaps = OSArray::withCapacity(64);
     _statusLock = IOLockAlloc();
     _propertyLock = IOLockAlloc();
     _mappingLock = IOLockAlloc();
@@ -477,6 +479,8 @@ bool NVAccelerator::start(IOService *provider) {
         _pagingLock == nullptr ||
         _sysPagingCacheLock == nullptr ||
         _pmLock == nullptr ||
+        _cpuMapLock == nullptr ||
+        _cpuMaps == nullptr ||
         _statusLock == nullptr ||
         _propertyLock == nullptr ||
         _mappingLock == nullptr ||
@@ -498,6 +502,11 @@ bool NVAccelerator::start(IOService *provider) {
             IOLockFree(_pmLock);
             _pmLock = nullptr;
         }
+        if (_cpuMapLock != nullptr) {
+            IOLockFree(_cpuMapLock);
+            _cpuMapLock = nullptr;
+        }
+        OSSafeReleaseNULL(_cpuMaps);
         if (_sysPagingCacheLock != nullptr) {
             IOLockFree(_sysPagingCacheLock);
             _sysPagingCacheLock = nullptr;
@@ -579,6 +588,11 @@ bool NVAccelerator::start(IOService *provider) {
             IOLockFree(_pmLock);
             _pmLock = nullptr;
         }
+        if (_cpuMapLock != nullptr) {
+            IOLockFree(_cpuMapLock);
+            _cpuMapLock = nullptr;
+        }
+        OSSafeReleaseNULL(_cpuMaps);
         if (_statusLock != nullptr) {
             IOLockFree(_statusLock);
             _statusLock = nullptr;
@@ -600,6 +614,7 @@ bool NVAccelerator::start(IOService *provider) {
         OSSafeReleaseNULL(_stampMem);
         return false;
     }
+    limitVidMemoryPool();
 
     _pagingChannel = NVChannel::withAccelerator(this, 1U, 1024U, nullptr, _stampGpuVa, true, _tsPoolGpuVa);
     if (_pagingChannel == nullptr) {
@@ -619,8 +634,10 @@ bool NVAccelerator::start(IOService *provider) {
 }
 
 void NVAccelerator::stop(IOService *provider) {
+    nvAppleAvdTeardown(_appleAvd);
     disableAccelerator();
-    __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+    enterPowerState(kPowerStopped);
+    setCpuMapsRevoked(false);
     if (!drainAllPagingOps()) {
         NVGFX_LOG("NVAccelerator: paging stop unconfirmed, retaining outstanding DMA storage");
     }
@@ -784,7 +801,7 @@ bool NVAccelerator::registerChannelForStamp(int stampIndex, NVChannel *channel) 
     }
     const uint32_t idx = static_cast<uint32_t>(stampIndex);
     NVScopedLock guard(_stampAllocLock);
-    if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE) || _stampChannels[idx]) {
+    if (isQuiesced() || _stampChannels[idx]) {
         return false;
     }
     channel->retain();
@@ -1142,7 +1159,7 @@ bool NVAccelerator::reservePagingStageLocked(uint32_t bytes, uint32_t *outRingOf
     }
 
     for (;;) {
-        if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        if (isQuiesced()) {
             return false;
         }
         uint64_t put = _pagingStagePutTotal;
@@ -1693,7 +1710,7 @@ bool NVAccelerator::submitPagingZero(NVVidMemory *vidMem,
         _pagingChannel->mergeEventExcluding(const_cast<IOAccelEvent *>(waitEv), &filtered);
         _pagingChannel->writeEventBarrierCommand(nullptr, &filtered, &barrier);
     }
-    if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+    if (isQuiesced()) {
         IOLockUnlock(_pagingLock);
         releasePagingSlot(dstSlot);
         return false;
@@ -1760,7 +1777,7 @@ bool NVAccelerator::submitPagingZeroRanges(NVRMMemoryHandle *slabRm,
         }
     }
 
-    if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+    if (isQuiesced()) {
         IOLockUnlock(_pagingLock);
         releasePagingSlot(dstSlot);
         return false;
@@ -2181,6 +2198,7 @@ __attribute__((noinline)) void NVAccelerator::scrubVramSlabPages(int32_t slabIdx
 }
 
 void NVAccelerator::destroyVramSlabPool() {
+    runStandbyReleases();
     if (_vramSlabLock == nullptr || _vramSlabs == nullptr) {
         return;
     }
@@ -2485,7 +2503,7 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingLinearCopy(const NVPagin
     IOReturn rc = kIOReturnNotReady;
     bool hasAbortedStamp = false;
     uint32_t abortedStampVal = 0;
-    if (slotReady && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+    if (slotReady && !isQuiesced()) {
         vendevtBarrierRec barrier {};
         if (waitEv != nullptr && _eventMachine != nullptr) {
             IOAccelEvent filtered {};
@@ -2888,7 +2906,7 @@ __attribute__((noinline)) bool NVAccelerator::emitPagingTextureCopy(const NVPagi
     IOReturn rc = kIOReturnNotReady;
     bool hasAbortedStamp = false;
     uint32_t abortedStampVal = 0;
-    if (slotReady && !__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+    if (slotReady && !isQuiesced()) {
         vendevtBarrierRec barrier {};
         if (waitEv != nullptr && _eventMachine != nullptr) {
             IOAccelEvent filtered {};
@@ -3265,6 +3283,8 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVClassNvdec", static_cast<uint64_t>(decodeClass), 32);
     setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
     nvVideoPublishDecodeProperties(this, _gpuInfo.arch, decodeClass);
+    if (!_appleAvd)
+        _appleAvd = nvAppleAvdPublish(this, _gpuInfo.arch, decodeClass);
     const auto encodeClass = _gpuInfo.nvencEngineCount && _gpuInfo.classes.clsCopy ? _gpuInfo.classes.clsNvenc : 0U;
     if (nvVideoImplementedDecodeMask(_gpuInfo.arch, decodeClass) ||
         nvVideoImplementedEncodeMask(_gpuInfo.arch, encodeClass)) {
@@ -3325,6 +3345,30 @@ IOAccelTask *NVAccelerator::createKernelGPUTask() { return NVTask::withAccelerat
 
 bool NVAccelerator::configIsHeadless() { return _gpuInfo.displayCapability == NVRM_DISPLAYLESS; }
 
+// The family creates the video pool without a limit and relies on memory pressure to empty it. RM allocates for video and
+// display on its own and cannot ask the family to give memory back, so the pool needs a bound.
+void NVAccelerator::limitVidMemoryPool() {
+    auto *raw = reinterpret_cast<uint8_t *>(this);
+    auto *sysPool = reinterpret_cast<IOAccelOrphanedMemoryPool *>(raw + kAccelSysPoolOff);
+    auto *vidPool = reinterpret_cast<IOAccelOrphanedMemoryPool *>(raw + kAccelVidPoolOff);
+    if (sysPool->_accel != this || vidPool->_accel != this || vidPool->_limitBytes != UINT64_MAX || vidPool->_maxAge != 0) {
+        NVGFX_LOG("NVAccelerator: unexpected video memory pool layout, reuse disabled");
+        *reinterpret_cast<uint32_t *>(raw + kAccelConfigFlagsOff) &=
+            ~(kAccelConfigReuseVidMemory | kAccelConfigKeepVidMappings);
+        return;
+    }
+    // One sixteenth holds dozens of full-screen surfaces and leaves the rest to RM. Same age as the system memory pool.
+    vidPool->_limitBytes = _gpuInfo.vramSizeBytes / 16U;
+    vidPool->_maxAge = sysPool->_maxAge;
+    _vidPool = vidPool;
+}
+
+void NVAccelerator::trimVidMemoryPool() {
+    if (_vidPool != nullptr) {
+        _vidPool->pruneReusableOrphanedMemory();
+    }
+}
+
 void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     if (config == nullptr) {
         return;
@@ -3334,7 +3378,10 @@ void NVAccelerator::populateAccelConfig(IOAccelConfig *config) {
     *reinterpret_cast<const char **>(raw + 0x00) = _gpuInfo.chipName;
     constexpr uint32_t kHeadless = 1U << 11;
     auto &flags = *reinterpret_cast<uint32_t *>(raw + 0x08);
-    flags = (flags & ~kHeadless) | 0x00440100U | (configIsHeadless() ? kHeadless : 0U);
+    // Released video memory goes to the family's reuse pool, and keeps its GPU mappings there. matchForReuse() depends on
+    // both: without them every new surface pays for an RM allocation, its page tables and their teardown.
+    flags = (flags & ~kHeadless) | 0x00440100U | kAccelConfigReuseVidMemory | kAccelConfigKeepVidMappings |
+            (configIsHeadless() ? kHeadless : 0U);
     *reinterpret_cast<uint32_t *>(raw + 0x0c) = 0x0FU;
     *reinterpret_cast<uint32_t *>(raw + 0x18) = kNVNumStamps;
     *reinterpret_cast<uint64_t *>(raw + 0x20) = _gpuInfo.vramSizeBytes;
@@ -3379,16 +3426,36 @@ void NVAccelerator::handlePreSuspend() {
     }
     {
         NVScopedLock pmGuard(_pmLock);
-        if (__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        if (isQuiesced()) {
+            return;
+        }
+        enterPowerState(kPowerHeld);
+    }
+    // A frame takes a few milliseconds. Do not hold sleep back for a decoder that is stuck.
+    uint32_t waited = 0;
+    while (__atomic_load_n(&_videoWork, __ATOMIC_ACQUIRE) != 0 && waited < 500U) {
+        IOSleep(1);
+        ++waited;
+    }
+    if (waited >= 500U) {
+        NVGFX_LOG("NVAccelerator: going to sleep with a video frame still in progress");
+    }
+    {
+        NVScopedLock pmGuard(_pmLock);
+        if (isQuiesced()) {
             return;
         }
         NVScopedLock stampGuard(_stampAllocLock);
-        __atomic_store_n(&_pmQuiesced, true, __ATOMIC_RELEASE);
+        enterPowerState(kPowerQuiesced);
     }
 
     setPtimerActive(false);
-    drainAllPagingOps();
+    if (!drainAllPagingOps()) {
+        NVGFX_LOG("NVAccelerator: paging did not drain before sleep");
+    }
     forEachActiveChannel([](NVChannel *ch) { ch->quiesceForSleep(); });
+    // Last, with the GPU idle: from here until RESUME the only valid copy of video memory is the one RM saves.
+    setCpuMapsRevoked(true);
 }
 
 void NVAccelerator::handlePostResume() {
@@ -3397,27 +3464,235 @@ void NVAccelerator::handlePostResume() {
     }
     {
         NVScopedLock pmGuard(_pmLock);
-        if (!__atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
+        if (!isQuiesced() || powerState() == kPowerStopped) {
             return;
         }
         NVScopedLock stampGuard(_stampAllocLock);
-        __atomic_store_n(&_pmQuiesced, false, __ATOMIC_RELEASE);
+        enterPowerState(kPowerHeld);
     }
 
+    setCpuMapsRevoked(false);
     setPtimerActive(true);
     forEachActiveChannel([](NVChannel *ch) { ch->resumeFromSleep(); });
     if (_eventMachine != nullptr) {
         _eventMachine->signalWaitingStamps();
     }
     signalStampsUpdated();
+    runStandbyReleases();
+    NVScopedLock pmGuard(_pmLock);
+    if (powerState() == kPowerHeld) {
+        enterPowerState(kPowerAwake);
+    }
+}
+
+void NVAccelerator::setCpuMapsRevoked(bool revoked) {
+    if (_cpuMapLock == nullptr) {
+        return;
+    }
+    NVScopedLock guard(_cpuMapLock);
+    if (_cpuMapsRevoked == revoked) {
+        return;
+    }
+    _cpuMapsRevoked = revoked;
+    for (unsigned int i = 0; i < _cpuMaps->getCount(); ++i) {
+        static_cast<IOMemoryDescriptor *>(_cpuMaps->getObject(i))->redirect(kernel_task, revoked);
+    }
+}
+
+bool NVAccelerator::addCpuMap(IOMemoryDescriptor *desc) {
+    NVScopedLock guard(_cpuMapLock);
+    if (!_cpuMaps->setObject(desc)) {
+        return false;
+    }
+    if (_cpuMapsRevoked) {
+        desc->redirect(kernel_task, true);
+    }
+    return true;
+}
+
+// Call with the mapping already gone: this wakes the threads that were waiting on it.
+void NVAccelerator::removeCpuMap(IOMemoryDescriptor *desc) {
+    NVScopedLock guard(_cpuMapLock);
+    for (unsigned int i = 0; i < _cpuMaps->getCount(); ++i) {
+        if (_cpuMaps->getObject(i) == desc) {
+            if (_cpuMapsRevoked) {
+                desc->redirect(kernel_task, false);
+            }
+            _cpuMaps->removeObject(i);
+            return;
+        }
+    }
+}
+
+void NVAccelerator::waitWhileHeld() const {
+    while (clientsHeld()) {
+        IOSleep(5);
+    }
+}
+
+void NVAccelerator::beginVideoWork() {
+    for (;;) {
+        waitWhileHeld();
+        if (_pmLock == nullptr) {
+            __atomic_add_fetch(&_videoWork, 1U, __ATOMIC_ACQ_REL);
+            return;
+        }
+        // The hold is raised under _pmLock, so a frame is either counted before it or waits for wake.
+        NVScopedLock pmGuard(_pmLock);
+        if (!clientsHeld()) {
+            __atomic_add_fetch(&_videoWork, 1U, __ATOMIC_ACQ_REL);
+            return;
+        }
+    }
+}
+
+void NVAccelerator::endVideoWork() { __atomic_sub_fetch(&_videoWork, 1U, __ATOMIC_ACQ_REL); }
+
+IOReturn NVAccelerator::newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler) {
+    // A client opened during the transition would get no GPU address space and fail for good.
+    waitWhileHeld();
+    if (powerState() >= kPowerLost) {
+        return kIOReturnOffline;
+    }
+    return super::newUserClient(owningTask, securityID, type, handler);
+}
+
+bool NVAccelerator::waitForWake() {
+    while (isQuiesced() && clientsHeld()) {
+        IOSleep(10);
+    }
+    return !isQuiesced();
 }
 
 void NVAccelerator::systemWillSleep() {
     handlePreSuspend();
     super::systemWillSleep();
     if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_suspend(_rmAdapter);
+        if (_pmLock != nullptr) {
+            NVScopedLock pmGuard(_pmLock);
+            if (powerState() == kPowerQuiesced) {
+                enterPowerState(kPowerStandby);
+            }
+        }
+        // On failure RM has already undone the transition and called handlePostResume().
+        const IOReturn rc = nvrm_kpi_power_suspend(_rmAdapter);
+        if (rc != kIOReturnSuccess) {
+            NVGFX_LOG("NVAccelerator: GPU did not enter standby (0x%x)", rc);
+        }
     }
+}
+
+// While RM is in standby it cannot unmap or free anything: a release that reaches it fails and its storage stays
+// quarantined for good, one leak per sleep. Blocking the caller is not an option either, because some releases come
+// from the sleep transition itself (IOGraphics and power-management threads) and would wait for a resume that cannot
+// start. Like the deferred close of the Linux driver, queue them and carry them out once RM is back.
+NVStandbyRelease *NVAccelerator::allocStandbyRelease(uint32_t bindingCount) {
+    if (bindingCount > 4096U) {
+        return nullptr;
+    }
+    const size_t bytes = sizeof(NVStandbyRelease) + sizeof(NVStandbyRelease::Binding) * bindingCount;
+    auto *rel = static_cast<NVStandbyRelease *>(IOMallocZero(bytes));
+    if (rel != nullptr) {
+        rel->bindingCount = bindingCount;
+        rel->slabIdx = -1;
+    }
+    return rel;
+}
+
+void NVAccelerator::freeStandbyRelease(NVStandbyRelease *rel) {
+    if (rel != nullptr) {
+        IOFree(rel, sizeof(NVStandbyRelease) + sizeof(NVStandbyRelease::Binding) * rel->bindingCount);
+    }
+}
+
+bool NVAccelerator::queueStandbyRelease(NVStandbyRelease *rel) {
+    if (rel == nullptr || _pmLock == nullptr) {
+        return false;
+    }
+    NVScopedLock pmGuard(_pmLock);
+    // Checked under _pmLock: once handlePostResume() changes the state, callers take the normal path.
+    if (!isRmStandby()) {
+        return false;
+    }
+    rel->next = _standbyReleases;
+    _standbyReleases = rel;
+    ++_standbyReleaseCount;
+    return true;
+}
+
+void NVAccelerator::retireStandbyRelease(NVStandbyRelease *rel) {
+    NVRMOpenAdapter *adapter = _rmAdapter;
+    if (adapter == nullptr) {
+        return;
+    }
+    if (rel->displaySurf != nullptr) {
+        nvrm_kpi_display_surface_destroy(adapter, rel->displaySurf);
+    }
+    const bool slab = rel->slabIdx >= 0;
+    const bool retired = drainPagingForTag(rel->pagingTag, slab ? nullptr : rel->rmMem);
+    bool unmapped =
+        retired && (!rel->pagingGpuVa ||
+                    slab ||
+                    nvrm_kpi_unmap_gpu_va_checked(adapter, nullptr, rel->rmMem, rel->pagingGpuVa) == kIOReturnSuccess);
+    for (uint32_t i = 0; i < rel->bindingCount; ++i) {
+        const NVStandbyRelease::Binding &b = rel->bindings[i];
+        if (nvrm_kpi_unmap_gpu_va_checked(adapter, b.vas, rel->rmMem, b.gpuVa) != kIOReturnSuccess) {
+            unmapped = false;
+        }
+        if (b.vas != nullptr) {
+            nvrm_kpi_vaspace_free(adapter, b.vas);
+        }
+    }
+    if (slab) {
+        nvrm_kpi_release_memory(adapter, rel->rmMem);
+    } else if (unmapped) {
+        nvrm_kpi_free_memory(adapter, rel->rmMem);
+    }
+    if (!unmapped) {
+        NVGFX_LOG("NVVidMemory: quarantining storage released during standby");
+    } else if (!slab) {
+        accountVramFree(rel->sizeBytes);
+    } else {
+        freeVramSubAlloc(rel->slabIdx, rel->subOffset, rel->subSize);
+    }
+}
+
+void NVAccelerator::runStandbyReleases() {
+    if (_pmLock == nullptr) {
+        return;
+    }
+    NVStandbyRelease *list = nullptr;
+    uint32_t count = 0;
+    {
+        NVScopedLock pmGuard(_pmLock);
+        if (isRmStandby()) {
+            return;
+        }
+        list = _standbyReleases;
+        count = _standbyReleaseCount;
+        _standbyReleases = nullptr;
+        _standbyReleaseCount = 0;
+    }
+    if (list == nullptr) {
+        return;
+    }
+    // Pushed LIFO; reverse so releases run in arrival order.
+    NVStandbyRelease *ordered = nullptr;
+    while (list != nullptr) {
+        NVStandbyRelease *next = list->next;
+        list->next = ordered;
+        ordered = list;
+        list = next;
+    }
+    uint64_t bytes = 0;
+    while (ordered != nullptr) {
+        NVStandbyRelease *next = ordered->next;
+        bytes += ordered->sizeBytes;
+        retireStandbyRelease(ordered);
+        freeStandbyRelease(ordered);
+        ordered = next;
+    }
+    NVGFX_LOG("NVAccelerator: carried out %u VRAM releases queued during standby (%llu MiB)", count, bytes >> 20);
 }
 
 void NVAccelerator::setPtimerActive(bool active) {
@@ -3525,10 +3800,20 @@ IOAccelFenceMachine *NVAccelerator::getFenceMachine() const {
 }
 
 void NVAccelerator::systemDidWake() {
-    if (_rmAdapter != nullptr) {
-        (void)nvrm_kpi_power_resume(_rmAdapter);
-    }
+    const IOReturn resumed = _rmAdapter != nullptr ? nvrm_kpi_power_resume(_rmAdapter) : kIOReturnSuccess;
     super::systemDidWake();
+    if (resumed != kIOReturnSuccess) {
+        NVGFX_LOG("NVAccelerator: GPU resume failed (0x%x), keeping the accelerator quiesced", resumed);
+        if (_pmLock != nullptr) {
+            NVScopedLock pmGuard(_pmLock);
+            if (isQuiesced() && powerState() != kPowerStopped) {
+                enterPowerState(kPowerLost);
+            }
+        }
+        // The contents are gone either way. A thread left waiting on them could not even be killed.
+        setCpuMapsRevoked(false);
+        return;
+    }
     handlePostResume();
 }
 
@@ -3547,6 +3832,26 @@ IOAccelDisplayPipe *NVAccelerator::newDisplayPipe() {
 }
 
 IOAccelShared2 *NVAccelerator::newShared() { return NVShared::withAccelerator(this); }
+
+IOAccelSharedUserClient2 *NVAccelerator::newSharedUserClient() { return NVSharedUserClient::withAccelerator(this); }
+
+// The family evicts other clients' memory when a wire or a mapping fails. While RM is in standby they all fail, so
+// evicting makes no room: it only takes memory away from work that is still going to use it.
+bool NVAccelerator::freeWaitToPrepareVidMemory(IOAccelVidMemory *mem, bool wait, bool force) {
+    return canEvict() && super::freeWaitToPrepareVidMemory(mem, wait, force);
+}
+
+bool NVAccelerator::freeWaitToPrepareVidMap(IOAccelMemoryMap *map, bool wait, bool force) {
+    return canEvict() && super::freeWaitToPrepareVidMap(map, wait, force);
+}
+
+bool NVAccelerator::freeWaitToPrepareSysMemory(IOAccelSysMemory *mem, bool wait) {
+    return canEvict() && super::freeWaitToPrepareSysMemory(mem, wait);
+}
+
+bool NVAccelerator::freeWaitToPrepareSysMap(IOAccelMemoryMap *map, bool wait) {
+    return canEvict() && super::freeWaitToPrepareSysMap(map, wait);
+}
 
 IOAccelCommandQueue *NVAccelerator::newCommandQueue() { return NVCommandQueue::withAccelerator(this); }
 
@@ -3577,7 +3882,8 @@ IOAccelMemoryMap *NVAccelerator::newMemoryMap() { return NVMemoryMap::withAccele
 
 unsigned int NVAccelerator::resourceTypeForIOSurface(IOSurface *surface) {
     if (_rmAdapter != nullptr &&
-        nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+        (nvPlanarIOSurfaceBytes(surface) ||
+         nvClassifyIOSurfaceForVram(surface, _gpuInfo.smVersion, nullptr, nullptr, nullptr, nullptr, nullptr))) {
         return 0xC0U;
     }
     return 0x80U;

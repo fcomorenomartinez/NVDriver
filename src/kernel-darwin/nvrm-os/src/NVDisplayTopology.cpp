@@ -319,6 +319,23 @@ void NVDisplayTopologyController::clearAssignment(NVRMOpenAdapter *adapter, uint
     setAssignmentLocked(adapter, headIndex, nullptr);
 }
 
+void NVDisplayTopologyController::restoreAssignment(NVRMOpenAdapter *adapter,
+                                                    uint32_t headIndex,
+                                                    NVDisplayTopologySnapshot &snap) const {
+    snap.displayHandle = _displayHandle;
+    snap.connectorHandle = _connectorHandle;
+    snap.portId = _portId;
+    snap.signalFormat = _signalFormat;
+    snap.internal = false;
+    NVScopedLock topoGuard(adapter->displayTopologyLock);
+    for (uint32_t h = 0; h < adapter->numHwHeads && h < NVKMS_KAPI_MAX_HEADS; ++h) {
+        if (adapter->headAssignedDisplay[h] == _displayHandle) {
+            return;
+        }
+    }
+    setAssignmentLocked(adapter, headIndex, &snap);
+}
+
 void NVDisplayTopologyController::setAssignmentLocked(NVRMOpenAdapter *adapter,
                                                       uint32_t headIndex,
                                                       const NVDisplayTopologySnapshot *sink) {

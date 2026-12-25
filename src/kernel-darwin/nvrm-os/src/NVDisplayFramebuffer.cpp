@@ -131,8 +131,66 @@ void NVDADisplayFramebuffer::stopControllers() {
     _panel.publishHandler(this);
 }
 
+void NVDADisplayFramebuffer::hpdHoldExpired(thread_call_param_t p0, thread_call_param_t) {
+    auto *fb = static_cast<NVDADisplayFramebuffer *>(p0);
+    if (!fb->_stopping) {
+        refreshDisplays(fb->_adapter, 0, nullptr);
+    }
+    fb->release();
+}
+
+// Called with refreshes serialized. Returns true while an HDMI disconnect is withheld.
+bool NVDADisplayFramebuffer::holdHpdDrop() {
+    uint64_t now = 0;
+    clock_get_uptime(&now);
+    if (_hpdHeld) {
+        if (now < _hpdUntil) {
+            return true;
+        }
+        _hpdHeld = false;
+        NVRM_LOG("head[%u]: HDMI sink did not return, reporting the disconnect", _headIndex);
+        return false;
+    }
+    const uint64_t retimeAt = _head.lastRetimeAt();
+    uint64_t window = 0;
+    nanoseconds_to_absolutetime(kHpdHoldWindowMs * 1000000ULL, &window);
+    // Only right after a retime. A drop that follows our own replay is reported, so this cannot loop.
+    if (!_topology.connected() ||
+        _panel.internal() ||
+        _head.dpmsOff() ||
+        _topology.signalFormat() != NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS ||
+        !retimeAt ||
+        retimeAt == _hpdReplayAt ||
+        now - retimeAt >= window) {
+        return false;
+    }
+    if (!_hpdCall) {
+        _hpdCall = thread_call_allocate(hpdHoldExpired, this);
+        if (!_hpdCall) {
+            return false;
+        }
+    }
+    uint64_t hold = 0;
+    nanoseconds_to_absolutetime(kHpdHoldMs * 1000000ULL, &hold);
+    _hpdUntil = now + hold;
+    _hpdHeld = true;
+    retain();
+    if (thread_call_enter_delayed(_hpdCall, _hpdUntil)) {
+        release();
+    }
+    NVRM_LOG("head[%u]: HDMI hot-plug drop right after a modeset, waiting for the sink", _headIndex);
+    return true;
+}
+
 void NVDADisplayFramebuffer::stop(IOService *provider) {
     stopControllers();
+    if (_hpdCall) {
+        if (thread_call_cancel(_hpdCall)) {
+            release();
+        }
+        thread_call_free(_hpdCall);
+        _hpdCall = nullptr;
+    }
     super::stop(provider);
     fFrameBuffer = nullptr;
     OSSafeReleaseNULL(fVramMap);
@@ -179,6 +237,20 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
     if (!probed && (notifyListeners || !_head.hasBootRange())) {
         IOFree(snap, sizeof(*snap));
         return false;
+    }
+    bool replayAfterHold = false;
+    if (notifyListeners && !snap->connected && holdHpdDrop()) {
+        // Keep the head bound, or an idle one could claim the sink when it returns.
+        _topology.restoreAssignment(_adapter, _headIndex, *snap);
+        IOFree(snap, sizeof(*snap));
+        return true;
+    }
+    if (_hpdHeld && snap->connected) {
+        _hpdHeld = false;
+        if (thread_call_cancel(_hpdCall)) {
+            release();
+        }
+        replayAfterHold = snap->displayHandle == _topology.displayHandle();
     }
     uint32_t brightness = 0;
     const bool hasBacklight = _panel.probe(snap->internal, snap->displayHandle, snap->signalFormat, brightness);
@@ -245,6 +317,12 @@ bool NVDADisplayFramebuffer::refreshDisplayState(NvKmsKapiDisplay filterDisplay,
         if (callback.proc) {
             callback.proc(callback.target, callback.ref);
         }
+    }
+    if (replayAfterHold) {
+        _head.forceFullModeset();
+        const IOReturn rc = replayHead();
+        _hpdReplayAt = _head.lastRetimeAt();
+        NVRM_LOG("head[%u]: HDMI sink returned, mode replayed (0x%x)", _headIndex, rc);
     }
     return true;
 }

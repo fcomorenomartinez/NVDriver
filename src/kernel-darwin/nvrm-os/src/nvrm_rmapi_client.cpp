@@ -18,7 +18,6 @@
 #include "NVRMOpen/NVRMOpenInternal.hpp"
 
 extern "C" {
-extern NvBool NV_API_CALL os_is_administrator(void);
 #include <os/nv_memory_type.h>
 #include <nvos.h>
 #include <nv-kernel-rmapi-ops.h>
@@ -145,6 +144,12 @@ struct NVRMMemoryHandle {
     bool smallPages;
 };
 
+// Context save memory that hardware may write until RM confirms the channel is gone.
+struct NVRMChannelSaveArea {
+    NVRMMemoryHandle *memory;
+    uint64_t mapBase;
+};
+
 struct NVRMChannelHandle {
     NVRMVASpaceHandle *vaspace;
     NVRMOpenAdapter *adapter;
@@ -156,8 +161,8 @@ struct NVRMChannelHandle {
     NvHandle hPushbufVirt;
     NvHandle hUserdMem;
     NVRMChannelHandle *nextDeferred;
-    NVRMMemoryHandle *zcullMemory;
-    uint64_t zcullMapBase;
+    NVRMChannelSaveArea zcullSave;
+    NVRMChannelSaveArea preemptSave;
     bool zcullReady;
     NvHandle hEngineObjs[4];
     uint32_t engineObjCount;
@@ -1484,7 +1489,8 @@ void rmClientShutdown(NVRMOpenAdapter *adapter) {
         auto *ch = __atomic_exchange_n(&adapter->deferredChannels, nullptr, __ATOMIC_ACQ_REL);
         while (ch) {
             auto *next = ch->nextDeferred;
-            rmMemoryRelease(adapter, ch->zcullMemory);
+            rmMemoryRelease(adapter, ch->zcullSave.memory);
+            rmMemoryRelease(adapter, ch->preemptSave.memory);
             rmVaspaceFree(adapter, ch->vaspace);
             IOFree(ch, sizeof(*ch));
             ch = next;
@@ -1500,7 +1506,7 @@ IOReturn rmVaspaceAlloc(NVRMOpenAdapter *adapter, uint64_t vaBase, uint64_t vaSi
         return kIOReturnBadArgument;
     }
     *outVaspace = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -1565,10 +1571,122 @@ static bool rmDropReservation(NVRMOpenAdapter *adapter, NVRMVaReservation &slot)
     return true;
 }
 
+static void destroyMemory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+static void destroyVaspace(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
+
+// RM cannot unmap or free anything while it is in standby: the call fails and the object leaks, or a GPU mapping
+// outlives the system pages behind it. Teardown that arrives then is queued in arrival order and carried out by
+// rmFinishStandby(), before any new work reaches the GPU.
+enum class NVRMStandbyOp : uint32_t { FreeVaspace, FreeMemory, UnmapGpuVa, FreeChannel };
+
+struct NVRMStandbyRelease {
+    NVRMStandbyRelease *next;
+    NVRMStandbyOp op;
+    void *object;
+    NVRMVASpaceHandle *vaspace;
+    uint64_t gpuVa;
+};
+
+static bool deferToResume(NVRMOpenAdapter *adapter,
+                          NVRMStandbyOp op,
+                          void *object,
+                          NVRMVASpaceHandle *vaspace = nullptr,
+                          uint64_t gpuVa = 0) {
+    // Shutdown also marks the adapter suspended, but there is no resume to wait for.
+    if (!__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE ||
+        __atomic_load_n(&adapter->standbyDrainThread, __ATOMIC_ACQUIRE) == current_thread()) {
+        return false;
+    }
+    auto *item = static_cast<NVRMStandbyRelease *>(IOMallocZero(sizeof(NVRMStandbyRelease)));
+    if (item == nullptr) {
+        return false;
+    }
+    item->op = op;
+    item->object = object;
+    item->vaspace = vaspace;
+    item->gpuVa = gpuVa;
+    {
+        NVScopedLock guard(adapter->standbyLock);
+        // Rechecked under the lock: rmFinishStandby() clears the flag only with the queue empty.
+        if (__atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
+            if (op == NVRMStandbyOp::UnmapGpuVa) {
+                rmMemoryRetain(static_cast<NVRMMemoryHandle *>(object));
+                if (vaspace != nullptr) {
+                    OSIncrementAtomic(&vaspace->refCount);
+                }
+            }
+            if (adapter->standbyTail != nullptr) {
+                adapter->standbyTail->next = item;
+            } else {
+                adapter->standbyHead = item;
+            }
+            adapter->standbyTail = item;
+            return true;
+        }
+    }
+    IOFree(item, sizeof(NVRMStandbyRelease));
+    return false;
+}
+
+void rmFinishStandby(NVRMOpenAdapter *adapter) {
+    uint32_t count = 0;
+    uint32_t failed = 0;
+    __atomic_store_n(&adapter->standbyDrainThread, current_thread(), __ATOMIC_RELEASE);
+    for (;;) {
+        NVRMStandbyRelease *item = nullptr;
+        {
+            NVScopedLock guard(adapter->standbyLock);
+            item = adapter->standbyHead;
+            if (item == nullptr) {
+                __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
+                break;
+            }
+            adapter->standbyHead = item->next;
+            if (item->next == nullptr) {
+                adapter->standbyTail = nullptr;
+            }
+        }
+        switch (item->op) {
+        case NVRMStandbyOp::FreeVaspace:
+            destroyVaspace(adapter, static_cast<NVRMVASpaceHandle *>(item->object));
+            break;
+        case NVRMStandbyOp::FreeMemory:
+            destroyMemory(adapter, static_cast<NVRMMemoryHandle *>(item->object));
+            break;
+        case NVRMStandbyOp::UnmapGpuVa: {
+            auto *memory = static_cast<NVRMMemoryHandle *>(item->object);
+            if (rmMemoryUnmapGpuVa(adapter, item->vaspace, memory, item->gpuVa) != kIOReturnSuccess) {
+                ++failed;
+            }
+            rmMemoryRelease(adapter, memory);
+            if (item->vaspace != nullptr) {
+                rmVaspaceFree(adapter, item->vaspace);
+            }
+            break;
+        }
+        case NVRMStandbyOp::FreeChannel:
+            rmChannelFree(adapter, static_cast<NVRMChannelHandle *>(item->object));
+            break;
+        }
+        IOFree(item, sizeof(NVRMStandbyRelease));
+        ++count;
+    }
+    __atomic_store_n(&adapter->standbyDrainThread, static_cast<thread_t>(nullptr), __ATOMIC_RELEASE);
+    if (count != 0) {
+        NVRM_LOG("standby: carried out %u queued RM releases (%u failed)", count, failed);
+    }
+}
+
 void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
-    if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1) {
+    if (!adapter || !vaspace || OSDecrementAtomic(&vaspace->refCount) != 1 ||
+        deferToResume(adapter, NVRMStandbyOp::FreeVaspace, vaspace)) {
         return;
     }
+    destroyVaspace(adapter, vaspace);
+}
+
+static void destroyVaspace(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace) {
 #ifdef DEBUG
     if (vaspace->reservationAttempts) {
         NVRM_DBG("Sysmem VA allocation attempts=%llu reserved binds=%llu",
@@ -1709,7 +1827,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
     *outHandle = nullptr;
     memset(outDesc, 0, sizeof(*outDesc));
 
-    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
 
@@ -1807,6 +1926,8 @@ IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
         if (page != NVOS32_ATTR_PAGE_SIZE_HUGE)
             effectiveFlags &= ~NVRM_MEM_FLAG_HUGE_PAGE;
         handle->smallPages = page == NVOS32_ATTR_PAGE_SIZE_4KB;
+        if (handle->smallPages)
+            effectiveFlags |= NVRM_MEM_FLAG_ALLOW_4K;
         if (wantCompressed &&
             (handle->smallPages || DRF_VAL(OS32, _ATTR, _COMPR, memParams.attr) == NVOS32_ATTR_COMPR_NONE)) {
             effectiveFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
@@ -1944,7 +2065,7 @@ static IOReturn rmMemoryImportPhysInternal(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outHandle = nullptr;
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseInputPages();
         return kIOReturnNotReady;
     }
@@ -2062,9 +2183,13 @@ void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (adapter == nullptr || handle == nullptr) {
         return;
     }
-    if (OSDecrementAtomic(&handle->refCount) > 1) {
+    if (OSDecrementAtomic(&handle->refCount) > 1 || deferToResume(adapter, NVRMStandbyOp::FreeMemory, handle)) {
         return;
     }
+    destroyMemory(adapter, handle);
+}
+
+static void destroyMemory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle) {
     if (adapter->rmClientReady) {
         if (handle->cpuMapped && handle->kernelCpuAddr != nullptr) {
             rmUnmapMem(adapter->rmClient, adapter->rmDevice, handle->hMemory, handle->kernelCpuAddr, 0);
@@ -2165,7 +2290,9 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         return kIOReturnBadArgument;
     }
     *outGpuVa = 0;
-    if (!adapter->rmClientReady || memory->hMemory == 0) {
+    if (!adapter->rmClientReady ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE) ||
+        memory->hMemory == 0) {
         return kIOReturnNotReady;
     }
 
@@ -2294,6 +2421,9 @@ IOReturn rmMemoryUnmapGpuVa(NVRMOpenAdapter *adapter,
     if (vaspace && !vaspace->hVASpace) {
         return kIOReturnIOError;
     }
+    if (deferToResume(adapter, NVRMStandbyOp::UnmapGpuVa, memory, vaspace, gpuVa)) {
+        return kIOReturnSuccess;
+    }
     NVScopedLock guard(vaspace ? vaspace->reservationLock : nullptr);
     NVRMVaReservation *mapped = nullptr;
     if (vaspace && vaspace->reservationLock) {
@@ -2371,33 +2501,133 @@ static void applyTsgInterleaveLevel(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     }
     NVA06C_CTRL_SET_INTERLEAVE_LEVEL_PARAMS ilParams {};
     ilParams.tsgInterleaveLevel = translatePriorityToInterleave(ch->priorityLevel);
-    if (ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH && !os_is_administrator()) {
-        ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
-    }
     NV_STATUS st =
         rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     if (st != NV_OK && ilParams.tsgInterleaveLevel == NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH) {
+        NVRM_LOG("Channel 0x%x high priority refused (0x%x)", ch->hChannel, st);
         ilParams.tsgInterleaveLevel = NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM;
         (void)rmControl(adapter->rmClient, ch->hTsg, NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &ilParams, sizeof(ilParams));
     }
 }
 
-static bool releaseZcullMemory(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
-    auto *memory = ch->zcullMemory;
+static bool releaseSaveArea(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, NVRMChannelSaveArea &area) {
+    auto *memory = area.memory;
     if (!memory)
         return true;
-    if (ch->zcullMapBase) {
-        if (rmMemoryUnmapGpuVa(adapter, ch->vaspace, memory, ch->zcullMapBase) != kIOReturnSuccess)
+    if (area.mapBase) {
+        if (rmMemoryUnmapGpuVa(adapter, ch->vaspace, memory, area.mapBase) != kIOReturnSuccess)
             return false;
-        ch->zcullMapBase = 0;
+        area.mapBase = 0;
     }
-    // The channel owns the only reference to this system allocation until RM confirms the free.
+    // The channel owns the only reference to this allocation until RM confirms the free.
     if (rmFreeObj(adapter->rmClient, adapter->rmDevice, memory->hMemory) != NV_OK)
         return false;
     memory->hMemory = 0;
     rmMemoryRelease(adapter, memory);
-    ch->zcullMemory = nullptr;
+    area.memory = nullptr;
     return true;
+}
+
+static uint64_t alignUp(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
+
+// Without a preemption mode the engine only leaves a context once its queued work has drained, so one long draw or
+// dispatch from any client delays every other context, including the compositor, past its time slice.
+static void bindPreemption(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
+    const auto client = adapter->rmClient;
+    const auto subdevice = adapter->rmSubDevice;
+    NV2080_CTRL_GR_ROUTE_INFO route {};
+    route.flags = NV2080_CTRL_GR_ROUTE_INFO_FLAGS_TYPE_CHANNEL;
+    route.route = ch->hChannel;
+
+    if (adapter->info.classes.clsCompute) {
+        // Thread groups that already started run to completion, so this mode needs no save memory.
+        NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS mode {};
+        mode.flags = DRF_DEF(2080_CTRL_GR_SET_CTXSW, _PREEMPTION_MODE_FLAGS, _CILP, _SET);
+        mode.hChannel = ch->hChannel;
+        mode.cilpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_CTA;
+        mode.grRouteInfo = route;
+        const auto status =
+            rmControl(client, subdevice, NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE, &mode, sizeof(mode));
+        if (status != NV_OK)
+            NVRM_LOG("Channel 0x%x compute preemption unavailable (0x%x)", ch->hChannel, status);
+    }
+    if (ch->engineType != NVRM_ENGINE_GR || !adapter->info.classes.clsEng3D)
+        return;
+
+    static constexpr struct {
+        uint32_t engine;
+        uint32_t buffer;
+    } kBuffers[] {
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_PREEMPT,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_MAIN},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_SPILL,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SPILL},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_PAGEPOOL,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_PAGEPOOL},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_BETACB,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_BETACB},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_RTV,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_RTV},
+        {NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_SETUP,
+         NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_SETUP},
+    };
+    uint64_t offsets[NV_ARRAY_ELEMENTS(kBuffers)] {};
+    uint32_t sizes[NV_ARRAY_ELEMENTS(kBuffers)] {};
+    uint64_t length = 0, baseAlignment = 1;
+    for (uint32_t i = 0; i < NV_ARRAY_ELEMENTS(kBuffers); ++i) {
+        NV2080_CTRL_GR_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS props {};
+        props.grRouteInfo = route;
+        props.engineId = kBuffers[i].engine;
+        const auto status =
+            rmControl(client, subdevice, NV2080_CTRL_CMD_GR_GET_ENGINE_CONTEXT_PROPERTIES, &props, sizeof(props));
+        // RM reports buffers this GPU does not have as unsupported or empty.
+        if (status == NV_ERR_NOT_SUPPORTED || (status == NV_OK && (!props.size || props.size == UINT32_MAX)))
+            continue;
+        if (status != NV_OK || !props.bInfoPopulated) {
+            NVRM_LOG("Channel 0x%x preemption buffer %u size unknown (0x%x)", ch->hChannel, kBuffers[i].buffer, status);
+            return;
+        }
+        const uint64_t alignment =
+            props.alignment && props.alignment != UINT32_MAX ? props.alignment : kSmallPageSizeBytes;
+        offsets[i] = alignUp(length, alignment);
+        sizes[i] = props.size;
+        length = offsets[i] + props.size;
+        if (alignment > baseAlignment)
+            baseAlignment = alignment;
+    }
+    if (!sizes[0]) {
+        NVRM_LOG("Channel 0x%x has no graphics preemption buffer", ch->hChannel);
+        return;
+    }
+
+    NVRMMemoryDesc desc {};
+    auto &area = ch->preemptSave;
+    // Big pages are 64 KiB aligned, so only a stricter requirement needs slack for the base.
+    length = alignUp(length + (baseAlignment > kBigPageSizeBytes ? baseAlignment : 0), kBigPageSizeBytes);
+    IOReturn rc = rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_GPU_CACHED, &area.memory, &desc);
+    if (rc == kIOReturnSuccess)
+        rc = rmMemoryMapGpuVa(adapter, ch->vaspace, area.memory, 0, 0, 0, 0, &area.mapBase);
+    if (rc != kIOReturnSuccess || !area.mapBase) {
+        NVRM_LOG("Channel 0x%x has no memory for graphics preemption (%llu bytes, 0x%x)", ch->hChannel, length, rc);
+        releaseSaveArea(adapter, ch, area);
+        return;
+    }
+
+    NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS bind {};
+    bind.flags = DRF_DEF(2080_CTRL_GR_SET_CTXSW, _PREEMPTION_MODE_FLAGS, _GFXP, _SET);
+    bind.hClient = client;
+    bind.hChannel = ch->hChannel;
+    bind.gfxpPreemptMode = NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_GFXP;
+    bind.grRouteInfo = route;
+    const uint64_t base = alignUp(area.mapBase, baseAlignment);
+    for (uint32_t i = 0; i < NV_ARRAY_ELEMENTS(kBuffers); ++i) {
+        if (sizes[i])
+            bind.vMemPtrs[kBuffers[i].buffer] = base + offsets[i];
+    }
+    // Even an unsuccessful bind may have installed the save addresses, so the area lives as long as the channel.
+    const auto status = rmControl(client, subdevice, NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND, &bind, sizeof(bind));
+    if (status != NV_OK)
+        NVRM_LOG("Channel 0x%x graphics preemption bind failed (0x%x)", ch->hChannel, status);
 }
 
 static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2418,16 +2648,16 @@ static void bindZcull(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
 
     const uint64_t length = uint64_t(props.size) + props.alignment - 1;
     NVRMMemoryDesc desc {};
-    if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullMemory, &desc) !=
+    if (rmMemoryAlloc(adapter, length, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED, &ch->zcullSave.memory, &desc) !=
         kIOReturnSuccess)
         return;
     memset(desc.kernelCpuAddr, 0, desc.sizeBytes);
     __asm__ __volatile__("sfence" ::: "memory");
-    if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullMemory, 0, 0, 0, 0, &ch->zcullMapBase) != kIOReturnSuccess) {
-        releaseZcullMemory(adapter, ch);
+    if (rmMemoryMapGpuVa(adapter, ch->vaspace, ch->zcullSave.memory, 0, 0, 0, 0, &ch->zcullSave.mapBase) != kIOReturnSuccess) {
+        releaseSaveArea(adapter, ch, ch->zcullSave);
         return;
     }
-    const uint64_t base = ch->zcullMapBase;
+    const uint64_t base = ch->zcullSave.mapBase;
     if (!base || base > UINT64_MAX - length)
         return;
     NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS bind {};
@@ -2456,7 +2686,8 @@ static bool releaseChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle 
     if (ch->hTsg && rmFreeObj(client, device, ch->hTsg) != NV_OK)
         return false;
     ch->hTsg = 0;
-    return releaseZcullMemory(adapter, ch);
+    const bool zcullReleased = releaseSaveArea(adapter, ch, ch->zcullSave);
+    return releaseSaveArea(adapter, ch, ch->preemptSave) && zcullReleased;
 }
 
 static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
@@ -2619,6 +2850,8 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
     }
     if (ch->engineType == NVRM_ENGINE_GR && adapter->info.classes.clsEng3D && adapter->info.zcull.subregionCount)
         bindZcull(adapter, ch);
+    if (ch->engineType == NVRM_ENGINE_GR || ch->engineType == NVRM_ENGINE_ASYNC_COMPUTE)
+        bindPreemption(adapter, ch);
     return kIOReturnSuccess;
 }
 
@@ -2632,7 +2865,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     *outChannel = nullptr;
     memset(outInfo, 0, sizeof(*outInfo));
 
-    if (!adapter->rmClientReady) {
+    if (!adapter->rmClientReady || __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     if (params->engineType == NVRM_ENGINE_COPY && (!adapter->asyncCopyEngineCount || !adapter->info.classes.clsCopy)) {
@@ -2833,8 +3066,11 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
     ch->zcullReady = false;
     if (!adapter)
         adapter = ch->adapter;
+    if (adapter && deferToResume(adapter, NVRMStandbyOp::FreeChannel, ch)) {
+        return;
+    }
     const bool live = adapter && __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE);
-    if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && ch->zcullMemory)) {
+    if (live ? !releaseChannelHwObjects(adapter, ch) : (adapter && adapter->rmClient && (ch->zcullSave.memory || ch->preemptSave.memory))) {
         // Preserve the VAS and save area until successful RM client destruction.
         ch->nextDeferred = __atomic_load_n(&adapter->deferredChannels, __ATOMIC_RELAXED);
         while (!__atomic_compare_exchange_n(
@@ -2877,7 +3113,8 @@ void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch) {
             rmFreeObj(hClient, hDevice, ch->hErrorMem);
         }
     } else {
-        rmMemoryRelease(ch->adapter, ch->zcullMemory);
+        rmMemoryRelease(ch->adapter, ch->zcullSave.memory);
+        rmMemoryRelease(ch->adapter, ch->preemptSave.memory);
     }
     rmVaspaceFree(ch->adapter, ch->vaspace);
     IOFree(ch, sizeof(NVRMChannelHandle));
@@ -4131,21 +4368,26 @@ IOReturn nvkmsCommitAuxLocked(NVRMOpenAdapter *adapter, uint32_t headIndex, stru
     head.configureAux(hc, false);
     hc.flags.olutFpNormScaleChanged = hc.flags.olutChanged;
     const auto &cc = hc.cursorRequestedConfig;
-    // A core-only update has no completion event. Interlock image changes with the primary window.
-    const bool needsFlip = hc.flags.olutChanged || cc.flags.surfaceChanged || hc.flags.vrrEnabledChanged;
-    if (head.flip.busy() && (needsFlip || head.cursorImageChanged())) {
+    // A flip for the image alone would take the refresh from the next frame. Interlock it with the primary window
+    // only when images change faster than their slots are released.
+    const bool coreCursor = cc.flags.surfaceChanged && head.canUpdateCoreCursor(monotonicNowNs());
+    const bool needsFlip =
+        hc.flags.olutChanged || hc.flags.vrrEnabledChanged || (cc.flags.surfaceChanged && !coreCursor);
+    if (head.flip.busy() && (needsFlip || cc.flags.surfaceChanged || head.cursorImageChanged())) {
         return kIOReturnSuccess;
     }
     IOReturn rc = kIOReturnSuccess;
     if (needsFlip && !nvkmsArmPrimaryFlip(adapter, headIndex, dev, hc)) {
         rc = kIOReturnNotReady;
-    } else if (needsFlip || (cc.surface && cc.flags.dstXYChanged)) {
+    } else if (needsFlip || coreCursor || (cc.surface && cc.flags.dstXYChanged)) {
         if (!adapter->nvkmsKapiTable.applyModeSetConfig(dev, &scratch.cfg, &scratch.reply, NV_TRUE) ||
             scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) {
             rc = kIOReturnIOError;
         } else if (needsFlip) {
             head.acceptPresentation(hc);
             head.flip.accept(1U << NVKMS_KAPI_LAYER_PRIMARY_IDX);
+        } else if (coreCursor) {
+            head.submitCoreCursor(monotonicNowNs());
         }
     }
     head.finishAux(rc == kIOReturnSuccess);

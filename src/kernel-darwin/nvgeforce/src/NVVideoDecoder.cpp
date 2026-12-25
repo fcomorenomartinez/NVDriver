@@ -20,10 +20,9 @@ struct NVVideoFlight {
     uint32_t stamp;
     uint8_t slot;
 
-    void retire(NVChannel *channel) {
+    void retire() {
         for (auto *&plane : planes) {
             if (plane) {
-                plane->removeFromChannel(channel);
                 plane->complete();
                 OSSafeReleaseNULL(plane);
             }
@@ -51,7 +50,7 @@ class NVVideoDecoder final : public NVVideoSession {
 
 void NVVideoDecoder::retireJobs() {
     for (auto &job : queue)
-        job.retire(copy);
+        job.retire();
 }
 
 NVVideoDecoder::~NVVideoDecoder() { delete state; }
@@ -66,6 +65,8 @@ NVVideoOutput *NVVideoDecoder::outputFor(IOAccelMemory *mem, uint64_t bytes) {
     if (!bytes || bytes > mem->getLength() || mem->getLength() > (128U << 20))
         return nullptr;
     NVVideoOutput *victim = nullptr;
+    for (auto &entry : outputs)
+        entry.dropReplaced();
     for (auto &entry : outputs) {
         if (entry.owns(mem)) {
             if (entry.inFlight())
@@ -90,11 +91,12 @@ bool NVVideoDecoder::load(const NVVideoRequest &request,
                           const NVVideoResource &input,
                           NVVideoBuffer &upload) {
     const bool isVp9 = codec == kNVVideoCodecVP9;
+    const bool isAv1 = codec == kNVVideoCodecAV1;
     // VP9 retirement still owns the previous frame plan and probability counts.
     if (isVp9 && frame != retired)
         return false;
     const uint32_t bytes = request.inputBytes - static_cast<uint32_t>(header);
-    const uint32_t padded = ((bytes + 255U) & ~255U) + (isVp9 ? 64 : 16);
+    const uint32_t padded = ((bytes + 255U) & ~255U) + ((isVp9 || isAv1) ? 64 : 16);
     const uint32_t allocation = (state->uploadSize() + padded + 4095U) & ~4095U;
     if (allocation > upload.length()) {
         if (!upload.allocate(accel, vas, allocation, false))
@@ -117,12 +119,14 @@ IOReturn NVVideoDecoder::launch(NVVideoBuffer &upload) {
     // A recycled picture slot may still be the source of a copy on the other channel.
     for (uint64_t i = retired; i < frame; ++i) {
         const auto &prev = queue[i % kNVVideoDepth];
-        if (prev.slot == state->slot()) {
+        if (prev.slot == state->slot() || prev.slot == state->outputSlot()) {
             barrier.count = 1;
             barrier.entries[0] = vendevtBarrierEntry {copy->getStampIndex(), prev.stamp};
         }
     }
     const auto entry = state->pack(upload, dpb, accel->getGpuInfo().classes.clsNvdec, static_cast<uint32_t>(frame));
+    if (state->isShowExisting())
+        return kIOReturnSuccess;
     return entry.dwordCount ? submit(entry, barrier) : kIOReturnNoSpace;
 }
 
@@ -138,13 +142,21 @@ IOReturn NVVideoDecoder::transfer(NVVideoPlanes &planes, NVVideoFlight &job) {
     vendevtCommandRec stamp {};
     copy->writeStampCommand(nullptr, &stamp);
     IOReturn rc = copy->emitPagingCopyTexture(
-        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), true, &barrier, &stamp);
+        job.output->address(), dpb.address(), planes.blits, 2, !dpb.inVram(), !job.output->inVram(), &barrier, &stamp);
     if (rc != kIOReturnSuccess) {
         copy->abortUnsentStamp(stamp.value);
+        for (auto *plane : job.planes)
+            plane->removeFromChannel(copy);
         return rc;
     }
+    // Leaving the channel records the stamp of the copy on the storage. Only then may the planes become current: a reader
+    // that finds them valid must also find the event to wait for.
+    for (auto *plane : job.planes)
+        plane->removeFromChannel(copy);
+    for (auto *plane : job.planes)
+        plane->dirtyLevel(0U, 0U);
     job.stamp = stamp.value;
-    job.slot = state->slot();
+    job.slot = state->outputSlot();
     job.output->submit(frame + 1);
     // Later submissions use speculative DPB state. Check every predecessor before publishing a result.
     state->commit();
@@ -175,7 +187,7 @@ IOReturn NVVideoDecoder::retire(uint32_t index, IOAccelEvent *slots) {
             return kIOReturnIOError;
         }
         state->finish(dpb, accel->getGpuInfo().classes.clsCopy >= kClsCopyBlackwellB);
-        job.retire(copy);
+        job.retire();
         accel->getEventMachine()->initEvent(&slots[current]);
     }
     return kIOReturnSuccess;

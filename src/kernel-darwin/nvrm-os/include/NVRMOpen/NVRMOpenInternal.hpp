@@ -17,6 +17,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 
@@ -83,6 +84,9 @@ private:
 };
 
 struct NVRMOpenAdapter;
+namespace NVRMOpenRegistry {
+struct NVRMStandbyRelease;
+}
 
 struct nv_dma_device {
     NVRMOpenAdapter *adapter;
@@ -298,6 +302,9 @@ struct NVRMHeadDisplayState {
 
     // The old and submitted slots can both be hardware readers. Coalesce new requests in the third.
     static constexpr uint32_t kAuxSlots = 3U;
+    // Core updates have no completion event. Replaced cursor images stay reserved until a refresh has surely passed.
+    static constexpr uint32_t kCursorSlots = 8U;
+    static constexpr uint64_t kCursorLatchNs = 50000000U;
     struct Cursor {
         uint32_t slot;
         NvS16 x, y;
@@ -309,11 +316,12 @@ struct NVRMHeadDisplayState {
 private:
     Cursor cursor;
     Cursor requestedCursor;
+    uint64_t _cursorFreeNs[kCursorSlots];
 
 public:
-    struct NvKmsKapiMemory *cursorMem[kAuxSlots];
-    struct NvKmsKapiSurface *cursorSurf[kAuxSlots];
-    void *cursorCpu[kAuxSlots];
+    struct NvKmsKapiMemory *cursorMem[kCursorSlots];
+    struct NvKmsKapiSurface *cursorSurf[kCursorSlots];
+    void *cursorCpu[kCursorSlots];
     struct NvKmsKapiMemory *olutMem[kAuxSlots];
     struct NvKmsKapiSurface *olutSurf[kAuxSlots];
     void *olutCpu[kAuxSlots];
@@ -545,6 +553,12 @@ public:
     }
     void requestOlut(const decltype(pendingOlut) &lut) { pendingOlut = lut; }
     bool cursorImageChanged() const { return requestedCursor.slot != cursor.slot; }
+    bool canUpdateCoreCursor(uint64_t nowNs) const {
+        // Leave a free slot for the next image, and another in case that one has to take a flip.
+        const auto slot = requestedCursor.slot;
+        return nowNs >= _cursorFreeNs[(slot + 1U) % kCursorSlots] && nowNs >= _cursorFreeNs[(slot + 2U) % kCursorSlots];
+    }
+    void submitCoreCursor(uint64_t nowNs) { _cursorFreeNs[cursor.slot] = nowNs + kCursorLatchNs; }
     void finishAux(bool accepted) {
         if (accepted) {
             cursor = requestedCursor;
@@ -562,7 +576,7 @@ public:
     }
 
     uint32_t nextOlutSlot() const { return (olutSlot + 1U) % kAuxSlots; }
-    uint32_t nextCursorSlot() const { return (cursor.slot + 1U) % kAuxSlots; }
+    uint32_t nextCursorSlot() const { return (cursor.slot + 1U) % kCursorSlots; }
 
     NvKmsKapiSurface *cursorSurface(const Cursor &state) const {
         return state.valid && state.visible ? cursorSurf[state.slot] : nullptr;
@@ -752,6 +766,10 @@ struct NVRMOpenAdapter {
     os_work_queue *workQueue;
     IOLock *adapterLock;
     IOLock *pmTransitionLock;
+    IOLock *standbyLock;
+    NVRMOpenRegistry::NVRMStandbyRelease *standbyHead;
+    NVRMOpenRegistry::NVRMStandbyRelease *standbyTail;
+    thread_t standbyDrainThread;
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
@@ -904,6 +922,9 @@ bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsole
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif
 bool isBootConsoleHandedOff();
+// The boot console stays paused after BAR1 relocation until NVKMS owns scanout.
+void holdBootConsole();
+bool isBootConsoleHeld();
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
@@ -940,6 +961,7 @@ bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDynamicDisplayParams &display,
                      NvKmsConnectorSignalFormat signal,
                      NVRMOutputCaps &caps);
+void nvkmsReadFirmwareHeads(NVRMOpenAdapter *adapter);
 bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
@@ -998,6 +1020,8 @@ IOReturn rmMemoryImportPhysOwned(NVRMOpenAdapter *adapter,
 void rmMemoryRetain(NVRMMemoryHandle *handle);
 void rmMemoryRelease(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 void rmMemoryFree(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+// Carries out the teardown queued during standby and clears adapter->suspended.
+void rmFinishStandby(NVRMOpenAdapter *adapter);
 
 IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
                           NVRMVASpaceHandle *vaspace,

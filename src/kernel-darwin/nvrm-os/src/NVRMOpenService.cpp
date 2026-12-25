@@ -449,6 +449,19 @@ void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected
 }
 #endif
 
+// Set once the firmware console has been moved with BAR1. From then on the console must stay paused:
+// the kernel's progress meter would otherwise resume through the relocated aperture when RM re-enables console
+// access after RmInitAdapter, and draw the bar outside its place until the first NVKMS modeset.
+static volatile bool gBootConsoleHeld = false;
+
+void holdBootConsole() {
+    __atomic_store_n(&gBootConsoleHeld, true, __ATOMIC_RELEASE);
+}
+
+bool isBootConsoleHeld() {
+    return __atomic_load_n(&gBootConsoleHeld, __ATOMIC_ACQUIRE);
+}
+
 bool isBootConsoleHandedOff() {
     if (!gRegistryLock) {
         return false;
@@ -688,9 +701,15 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
         adapter->rcTimer->cancelTimeout();
     }
 
+    // Same order as the Linux driver: with video memory preserved across sleep, user channels are stopped while RM
+    // copies their memory out, and restarted after RESUME.
+    const NV_STATUS stopSt = rm_stop_user_channels(nullptr, &adapter->nv);
     const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_STANDBY);
     if (st != NV_OK) {
         NVRM_LOG("suspendAdapter: rm_power_management(STANDBY) failed (0x%x)", st);
+        if (stopSt == NV_OK) {
+            (void)rm_restart_user_channels(nullptr, &adapter->nv);
+        }
         if (adapter->nv.rc_timer_enabled && adapter->rcTimer) {
             adapter->rcTimer->setTimeoutMS(1000);
         }
@@ -708,10 +727,7 @@ IOReturn suspendAdapter(NVRMOpenAdapter *adapter) {
             }
             markNvkmsDeviceReady(adapter);
         }
-        {
-            NVScopedLock adapterGuard(adapter->adapterLock);
-            __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
-        }
+        rmFinishStandby(adapter);
         NVRMPmHookFn postResume = nullptr;
         {
             NVScopedLock hookGuard(adapter->pmHookLock);
@@ -756,6 +772,8 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             adapter->pciDevice->setMemoryEnable(true);
             adapter->pciDevice->setBusMasterEnable(true);
             adapter->pciDevice->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+            // Every resume path needs the BAR1 layout back, including the one that starts in the accelerator.
+            bar1Reapply(adapter->pciDevice);
         }
         // Re-enable interrupts before resume so GSP-RM boot/resume RPCs complete.
         for (uint32_t i = 0; i < adapter->intrCount; ++i) {
@@ -765,7 +783,18 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
         }
 
         const NV_STATUS st = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
+        if (st == NV_OK) {
+            const NV_STATUS restartSt = rm_restart_user_channels(nullptr, &adapter->nv);
+            if (restartSt != NV_OK) {
+                NVRM_LOG("resumeAdapter: user channels did not restart (0x%x)", restartSt);
+            }
+        }
         if (st != NV_OK) {
+            for (uint32_t i = 0; i < adapter->intrCount; ++i) {
+                if (adapter->intrSources[i]) {
+                    adapter->intrSources[i]->disable();
+                }
+            }
             NVRM_LOG("resumeAdapter: rm_power_management(RESUME) failed (0x%x)", st);
             return kIOReturnIOError;
         }
@@ -795,10 +824,7 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
             rm_power_source_change_event(nullptr, acPlugged ? 0U : 1U);
         }
 
-        {
-            NVScopedLock adapterGuard(adapter->adapterLock);
-            __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
-        }
+        rmFinishStandby(adapter);
 
         NVRMPmHookFn postResume = nullptr;
         void *hookCtx = nullptr;
@@ -1035,6 +1061,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->pciDevice = _pciDevice;
     _adapter->adapterLock = IOLockAlloc();
     _adapter->pmTransitionLock = IOLockAlloc();
+    _adapter->standbyLock = IOLockAlloc();
     _adapter->pmHookLock = IOLockAlloc();
     _adapter->mmapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
@@ -1050,6 +1077,7 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->safeToMmap = true;
     if (_adapter->adapterLock == nullptr ||
         _adapter->pmTransitionLock == nullptr ||
+        _adapter->standbyLock == nullptr ||
         _adapter->pmHookLock == nullptr ||
         _adapter->mmapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
@@ -1266,6 +1294,10 @@ void NVRMOpen::teardown() {
             IOLockFree(_adapter->pmHookLock);
             _adapter->pmHookLock = nullptr;
         }
+        if (_adapter->standbyLock != nullptr) {
+            IOLockFree(_adapter->standbyLock);
+            _adapter->standbyLock = nullptr;
+        }
         if (_adapter->pmTransitionLock != nullptr) {
             IOLockFree(_adapter->pmTransitionLock);
             _adapter->pmTransitionLock = nullptr;
@@ -1301,14 +1333,14 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
         if (powerStateOrdinal == 0) {
             (void)NVRMOpenRegistry::suspendAdapter(_adapter);
         } else {
-            bar1Reapply(_pciDevice);
-            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess &&
-                !__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
-                startDisplayClients(false);
-            }
-            if (_powerSourceService != nullptr) {
-                refreshPowerSourceFromService(_powerSourceService, true);
+            if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess) {
+                if (!__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
+                    startDisplayClients(false);
+                }
+                if (_powerSourceService != nullptr) {
+                    refreshPowerSourceFromService(_powerSourceService, true);
+                }
             }
         }
     }
@@ -1868,20 +1900,28 @@ static void bar1Resize(IOPCIDevice *gpu) {
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     const uint64_t oldBar1Size = 1ULL << (20 + curK);
-    const bool conInBar1 = pe &&
-                           pe->getConsoleInfo(&con) == kIOReturnSuccess &&
-                           con.v_baseAddr >= oldBar1 &&
-                           con.v_baseAddr < oldBar1 + oldBar1Size;
+    const bool hasCon = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess;
+    const uint64_t oldConBase = hasCon ? (static_cast<uint64_t>(con.v_baseAddr) & ~3ULL) : 0ULL;
+    const bool conInBar1 = hasCon && oldConBase >= oldBar1 && oldConBase < oldBar1 + oldBar1Size;
     if (conInBar1) {
+        // Release the boot screen while the firmware mapping is still valid. Pausing it (kPEDisableScreen)
+        // only stops the kernel's progress animation: progress updates from user space (vc_set_progressmeter) keep
+        // drawing as long as the meter is enabled, and after the move they land misplaced through the relocated
+        // aperture until the first NVKMS modeset. kPEReleaseScreen turns the meter off, restoring the bar's
+        // background through the old mapping, as IOFramebuffer does when a display driver takes the console.
+        pe->setConsoleInfo(nullptr, kPEReleaseScreen);
         pe->setConsoleInfo(nullptr, kPEDisableScreen);
     }
     const bool ok = bar1Program(s, true, false);
     if (!ok) {
-        bar1Program(s, false, false);
-        if (conInBar1) {
-            pe->setConsoleInfo(&con, kPEEnableScreen);
+        const bool restored = bar1Program(s, false, false);
+        if (conInBar1 && restored) {
+            // Enable restores the console routing. Release also dropped ownership,
+            // so reacquire only after verifying that the firmware mapping is valid.
+            pe->setConsoleInfo(nullptr, kPEEnableScreen);
+            pe->setConsoleInfo(nullptr, kPEAcquireScreen);
         }
-        NVRM_LOG("BAR1: readback mismatch, firmware layout restored");
+        NVRM_LOG("BAR1: readback mismatch, firmware layout %s", restored ? "restored" : "restore failed");
         return;
     }
     for (uint32_t i = 0; i < s.nfuncs; ++i) {
@@ -1890,9 +1930,12 @@ static void bar1Resize(IOPCIDevice *gpu) {
         }
     }
     if (conInBar1) {
-        con.v_baseAddr = newBar1 + (con.v_baseAddr - oldBar1);
+        // Set bit 0 (physical-address flag) so XNU _initialize_screen() calls io_map() on newBar1
+        // instead of OR'ing the raw physical address with 0xFFFFFF8000000000 (which faults in _vc_progress_set).
+        // Keep the boot progress screen disabled until NVKMS takes over scanout.
+        con.v_baseAddr = static_cast<unsigned long>((newBar1 + (oldConBase - oldBar1)) | 1ULL);
         pe->setConsoleInfo(&con, kPEBaseAddressChange);
-        pe->setConsoleInfo(&con, kPEEnableScreen);
+        NVRMOpenRegistry::holdBootConsole();
     }
     if (Bar1State *slot = bar1StateFor(gpu, true)) {
         *slot = s;
@@ -2315,6 +2358,7 @@ bool NVRMOpen::bringupNvkmsAndDisplay() {
             devParams.gpuId = _adapter->nv.gpu_id;
             devParams.privateData = this;
             devParams.eventCallback = &NVRMOpen::nvkmsEventCallback;
+            NVRMOpenRegistry::nvkmsReadFirmwareHeads(_adapter);
             _adapter->nvkmsKapiDevice = _adapter->nvkmsKapiTable.allocateDevice(&devParams);
             NVRMOpenRegistry::markNvkmsDeviceReady(_adapter);
 

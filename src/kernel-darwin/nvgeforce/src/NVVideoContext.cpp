@@ -56,6 +56,8 @@ void NVVideoContext::free() {
     super::free();
 }
 
+bool NVVideoContext::canSubmitCommandBuffer() { return _accel == nullptr || !_accel->clientsHeld(); }
+
 void NVVideoContext::contextStop() {
     releaseDecoder();
     releaseEncoder();

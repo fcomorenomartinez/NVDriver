@@ -8,7 +8,10 @@
 #include <stdint.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <sys/proc.h>
+#include <kern/task.h>
 #ifdef DEBUG
 #include <pexpert/pexpert.h>
 #endif
@@ -915,6 +918,9 @@ void NVChannel::attachOwnerQueue(NVCommandQueue *queue) {
     }
     IOLockLock(_ringLock);
     _ownerQueue = queue;
+    // Channels are created from the submitting client's own thread.
+    _ownerPid = proc_selfpid();
+    proc_selfname(_ownerName, sizeof(_ownerName));
     IOLockUnlock(_ringLock);
 }
 
@@ -2115,7 +2121,13 @@ void NVChannel::recoverIfFaulted() {
     }
     uint32_t errCode = 0;
     if (nvrm_kpi_channel_get_error(_accel->getRmAdapter(), _rmChannel, &errCode)) {
-        NVGFX_LOG("NVChannel: detected RC fault (code=%u) on stamp %d; resetting channel", errCode, _stampIndex);
+        NVGFX_LOG("NVChannel: detected RC fault (code=%u) on stamp %d; resetting channel 0x%x (engine %u, owner pid %d %s)",
+                  errCode,
+                  _stampIndex,
+                  _chanInfo.doorbellToken & 0xFFFFU,
+                  _engineType,
+                  _ownerPid,
+                  _ownerName);
         NVCommandQueue *guiltyQueue = nullptr;
         if (_ringLock != nullptr) {
             IOLockLock(_ringLock);
@@ -2133,6 +2145,8 @@ void NVChannel::recoverIfFaulted() {
     }
 }
 
+bool NVCommandQueue::canSubmitCommandBuffer() { return _accel == nullptr || !_accel->clientsHeld(); }
+
 void NVChannel::quiesceForSleep() {
     if (_ringLock == nullptr) {
         return;
@@ -2143,7 +2157,15 @@ void NVChannel::quiesceForSleep() {
         if (_accel) {
             _accel->wakeAllChannels();
         }
-        (void)waitForLastStampLocked(true);
+        const IOReturn rc = waitForLastStampLocked(true);
+        if (rc != kIOReturnSuccess || _unfenced) {
+            // Left in the ring, this work would run again after RESUME against mappings released during sleep.
+            NVGFX_LOG("NVChannel: resetting stamp %d (engine %u, owner pid %d %s) before sleep: wait 0x%x, unfenced %u",
+                      _stampIndex, _engineType, _ownerPid, _ownerName, rc, _unfenced ? 1U : 0U);
+            IOLockUnlock(_ringLock);
+            restart();
+            return;
+        }
     }
     IOLockUnlock(_ringLock);
 }
@@ -2154,8 +2176,8 @@ void NVChannel::resumeFromSleep() {
     }
     IOLockLock(_ringLock);
     _extBaseValid = false;
-    for (auto &ready : _metalReady)
-        __atomic_store_n(&ready, false, __ATOMIC_RELEASE);
+    // RM saves and restores the channel context, so _metalReady stays valid. Clearing it here without advancing the
+    // reset generation makes Metal keep submitting with ReuseChannel, and that work is rejected.
     __atomic_store_n(&_needSubchBind, true, __ATOMIC_RELEASE);
     _sleeping = _offline || _stopUnconfirmed;
     IOLockUnlock(_ringLock);
@@ -2465,9 +2487,21 @@ static uint32_t mapQueuePriorityToRm(eIOAccelCommandQueuePriority priority) {
     }
 }
 
+// macOS grants this entitlement to the compositor and other processes trusted to outrank ordinary GPU work.
+static bool currentTaskMayRaisePriority() {
+    OSObject *value =
+        IOUserClient::copyClientEntitlement(current_task(), "com.apple.private.allow-explicit-graphics-priority");
+    const bool allowed = value == kOSBooleanTrue;
+    OSSafeReleaseNULL(value);
+    return allowed;
+}
+
 IOReturn NVCommandQueue::setPriority(eIOAccelCommandQueuePriority priority) {
     const IOReturn rc = super::setPriority(priority);
-    _priorityLevel = mapQueuePriorityToRm(priority);
+    const uint32_t level = mapQueuePriorityToRm(priority);
+    // The family stores any requested priority without checking who asked.
+    _priorityLevel =
+        level == NVRM_CHANNEL_PRIORITY_HIGH && !currentTaskMayRaisePriority() ? NVRM_CHANNEL_PRIORITY_MEDIUM : level;
     if (_channel != nullptr && !_channelIsShared) {
         _channel->setPriority(_priorityLevel);
     }

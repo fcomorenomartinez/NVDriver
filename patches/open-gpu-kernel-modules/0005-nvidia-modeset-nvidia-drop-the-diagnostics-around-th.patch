@@ -1,0 +1,124 @@
+From 190a1327b96d7a9bba1f28d6c81ab7b09d66a95c Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 05:33:04 +0100
+Subject: [PATCH 5/7] nvidia-modeset, nvidia: drop the diagnostics around the
+ inherited firmware head
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/nvidia-modeset/src/nvkms-modeset.c        | 28 ++++---------------
+ .../gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c  |  6 ----
+ 2 files changed, 5 insertions(+), 29 deletions(-)
+
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index 91c1bc1..b136632 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -121,17 +121,7 @@ extern NvBool nvkmsFirmwareHeadMatches(NvU32 head, NvU32 sor,
+                                        NvU32 rasterBlankStart,
+                                        NvU64 pixelClockHz,
+                                        NvBool hSyncNeg, NvBool vSyncNeg);
+-extern void nvkmsFirmwareHeadRelease(NvU32 result, NvU32 changedWindowsMask);
+-
+-/* Outcome of InheritFirmwareHead(), logged by nvkmsFirmwareHeadRelease(). */
+-enum {
+-    FIRMWARE_HEAD_INHERITED = 0,
+-    FIRMWARE_HEAD_NO_MATCH = 1,
+-    FIRMWARE_HEAD_OTHER_HW_HEAD = 2,
+-    FIRMWARE_HEAD_COLOR = 3,
+-    FIRMWARE_HEAD_DSC = 4,
+-    FIRMWARE_HEAD_WINDOWS = 5,
+-};
++extern void nvkmsFirmwareHeadRelease(void);
+ 
+ /*
+  * Return the head that the firmware lit for this dpy, if it already scans out
+@@ -3843,7 +3833,7 @@ static NvBool FirmwareHeadWindowsAreCompatible(
+  * firmware's link alone (it keeps driving its firmware group, which the next
+  * detach shuts down as usual).
+  */
+-static NvU32 InheritFirmwareHead(
++static void InheritFirmwareHead(
+     NVDispEvoPtr pDispEvo,
+     const NVProposedModeSetHwState *pProposed,
+     const NVProposedModeSetHwStateOneDisp *pProposedDisp,
+@@ -3851,7 +3841,6 @@ static NvU32 InheritFirmwareHead(
+ {
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     const NvU32 sd = pDispEvo->displayOwner;
+-    NvU32 result = FIRMWARE_HEAD_NO_MATCH;
+ 
+     for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+         const NVProposedModeSetStateOneApiHead *pProposedApiHead =
+@@ -3878,7 +3867,6 @@ static NvU32 InheritFirmwareHead(
+ 
+         if ((pProposedApiHead->hwHeadsMask != NVBIT(head)) ||
+             (pApiHeadState->hwHeadsMask != NVBIT(head))) {
+-            result = FIRMWARE_HEAD_OTHER_HW_HEAD;
+             continue;
+         }
+ 
+@@ -3886,19 +3874,16 @@ static NvU32 InheritFirmwareHead(
+                 NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB) ||
+             (pProposedApiHead->attributes.color.bpc !=
+                 NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8)) {
+-            result = FIRMWARE_HEAD_COLOR;
+             continue;
+         }
+ 
+         if (pProposedApiHead->dscInfo.type != NV_DSC_INFO_EVO_TYPE_DISABLED) {
+-            result = FIRMWARE_HEAD_DSC;
+             continue;
+         }
+ 
+         if (!FirmwareHeadWindowsAreCompatible(
+                 pDevEvo, head, &pProposed->sd[sd].head[head].flip,
+                 &pWorkArea->modesetUpdateState)) {
+-            result = FIRMWARE_HEAD_WINDOWS;
+             continue;
+         }
+ 
+@@ -3937,10 +3922,8 @@ static NvU32 InheritFirmwareHead(
+         }
+         nvAssignHwHeadsMaskApiHeadState(pApiHeadState, 0x0);
+ 
+-        return FIRMWARE_HEAD_INHERITED;
++        return;
+     }
+-
+-    return result;
+ }
+ 
+ /*!
+@@ -4019,9 +4002,8 @@ ApplyProposedModeSetHwStateOneDisp(
+          */
+         pDevEvo->hal->InitWindowMapping(pDispEvo, &pWorkArea->modesetUpdateState);
+ 
+-        nvkmsFirmwareHeadRelease(
+-            InheritFirmwareHead(pDispEvo, pProposed, pProposedDisp, pWorkArea),
+-            pWorkArea->modesetUpdateState.changedWindowsMask);
++        InheritFirmwareHead(pDispEvo, pProposed, pProposedDisp, pWorkArea);
++        nvkmsFirmwareHeadRelease();
+     }
+ 
+     /*
+diff --git a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
+index 9e321b4..d7739f7 100644
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c
+@@ -2047,12 +2047,6 @@ memmgrAllocateConsoleRegion_GM107
+             {
+                 base = pZeroRegion->base;
+             }
+-            else
+-            {
+-                NV_PRINTF(LEVEL_ERROR,
+-                          "console region at 0x%llx does not follow the zero FB region\n",
+-                          base);
+-            }
+         }
+ 
+         // Once the console is reserved, we don't expect to reserve it again
+-- 
+2.50.1 (Apple Git-155)
+

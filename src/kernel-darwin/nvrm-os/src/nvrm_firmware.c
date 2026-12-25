@@ -12,12 +12,7 @@
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
-_Alignas(16) static const unsigned char gsp_tu10x[] = {
-#embed "gsp_tu10x.bin"
-};
-_Alignas(16) static const unsigned char ucodes_tu10x[] = {
-#embed "ucodes_tu10x.bin"
-};
+// Only the GA10x firmware is embedded; the Turing (tu10x, 28 MB) blob is left out to keep the kext small.
 _Alignas(16) static const unsigned char gsp_ga10x[] = {
 #embed "gsp_ga10x.bin"
 };
@@ -31,8 +26,6 @@ static const struct {
     const void *data;
     NvU32 size;
 } firmware[] = {
-    {"gsp_tu10x", gsp_tu10x, sizeof(gsp_tu10x)},
-    {"ucodes_tu10x", ucodes_tu10x, sizeof(ucodes_tu10x)},
     {"gsp_ga10x", gsp_ga10x, sizeof(gsp_ga10x)},
     {"ucodes_ga10x", ucodes_ga10x, sizeof(ucodes_ga10x)},
 };

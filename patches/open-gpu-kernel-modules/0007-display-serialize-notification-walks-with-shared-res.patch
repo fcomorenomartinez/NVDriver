@@ -1,0 +1,63 @@
+From 578aaba8e1abd91cf819eef4857287e16992be91 Mon Sep 17 00:00:00 2001
+From: fcomorenomartinez <17680200+fcomorenomartinez@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:20:14 +0100
+Subject: [PATCH 7/7] display: serialize notification walks with shared
+ resource insertion and removal
+
+---
+ src/nvidia/src/kernel/gpu/disp/kern_disp.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/nvidia/src/kernel/gpu/disp/kern_disp.c b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
+index 88de10d..b6c58dc 100644
+--- a/src/nvidia/src/kernel/gpu/disp/kern_disp.c
++++ b/src/nvidia/src/kernel/gpu/disp/kern_disp.c
+@@ -930,7 +930,13 @@ kdispNotifyCommonEvent_IMPL
+     NvU32              disableCmd, singleCmd;
+     NvU32              subDeviceInst;
+     NOTIFICATION      *pParams = (NOTIFICATION *)pNotifyParams;
+-    RS_SHARE_ITERATOR  it = serverutilShareIter(classId(NotifShare));
++    RS_SHARE_ITERATOR  it;
++
++    // Low-latency display interrupts can run without the GPU lock.
++    // The intrusive iterator borrows map nodes across iterations. Exclude
++    // removal through the last use, including single-shot bookkeeping.
++    portSyncSpinlockAcquire(g_resServ.pShareMapLock);
++    it = serverutilShareIter(classId(NotifShare));
+ 
+     // search notifiers with events hooked up for this gpu
+     while (serverutilShareIterNext(&it))
+@@ -994,6 +1000,7 @@ kdispNotifyCommonEvent_IMPL
+             pNotifyActions[notifyIndex] = disableCmd;
+         }
+     }
++    portSyncSpinlockRelease(g_resServ.pShareMapLock);
+ }
+ 
+ void
+@@ -1012,7 +1019,13 @@ kdispNotifyEvent_IMPL
+     NvU32             *pNotifyActions;
+     NvU32              disableCmd, singleCmd;
+     NvU32              subDeviceInst;
+-    RS_SHARE_ITERATOR  it = serverutilShareIter(classId(NotifShare));
++    RS_SHARE_ITERATOR  it;
++
++    // Low-latency display interrupts can run without the GPU lock.
++    // The intrusive iterator borrows map nodes across iterations. Exclude
++    // removal through the last use, including single-shot bookkeeping.
++    portSyncSpinlockAcquire(g_resServ.pShareMapLock);
++    it = serverutilShareIter(classId(NotifShare));
+ 
+     // search notifiers with events hooked up for this gpu
+     while (serverutilShareIterNext(&it))
+@@ -1078,6 +1091,7 @@ kdispNotifyEvent_IMPL
+             pNotifyActions[notifyIndex] = disableCmd;
+         }
+     }
++    portSyncSpinlockRelease(g_resServ.pShareMapLock);
+ }
+ 
+ void kdispAcquireLowLatencyLock(PORT_ATOMIC NvS32 * pLowLatencyLock)
+-- 
+2.50.1 (Apple Git-155)
+

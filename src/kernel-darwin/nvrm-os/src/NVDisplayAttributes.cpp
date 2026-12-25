@@ -194,16 +194,42 @@ IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t valu
         const bool wasOn = (oldState >= 2UL);
         const bool wantOn = (newState >= 2UL);
         // IOFramebuffer::handleEvent() checks controller->onPowerThread(); invoke synchronously outside _fbLock.
+        // IOFramebuffer expects the subclass to report sleep transitions of this attribute through handleEvent(),
+        // as Apple's IONDRVFramebuffer::ndrvSetPowerState() does: WillSleep(true) before entering the sleep state
+        // and DidWake(true) after leaving it. Only handleEvent(kIOFBNotifyDidWake, true) restores paging, wakes the
+        // WindowServer connection and forwards DidWake to the accelerator; without it the panel lights up after
+        // sleep but nothing is drawn.
+        const bool enteringSleep = (newState == 0UL);
+        const bool leavingSleep = (oldState == 0UL);
         if (wasOn && !wantOn) {
             (void)handleEvent(kIOFBNotifyWillPowerOff, nullptr);
             (void)handleEvent(kIOFBNotifyWillPowerOff, reinterpret_cast<void *>(1));
         }
+        if (enteringSleep) {
+            (void)handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+        }
         if (wasOn == wantOn) {
-            NVScopedLock guard(_fbLock);
-            _powerState = newState;
+            {
+                NVScopedLock guard(_fbLock);
+                _powerState = newState;
+            }
+            if (leavingSleep) {
+                (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            }
             return kIOReturnSuccess;
         }
         const auto result = changePower(!wantOn, &newState);
+        if (result != kIOReturnSuccess && (enteringSleep || leavingSleep)) {
+            // IOFramebuffer completes the sleep or wake even if the head could not follow it (monitor unplugged
+            // while asleep, RM already in standby). Track the state it assumes: a stale one would swallow the next
+            // transition, and WindowServer would never hear DidWake.
+            NVRM_LOG("head[%u]: power %lu -> %lu failed (0x%x)", _headIndex, oldState, newState, result);
+            NVScopedLock guard(_fbLock);
+            _powerState = enteringSleep ? 0UL : 1UL;
+        }
+        if (leavingSleep) {
+            (void)handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+        }
         if (result == kIOReturnSuccess ? wantOn : wasOn) {
             (void)handleEvent(kIOFBNotifyDidPowerOn, reinterpret_cast<void *>(1));
         }

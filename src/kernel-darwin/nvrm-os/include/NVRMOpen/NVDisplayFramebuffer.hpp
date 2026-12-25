@@ -8,6 +8,7 @@
 #ifndef nvrmopen_display_framebuffer_hpp
 #define nvrmopen_display_framebuffer_hpp
 
+#include <kern/thread_call.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/i2c/IOI2CInterface.h>
 #include <IOKit/IODeviceMemory.h>
@@ -229,6 +230,8 @@ public:
                Scan scan = Scan::All);
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    // Give a head back the external sink it still tracks, using snap as storage.
+    void restoreAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex, NVDisplayTopologySnapshot &snap) const;
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
     void registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
@@ -351,6 +354,10 @@ public:
         uint32_t cursorDim, const uint8_t *staging, uint32_t width, uint32_t height, uint16_t hotX, uint16_t hotY);
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
+    // The next reconcile performs a full modeset even for identical timings.
+    void forceFullModeset() { _forceFull = true; }
+    // Uptime of the last commit that retimed this head (0 = none).
+    uint64_t lastRetimeAt() const { return _retimeAt; }
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
     bool hasActiveScanout(NvKmsKapiDisplay display) const;
@@ -406,6 +413,8 @@ private:
     bool _dpmsOff = false;
     HdrState _hdr {};
     bool _gammaDirty = false;
+    bool _forceFull = false;
+    uint64_t _retimeAt = 0;
     uint16_t *_gammaCache = nullptr;
     uint32_t _gammaCount = 0;
     IODeviceMemory *_bootRange = nullptr;
@@ -445,6 +454,15 @@ private:
                              bool notifyListeners,
                              bool forceNotify = false,
                              Scan scan = Scan::All);
+    // An HDMI sink can drop HPD for ~2 s while it re-handshakes after a modeset. Hold that disconnect briefly.
+    static constexpr uint32_t kHpdHoldMs = 3000U;
+    static constexpr uint32_t kHpdHoldWindowMs = 5000U;
+    thread_call_t _hpdCall = nullptr;
+    bool _hpdHeld = false;
+    uint64_t _hpdUntil = 0;
+    uint64_t _hpdReplayAt = 0;
+    static void hpdHoldExpired(thread_call_param_t fb, thread_call_param_t);
+    bool holdHpdDrop();
     void stopControllers();
     IOReturn replayHead();
     void finishTransition(const NVHeadTeardownHandles &td);

@@ -27,6 +27,26 @@ class NVBlockFence;
 class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
+// RM-side state of a VRAM allocation whose release arrived while RM was in standby. The owning NVVidMemory is
+// gone by the time the release runs, so everything it needs is captured here.
+struct NVStandbyRelease {
+    struct Binding {
+        NVRMVASpaceHandle *vas;
+        uint64_t gpuVa;
+    };
+    NVStandbyRelease *next;
+    NVRMMemoryHandle *rmMem;
+    NVRMDisplaySurfaceHandle *displaySurf;
+    uint64_t pagingTag;
+    uint64_t pagingGpuVa;
+    uint64_t sizeBytes;
+    int32_t slabIdx;
+    uint64_t subOffset;
+    uint64_t subSize;
+    uint32_t bindingCount;
+    Binding bindings[];
+};
+
 class NVAccelerator;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
@@ -123,6 +143,7 @@ private:
     IOLock *_statusLock = nullptr;
     friend class NVVideoSession;
     NVVideoSession *_deferredVideo = nullptr;
+    IOService *_appleAvd = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();
     IOLock *_propertyLock = nullptr;
@@ -214,10 +235,32 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
+    IOAccelOrphanedMemoryPool *_vidPool = nullptr;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
     IOLock *_pmLock = nullptr;
-    bool _pmQuiesced = false;
+    // The one record of the sleep transition. Written under _pmLock; every gate below derives from it.
+    enum PowerState : uint32_t {
+        kPowerAwake,    // clients run
+        kPowerHeld,     // clients wait, the GPU still works: draining before sleep, reopening after it
+        kPowerQuiesced, // nothing reaches the GPU, RM still answers: the family frees memory before RM saves it
+        kPowerStandby,  // RM is asleep: releases are queued on _standbyReleases until it resumes
+        kPowerLost,     // RESUME failed: clients get errors instead of waiting, and nothing is evicted
+        kPowerStopped,  // the accelerator is being torn down
+    };
+    uint32_t _powerState = kPowerAwake;
+    uint32_t powerState() const { return __atomic_load_n(&_powerState, __ATOMIC_ACQUIRE); }
+    void enterPowerState(PowerState state) { __atomic_store_n(&_powerState, state, __ATOMIC_RELEASE); }
+    bool isQuiesced() const { return powerState() >= kPowerQuiesced; }
+    IOLock *_cpuMapLock = nullptr;
+    OSArray *_cpuMaps = nullptr;
+    bool _cpuMapsRevoked = false;
+    void setCpuMapsRevoked(bool revoked);
+    uint32_t _videoWork = 0;
+    NVStandbyRelease *_standbyReleases = nullptr;
+    uint32_t _standbyReleaseCount = 0;
+    void retireStandbyRelease(NVStandbyRelease *rel);
+    void runStandbyReleases();
 
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
@@ -347,6 +390,8 @@ public:
     bool canAdmitVramAllocation(uint64_t bytes) const;
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
+    void limitVidMemoryPool();
+    void trimVidMemoryPool();
 
     bool allocVramSubAlloc(uint64_t sizeBytes,
                            NVRMMemoryHandle **outRmMem,
@@ -397,6 +442,31 @@ public:
                                  NVRMMemoryHandle *linearVidRm = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    // Blocks a client thread while the GPU is quiesced for sleep. False if it is not coming back.
+    bool waitForWake();
+    // Work prepared while RM is in standby fails to map and would still be submitted, faulting on resume. Command
+    // queues and contexts answer IOAcceleratorFamily2 with this, which waits with the accelerator lock released: the
+    // family runs the sleep and wake callbacks under that lock, so waiting any deeper could block them.
+    bool clientsHeld() const {
+        const uint32_t state = powerState();
+        return state >= kPowerHeld && state <= kPowerStandby;
+    }
+    // Residency can only be acquired while awake. Anywhere else, evicting other clients makes no room.
+    bool canEvict() const { return powerState() == kPowerAwake; }
+    // Video memory mapped into a process. RM copies it out for sleep and back on wake, so a CPU write in between is
+    // lost. As in the Linux driver, access is revoked for that time: a thread that touches it sleeps until it returns.
+    bool addCpuMap(IOMemoryDescriptor *desc);
+    void removeCpuMap(IOMemoryDescriptor *desc);
+    void waitWhileHeld() const;
+    // Brackets one video frame. Sleep waits for the frame in flight and the next one waits for wake.
+    void beginVideoWork();
+    void endVideoWork();
+    virtual IOReturn newUserClient(task *owningTask, void *securityID, uint32_t type, IOUserClient **handler)
+        APPLE_KEXT_OVERRIDE;
+    bool isRmStandby() const { return powerState() == kPowerStandby; }
+    NVStandbyRelease *allocStandbyRelease(uint32_t bindingCount);
+    void freeStandbyRelease(NVStandbyRelease *rel);
+    bool queueStandbyRelease(NVStandbyRelease *rel);
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();
@@ -445,6 +515,11 @@ public:
     virtual bool submitSwapCopy(IOAccelEvent *ev, IOAccelResource2 *src, IOAccelResource2 *dst) APPLE_KEXT_OVERRIDE;
 
     virtual IOAccelShared2 *newShared() APPLE_KEXT_OVERRIDE;
+    virtual IOAccelSharedUserClient2 *newSharedUserClient() APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareVidMemory(IOAccelVidMemory *mem, bool wait, bool force) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareVidMap(IOAccelMemoryMap *map, bool wait, bool force) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareSysMemory(IOAccelSysMemory *mem, bool wait) APPLE_KEXT_OVERRIDE;
+    virtual bool freeWaitToPrepareSysMap(IOAccelMemoryMap *map, bool wait) APPLE_KEXT_OVERRIDE;
     virtual IOAccelCommandQueue *newCommandQueue() APPLE_KEXT_OVERRIDE;
     virtual IOAccelBlockFence *newBlockFence() APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayPipe *newDisplayPipe() APPLE_KEXT_OVERRIDE;
