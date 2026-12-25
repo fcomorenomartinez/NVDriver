@@ -46,6 +46,20 @@ static IOSurfaceRoot *copyIOSurfaceRoot() {
     return root;
 }
 
+// The decoder writes the system memory of a surface. The lock retires the copies that accelerators hold and waits for
+// their readers; the unlock tells them to fetch the new contents.
+static bool beginSurfaceWrite(IOSurface *surface) {
+    if (surface->lockSurface(0U, nullptr) != kIOReturnSuccess)
+        return false;
+    surface->retain();
+    return true;
+}
+
+static void endSurfaceWrite(IOSurface *surface) {
+    (void)surface->unlockSurface(0U, nullptr);
+    surface->release();
+}
+
 class NVAv1AvdSession final : public NVVideoSession {
     NVVideoBuffer upload {};
     NVAV1Layout layout {};
@@ -384,7 +398,8 @@ public:
                         uint16_t hintW,
                         uint16_t hintH,
                         uint8_t hintDepth,
-                        uint32_t *asyncCe) {
+                        uint32_t *asyncCe,
+                        IOSurface **asyncSurf) {
         if (asyncCe)
             *asyncCe = 0;
         if (!accel || !engine || !copy || !dstSurf || !bitstreamVA || !bitstreamLen || bitstreamLen > kNVAV1MaxStream)
@@ -648,25 +663,36 @@ public:
                 tracker = nextTracker;
             return false;
         }
-        if (!sm || !queueCopy()) {
+        if (!sm || !beginSurfaceWrite(dstSurf)) {
             failed = true;
             return false;
         }
-        if (asyncCe && !packed) {
+        if (!queueCopy()) {
+            endSurfaceWrite(dstSurf);
+            failed = true;
+            return false;
+        }
+        if (asyncCe && asyncSurf && !packed) {
             *asyncCe = ceStamp.value;
+            *asyncSurf = dstSurf; // the write ends when the copy does
         } else {
-            if (!waitPend())
-                return false;
-            if (packed) {
-                uint8_t *dst = kernelView(dstSurf, surfMd);
-                const auto *src = static_cast<const uint8_t *>(stage->getBytesNoCopy());
-                if (!dst || !src)
-                    return false;
+            uint8_t *dst = nullptr;
+            const uint8_t *src = nullptr;
+            bool written = waitPend();
+            if (written && packed) {
+                dst = kernelView(dstSurf, surfMd);
+                src = static_cast<const uint8_t *>(stage->getBytesNoCopy());
+                written = dst && src;
+            }
+            if (written && packed) {
                 for (unsigned i = 0; i < 2U; ++i)
                     for (uint32_t y = 0; y < pkRows[i]; ++y)
                         packRow10(reinterpret_cast<const uint16_t *>(src + stOff[i] + stPitch[i] * y),
                                   reinterpret_cast<uint32_t *>(dst + dOff[i] + dPitch[i] * y), pkSamples[i]);
             }
+            endSurfaceWrite(dstSurf);
+            if (!written)
+                return false;
         }
 
         tracker = nextTracker;
@@ -734,6 +760,7 @@ class AppleAVDUserClient : public IOUserClient {
         uint32_t ce;
         uint32_t frameId;
         NVAv1AvdSession *sess;
+        IOSurface *surf;
     };
     PendingFrame _pend {};
     IOLock *_pendLock = nullptr;
@@ -754,6 +781,8 @@ class AppleAVDUserClient : public IOUserClient {
         const bool ok = _pend.sess->waitCopy(_pend.ce);
         if (!ok)
             IOLog("AppleAVD: async copy wait failed frame %u\n", _pend.frameId);
+        endSurfaceWrite(_pend.surf);
+        _pend.surf = nullptr;
         _pend.valid = false;
         sendFrameEvent(_pend.frameId, ok);
     }
@@ -1218,6 +1247,7 @@ IOReturn AppleAVDUserClient::externalMethod(uint32_t selector,
 
         bool decodeOk = false;
         uint32_t asyncCe = 0;
+        IOSurface *asyncSurf = nullptr;
         if (cmdStatus == 0x33U) {
             // show_existing_frame: AppleVideoDecoder already emitted from ref_frame_map[] and released scratch buffers.
             decodeOk = true;
@@ -1252,7 +1282,8 @@ IOReturn AppleAVDUserClient::externalMethod(uint32_t selector,
                     }
                     if (_av1Session) {
                         decodeOk = _av1Session->decodeObuFrame(_task, bitstreamVA, bitstreamLen, dstSurf, _hintW,
-                                                               _hintH, _hintDepth, _hasAsyncRef ? &asyncCe : nullptr);
+                                                               _hintH, _hintDepth, _hasAsyncRef ? &asyncCe : nullptr,
+                                                               &asyncSurf);
                     }
                     dstSurf->release();
                 }
@@ -1264,8 +1295,8 @@ IOReturn AppleAVDUserClient::externalMethod(uint32_t selector,
         zeroStructOut(args, outSize);
         IOLockLock(_pendLock);
         finishPendingLocked(); // FrameEvents stay in submission order
-        if (decodeOk && asyncCe && _av1Session) {
-            _pend = PendingFrame {true, asyncCe, frameId, _av1Session};
+        if (asyncSurf) {
+            _pend = PendingFrame {true, asyncCe, frameId, _av1Session, asyncSurf};
             retain();
             if (thread_call_enter(_doneCall))
                 release(); // already queued: that call will complete this frame
